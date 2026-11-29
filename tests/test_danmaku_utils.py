@@ -4,6 +4,7 @@ from atv_player.danmaku.models import (
     DanmakuSourceOption,
     DanmakuSourceSearchResult,
 )
+from atv_player.danmaku import utils as danmaku_utils
 from atv_player.danmaku.utils import (
     build_xml,
     episode_matches_request,
@@ -470,6 +471,40 @@ def test_infer_playlist_episode_number_uses_playlist_position_for_numeric_x_suff
     assert infer_playlist_episode_number(playlist[2], playlist) == 3
     assert infer_playlist_episode_number(playlist[3], playlist) == 4
     assert infer_playlist_episode_number(playlist[4], playlist) == 5
+
+
+def test_infer_playlist_episode_number_linear_for_movies(monkeypatch) -> None:
+    # 网盘电影目录:条目无集号、也不是技术文件名,逐条推断只能走播放位置兜底。
+    # 旧实现在兜底前会全表扫一遍收集集号,调用方(剧集标题增强等)逐条迭代时
+    # 退化为 O(n²)——716 条目录曾烧满一个核近 3 分钟,GIL 饿死同进程的 ISO
+    # 代理与 SQLite 写入导致播放冻结。用解析调用计数守住线性。
+    movies = (
+        "星际穿越 2014 [4K 德版原盘 DIY 简繁+双语字幕] Interstellar 2014 2160p "
+        "GER UHD Blu-ray SDR HEVC DTS-HD MA 5.1-DIY@HDSky(59.43 GB)",
+        "沙丘 2021 [4K 德版原盘 DIY 简繁+双语字幕] Dune 2021 2160p GER UHD "
+        "Blu-ray SDR HEVC DTS-HD MA 5.1-DIY@HDSky(83.12 GB)",
+        "量子破碎 2016 [4K 德版原盘 DIY 简繁+双语字幕] Quantum Break 2016 2160p "
+        "GER UHD Blu-ray SDR HEVC DTS-HD MA 5.1-DIY@HDSky(72.66 GB)",
+    )
+    playlist = [
+        PlayItem(title=movies[i % 3], url=f"http://m/{i}.iso", index=i)
+        for i in range(120)
+    ]
+
+    calls = 0
+    original = _play_item_episode_number
+
+    def counting(item: PlayItem) -> int | None:
+        nonlocal calls
+        calls += 1
+        return original(item)
+
+    monkeypatch.setattr(danmaku_utils, "_play_item_episode_number", counting)
+
+    results = [infer_playlist_episode_number(item, playlist) for item in playlist]
+
+    assert results == list(range(1, 121))
+    assert calls <= len(playlist) * 4
 
 
 def test_infer_playlist_episode_number_uses_actual_playlist_position_when_item_index_is_unset() -> None:

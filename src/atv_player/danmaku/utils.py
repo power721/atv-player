@@ -535,15 +535,10 @@ def infer_playlist_episode_number(current_item: PlayItem, playlist: Sequence[Pla
         indexed = _play_item_episode_number(playlist[current_index])
         if indexed is not None:
             return indexed
-    aligned = [
-        (position, episode)
-        for position, item in enumerate(playlist)
-        if (episode := _play_item_episode_number(item)) is not None
-    ]
-    if aligned:
-        seq_like = sum(1 for index, episode in aligned if episode == index + 1)
-        if seq_like >= max(1, len(aligned) // 2):
-            return current_index + 1 if current_index >= 0 else None
+    # 兜底恒为播放位置。这里曾先全表扫一遍收集各条目集号再算 seq_like,
+    # 但命中与否返回值相同——计算从不影响结果,却让逐条调用本函数的调用方
+    # (剧集标题增强等)退化为 O(n²):716 条网盘电影目录曾烧满一个核近 3
+    # 分钟,GIL 饿死同进程的 ISO 代理与 SQLite 写入,播放随之冻结。
     return current_index + 1 if current_index >= 0 else None
 
 
