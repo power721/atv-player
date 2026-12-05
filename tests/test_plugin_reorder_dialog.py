@@ -1,7 +1,26 @@
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QAbstractItemView
 
 from atv_player.models import SpiderPluginConfig
 from atv_player.ui.plugin_reorder_dialog import PluginReorderDialog
+
+
+def _ordered_plugin_ids(dialog: PluginReorderDialog) -> list[int]:
+    return [
+        dialog.plugin_list.item(row).data(Qt.ItemDataRole.UserRole)
+        for row in range(dialog.plugin_list.count())
+    ]
+
+
+def _selected_plugin_ids(dialog: PluginReorderDialog) -> list[int]:
+    return dialog._selected_plugin_ids()
+
+
+def _select_plugin_rows(dialog: PluginReorderDialog, *rows: int) -> None:
+    dialog.plugin_list.clearSelection()
+    for row in rows:
+        dialog.plugin_list.item(row).setSelected(True)
+    dialog._sync_action_state()
 
 
 class FakePluginManager:
@@ -130,3 +149,168 @@ def test_plugin_reorder_dialog_save_failure_shows_warning_and_keeps_dialog_open(
     assert warnings == ["插件列表已变化，请重新打开排序窗口"]
     assert dialog.isVisible() is True
     assert dialog.result() == 0
+
+
+def test_plugin_reorder_dialog_allows_multi_selection(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+
+    assert (
+        dialog.plugin_list.selectionMode()
+        == QAbstractItemView.SelectionMode.ExtendedSelection
+    )
+
+
+def test_plugin_reorder_dialog_moves_selected_rows_up_together(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_plugin_rows(dialog, 1, 2)
+    dialog._move_up()
+
+    assert _ordered_plugin_ids(dialog) == [2, 3, 1]
+    assert _selected_plugin_ids(dialog) == [2, 3]
+
+
+def test_plugin_reorder_dialog_moves_selected_rows_down_together(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_plugin_rows(dialog, 0, 1)
+    dialog._move_down()
+
+    assert _ordered_plugin_ids(dialog) == [3, 1, 2]
+    assert _selected_plugin_ids(dialog) == [1, 2]
+
+
+def test_plugin_reorder_dialog_moves_selected_rows_to_top_together(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_plugin_rows(dialog, 1, 2)
+    dialog._move_to_top()
+
+    assert _ordered_plugin_ids(dialog) == [2, 3, 1]
+    assert _selected_plugin_ids(dialog) == [2, 3]
+
+
+def test_plugin_reorder_dialog_moves_selected_rows_to_bottom_together(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_plugin_rows(dialog, 0, 1)
+    dialog._move_to_bottom()
+
+    assert _ordered_plugin_ids(dialog) == [3, 1, 2]
+    assert _selected_plugin_ids(dialog) == [1, 2]
+
+
+def test_plugin_reorder_dialog_step_move_skips_items_already_at_edge(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    # 散选:顶行已贴边不动,其余选中项逐项上移,组内相对顺序保持
+    _select_plugin_rows(dialog, 0, 2)
+    dialog._move_up()
+
+    assert _ordered_plugin_ids(dialog) == [1, 3, 2]
+    assert _selected_plugin_ids(dialog) == [1, 3]
+
+
+def test_plugin_reorder_dialog_save_persists_multi_move(qtbot) -> None:
+    manager = FakePluginManager()
+    dialog = PluginReorderDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_plugin_rows(dialog, 1, 2)
+    dialog._move_to_top()
+    dialog._save()
+
+    assert manager.reorder_calls == [[2, 3, 1]]
+    assert dialog.result() == dialog.DialogCode.Accepted
+
+
+def test_plugin_reorder_dialog_button_state_follows_selection_edges(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_plugin_rows(dialog, 0, 1, 2)
+    assert dialog.top_button.isEnabled() is False
+    assert dialog.up_button.isEnabled() is False
+    assert dialog.down_button.isEnabled() is False
+    assert dialog.bottom_button.isEnabled() is False
+
+    _select_plugin_rows(dialog, 1)
+    assert dialog.top_button.isEnabled() is True
+    assert dialog.up_button.isEnabled() is True
+    assert dialog.down_button.isEnabled() is True
+    assert dialog.bottom_button.isEnabled() is True
+
+
+def test_plugin_reorder_dialog_search_hides_non_matching_items(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.search_input.setText("插件1")
+
+    visible_rows = [
+        row
+        for row in range(dialog.plugin_list.count())
+        if not dialog.plugin_list.item(row).isHidden()
+    ]
+    assert visible_rows == [0]
+
+
+def test_plugin_reorder_dialog_enter_selects_visible_matches(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.search_input.setText("插件1")
+    dialog._select_visible_matches()
+    assert _selected_plugin_ids(dialog) == [1]
+
+    dialog.search_input.setText("插件")
+    dialog._select_visible_matches()
+    assert _selected_plugin_ids(dialog) == [1, 2, 3]
+
+
+def test_plugin_reorder_dialog_disables_move_buttons_while_searching(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.plugin_list.setCurrentRow(2)
+    dialog.search_input.setText("插件3")
+    assert dialog.top_button.isEnabled() is False
+    assert dialog.up_button.isEnabled() is False
+    assert dialog.down_button.isEnabled() is False
+    assert dialog.bottom_button.isEnabled() is False
+
+    dialog.search_input.setText("")
+    assert dialog.top_button.isEnabled() is True
+    assert dialog.up_button.isEnabled() is True
+    assert dialog.down_button.isEnabled() is False
+    assert dialog.bottom_button.isEnabled() is False
+
+
+def test_plugin_reorder_dialog_clearing_search_keeps_selection(qtbot) -> None:
+    dialog = PluginReorderDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.search_input.setText("插件1")
+    dialog._select_visible_matches()
+    dialog.search_input.setText("")
+
+    assert _selected_plugin_ids(dialog) == [1]
+    assert not dialog.plugin_list.item(1).isHidden()
+    assert not dialog.plugin_list.item(2).isHidden()

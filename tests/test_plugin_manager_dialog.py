@@ -76,7 +76,7 @@ class FakePluginManager:
         self.rename_calls: list[tuple[int, str]] = []
         self.config_calls: list[tuple[int, str]] = []
         self.toggle_calls: list[tuple[int, bool]] = []
-        self.move_calls: list[tuple[int, int]] = []
+        self.reorder_calls: list[list[int]] = []
         self.refresh_calls: list[int] = []
         self.add_local_calls: list[str] = []
         self.add_remote_calls: list[str] = []
@@ -139,10 +139,8 @@ class FakePluginManager:
                 plugin.enabled = enabled
                 break
 
-    def move_plugin(self, plugin_id: int, direction: int) -> None:
-        self.move_calls.append((plugin_id, direction))
-
     def reorder_plugins(self, plugin_ids_in_order: list[int]) -> None:
+        self.reorder_calls.append(list(plugin_ids_in_order))
         by_id = {plugin.id: plugin for plugin in self.plugins}
         self.plugins = [by_id[plugin_id] for plugin_id in plugin_ids_in_order]
         for sort_order, plugin in enumerate(self.plugins):
@@ -164,6 +162,23 @@ class FakePluginManager:
 
     def run_plugin_action(self, plugin_id: int, action_id: str, parent=None) -> None:
         self.action_calls.append((plugin_id, action_id, parent))
+
+
+class ThreePluginManager(FakePluginManager):
+    """三个插件的桩:多选整体移动的断言需要中间位置。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.plugins.append(
+            SpiderPluginConfig(
+                id=3,
+                source_type="local",
+                source_value="/plugins/c.py",
+                display_name="本地C",
+                enabled=True,
+                sort_order=2,
+            )
+        )
 
 
 def test_plugin_manager_dialog_uses_custom_title_bar(qtbot) -> None:
@@ -511,8 +526,10 @@ def test_plugin_manager_dialog_disables_move_buttons_when_view_sort_is_not_curre
     dialog.sort_combo.setCurrentText("名称")
     dialog._sync_action_state()
 
+    assert dialog.top_button.isEnabled() is False
     assert dialog.up_button.isEnabled() is False
     assert dialog.down_button.isEnabled() is False
+    assert dialog.bottom_button.isEnabled() is False
     assert dialog.reorder_button.isEnabled() is True
 
 
@@ -697,8 +714,11 @@ def test_plugin_manager_dialog_limits_non_delete_actions_to_single_selection(qtb
     assert dialog.config_button.isEnabled() is False
     assert dialog.enable_button.isEnabled() is True
     assert dialog.disable_button.isEnabled() is True
+    # 上移/下移/置顶/置底已支持多选;此处禁用是因为选中区覆盖了首行和末行(全表)
+    assert dialog.top_button.isEnabled() is False
     assert dialog.up_button.isEnabled() is False
     assert dialog.down_button.isEnabled() is False
+    assert dialog.bottom_button.isEnabled() is False
     assert dialog.refresh_button.isEnabled() is True
     assert dialog.logs_button.isEnabled() is False
     assert dialog.delete_button.isEnabled() is True
@@ -809,13 +829,17 @@ def test_plugin_manager_dialog_disables_move_buttons_at_table_edges(qtbot) -> No
 
     dialog.plugin_table.selectRow(0)
     dialog._sync_action_state()
+    assert dialog.top_button.isEnabled() is False
     assert dialog.up_button.isEnabled() is False
     assert dialog.down_button.isEnabled() is True
+    assert dialog.bottom_button.isEnabled() is True
 
     dialog.plugin_table.selectRow(1)
     dialog._sync_action_state()
+    assert dialog.top_button.isEnabled() is True
     assert dialog.up_button.isEnabled() is True
     assert dialog.down_button.isEnabled() is False
+    assert dialog.bottom_button.isEnabled() is False
 
 
 def test_plugin_manager_dialog_exposes_reorder_button(qtbot) -> None:
@@ -919,7 +943,7 @@ def test_plugin_manager_dialog_actions_call_manager(qtbot, monkeypatch) -> None:
     assert manager.add_remote_calls == ["https://example.com/红果短剧.py"]
     assert manager.rename_calls == [(2, "远程重命名")]
     assert manager.toggle_calls == [(2, True)]
-    assert manager.move_calls == [(2, -1)]
+    assert manager.reorder_calls == [[2, 1]]
     assert manager.delete_calls == [2]
 
 
@@ -1512,18 +1536,7 @@ def test_plugin_manager_dialog_edit_config_allows_empty_string_and_keeps_raw_cur
 
 
 def test_plugin_manager_dialog_keeps_selection_on_moved_plugin(qtbot) -> None:
-    class ReorderingPluginManager(FakePluginManager):
-        def move_plugin(self, plugin_id: int, direction: int) -> None:
-            super().move_plugin(plugin_id, direction)
-            index = next(i for i, plugin in enumerate(self.plugins) if plugin.id == plugin_id)
-            target = index + direction
-            if not (0 <= target < len(self.plugins)):
-                return
-            self.plugins[index], self.plugins[target] = self.plugins[target], self.plugins[index]
-            for sort_order, plugin in enumerate(self.plugins):
-                plugin.sort_order = sort_order
-
-    manager = ReorderingPluginManager()
+    manager = FakePluginManager()
     dialog = PluginManagerDialog(manager)
     qtbot.addWidget(dialog)
     dialog.show()
@@ -1531,8 +1544,183 @@ def test_plugin_manager_dialog_keeps_selection_on_moved_plugin(qtbot) -> None:
 
     dialog._move_selected(1)
 
+    assert manager.reorder_calls == [[2, 1]]
     assert dialog.plugin_table.currentRow() == 1
     assert dialog._selected_plugin_id() == 1
+
+
+def test_plugin_manager_dialog_moves_selected_plugins_up_together(qtbot) -> None:
+    manager = ThreePluginManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 1, 2)
+    dialog._move_selected(-1)
+
+    assert manager.reorder_calls == [[2, 3, 1]]
+    assert _visible_plugin_ids(dialog) == [2, 3, 1]
+    assert dialog._selected_plugin_ids() == [2, 3]
+    assert dialog.plugin_tabs_dirty is True
+
+
+def test_plugin_manager_dialog_moves_selected_plugins_down_together(qtbot) -> None:
+    manager = ThreePluginManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 0, 1)
+    dialog._move_selected(1)
+
+    assert manager.reorder_calls == [[3, 1, 2]]
+    assert _visible_plugin_ids(dialog) == [3, 1, 2]
+    assert dialog._selected_plugin_ids() == [1, 2]
+
+
+def test_plugin_manager_dialog_move_skips_items_already_at_edge(qtbot) -> None:
+    manager = ThreePluginManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 0, 2)
+    dialog._move_selected(-1)
+
+    assert manager.reorder_calls == [[1, 3, 2]]
+    assert dialog._selected_plugin_ids() == [1, 3]
+
+
+def test_plugin_manager_dialog_move_buttons_follow_multi_selection_edges(qtbot) -> None:
+    dialog = PluginManagerDialog(ThreePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 0, 1)
+    dialog._sync_action_state()
+    assert dialog.top_button.isEnabled() is False
+    assert dialog.up_button.isEnabled() is False
+    assert dialog.down_button.isEnabled() is True
+    assert dialog.bottom_button.isEnabled() is True
+
+    _select_rows(dialog, 1, 2)
+    dialog._sync_action_state()
+    assert dialog.top_button.isEnabled() is True
+    assert dialog.up_button.isEnabled() is True
+    assert dialog.down_button.isEnabled() is False
+    assert dialog.bottom_button.isEnabled() is False
+
+
+def test_plugin_manager_dialog_moves_selected_plugins_to_top(qtbot) -> None:
+    manager = ThreePluginManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 1, 2)
+    dialog._move_selected_to_edge(top=True)
+
+    assert manager.reorder_calls == [[2, 3, 1]]
+    assert _visible_plugin_ids(dialog) == [2, 3, 1]
+    assert dialog._selected_plugin_ids() == [2, 3]
+    assert dialog.plugin_tabs_dirty is True
+
+    # 已在顶部再按置顶:顺序不变,不追加重排调用
+    dialog._move_selected_to_edge(top=True)
+    assert manager.reorder_calls == [[2, 3, 1]]
+
+
+def test_plugin_manager_dialog_moves_selected_plugins_to_bottom(qtbot) -> None:
+    manager = ThreePluginManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 0, 1)
+    dialog._move_selected_to_edge(top=False)
+
+    assert manager.reorder_calls == [[3, 1, 2]]
+    assert _visible_plugin_ids(dialog) == [3, 1, 2]
+    assert dialog._selected_plugin_ids() == [1, 2]
+
+
+def test_plugin_manager_dialog_top_move_ignores_view_filter(qtbot) -> None:
+    class FilteredMoveManager(FakePluginManager):
+        """名称里只有第 2、3 个含"红果",过滤后可见行 0/1 但全序位置 1/2。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.plugins = [
+                SpiderPluginConfig(
+                    id=1,
+                    source_type="local",
+                    source_value="/plugins/blue.py",
+                    display_name="蓝一",
+                    enabled=True,
+                    sort_order=0,
+                ),
+                SpiderPluginConfig(
+                    id=2,
+                    source_type="local",
+                    source_value="/plugins/hg-a.py",
+                    display_name="红果甲",
+                    enabled=True,
+                    sort_order=1,
+                ),
+                SpiderPluginConfig(
+                    id=3,
+                    source_type="local",
+                    source_value="/plugins/hg-b.py",
+                    display_name="红果乙",
+                    enabled=True,
+                    sort_order=2,
+                ),
+            ]
+
+    manager = FilteredMoveManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    dialog.search_input.setText("红果")
+    _select_rows(dialog, 0, 1)
+    dialog._sync_action_state()
+
+    # 可见行 0 已在过滤视图顶部,但完整顺序里位置是 1:置顶仍可用
+    assert dialog.top_button.isEnabled() is True
+
+    dialog._move_selected_to_edge(top=True)
+
+    assert manager.reorder_calls == [[2, 3, 1]]
+    assert _visible_plugin_ids(dialog) == [2, 3]
+
+
+def test_plugin_manager_dialog_move_failure_shows_warning(qtbot, monkeypatch) -> None:
+    manager = ThreePluginManager()
+
+    def raising_reorder(plugin_ids_in_order):
+        raise ValueError("插件列表已变化，请重新打开排序窗口")
+
+    monkeypatch.setattr(manager, "reorder_plugins", raising_reorder)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "atv_player.ui.plugin_manager_dialog.QMessageBox.warning",
+        lambda *args: warnings.append(args[2]),
+    )
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 1, 2)
+    dialog._move_selected(-1)
+    dialog._move_selected_to_edge(top=True)
+
+    assert warnings == [
+        "插件列表已变化，请重新打开排序窗口",
+        "插件列表已变化，请重新打开排序窗口",
+    ]
+    assert dialog.plugin_tabs_dirty is False
+    assert _visible_plugin_ids(dialog) == [1, 2, 3]
 
 
 def test_plugin_manager_dialog_focuses_search_input_when_shown(qtbot) -> None:

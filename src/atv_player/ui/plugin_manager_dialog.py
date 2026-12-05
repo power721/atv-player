@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 from atv_player.builtin_tab_overrides import dumps_builtin_tab_overrides_json, parse_builtin_tab_overrides_json
 from atv_player.models import BuiltinTabOverrides, SpiderPluginImportCancelled
+from atv_player.plugins.ordering import order_after_edge_move, order_after_step_move
 from atv_player.ui.async_guard import AsyncGuardMixin
 from atv_player.ui.plugin_actions import PluginActions
 from atv_player.ui.plugin_category_manager_dialog import PluginCategoryManagerDialog
@@ -113,7 +114,8 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self._initial_plugin_snapshot: dict[int, tuple] = {}
         self._initial_plugin_snapshot_captured = False
         self._all_plugins = []
-        self.resize(920, 520)
+        # 16 个动作按钮(含置顶/置底),加宽默认尺寸避免工具栏横向溢出
+        self.resize(1000, 520)
         self.content_layout().setContentsMargins(12, 4, 12, 12)
         tokens = current_tokens()
         self._default_builtin_rows = self._build_builtin_default_rows(builtin_tabs or [])
@@ -186,8 +188,10 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.category_button = QPushButton("分类管理")
         self.enable_button = QPushButton("启用")
         self.disable_button = QPushButton("禁用")
+        self.top_button = QPushButton("置顶")
         self.up_button = QPushButton("上移")
         self.down_button = QPushButton("下移")
+        self.bottom_button = QPushButton("置底")
         self.reorder_button = QPushButton("调整顺序")
         self.refresh_button = QPushButton("刷新")
         self.logs_button = QPushButton("查看日志")
@@ -241,8 +245,10 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
             self.category_button,
             self.enable_button,
             self.disable_button,
+            self.top_button,
             self.up_button,
             self.down_button,
+            self.bottom_button,
             self.reorder_button,
             self.refresh_button,
             self.logs_button,
@@ -308,8 +314,12 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.category_button.clicked.connect(self._open_category_manager_dialog)
         self.enable_button.clicked.connect(self._enable_selected)
         self.disable_button.clicked.connect(self._disable_selected)
+        self.top_button.clicked.connect(lambda: self._move_selected_to_edge(top=True))
         self.up_button.clicked.connect(lambda: self._move_selected(-1))
         self.down_button.clicked.connect(lambda: self._move_selected(1))
+        self.bottom_button.clicked.connect(
+            lambda: self._move_selected_to_edge(top=False)
+        )
         self.reorder_button.clicked.connect(self._open_reorder_dialog)
         self.refresh_button.clicked.connect(self._refresh_selected)
         self.logs_button.clicked.connect(self._show_logs)
@@ -694,8 +704,10 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
             self.category_button.setEnabled(False)
             self.enable_button.setEnabled(False)
             self.disable_button.setEnabled(False)
+            self.top_button.setEnabled(False)
             self.up_button.setEnabled(False)
             self.down_button.setEnabled(False)
+            self.bottom_button.setEnabled(False)
             self.reorder_button.setEnabled(False)
             self.refresh_button.setEnabled(False)
             self.logs_button.setEnabled(False)
@@ -705,7 +717,9 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         has_single_selection = self._has_single_selection()
         has_selected_enabled_plugin = self._has_selected_enabled_plugin()
         has_selected_disabled_plugin = self._has_selected_disabled_plugin()
-        row = self.plugin_table.currentRow() if has_single_selection else -1
+        selected_rows = self._selected_rows()
+        first_selected_row = selected_rows[0] if selected_rows else -1
+        last_selected_row = selected_rows[-1] if selected_rows else -1
         last_row = self.plugin_table.rowCount() - 1
         allow_reorder_nudge = self._is_current_order_sort()
         self.add_local_button.setEnabled(True)
@@ -716,8 +730,36 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.category_button.setEnabled(has_single_selection)
         self.enable_button.setEnabled(has_selected_disabled_plugin)
         self.disable_button.setEnabled(has_selected_enabled_plugin)
-        self.up_button.setEnabled(has_single_selection and allow_reorder_nudge and row > 0)
-        self.down_button.setEnabled(has_single_selection and allow_reorder_nudge and row >= 0 and row < last_row)
+        # 多选整体移动:可达边界看选区首/末行(选中块里只要有一行能挪就放行)。
+        # 上移/下移是相对步进,门槛用可见行;置顶/置底是完整顺序里的绝对移动,
+        # 门槛用选中项在完整顺序中的位置,过滤视图不影响。
+        selected_plugin_ids = self._selected_plugin_ids()
+        position_by_id = {
+            int(plugin.id): position
+            for position, plugin in enumerate(self._all_plugins)
+        }
+        selected_positions = [
+            position_by_id[plugin_id]
+            for plugin_id in selected_plugin_ids
+            if plugin_id in position_by_id
+        ]
+        first_selected_position = min(selected_positions, default=-1)
+        last_selected_position = max(selected_positions, default=-1)
+        last_position = len(self._all_plugins) - 1
+        self.top_button.setEnabled(
+            has_selection and allow_reorder_nudge and first_selected_position > 0
+        )
+        self.up_button.setEnabled(
+            has_selection and allow_reorder_nudge and first_selected_row > 0
+        )
+        self.down_button.setEnabled(
+            has_selection and allow_reorder_nudge and 0 <= last_selected_row < last_row
+        )
+        self.bottom_button.setEnabled(
+            has_selection
+            and allow_reorder_nudge
+            and 0 <= last_selected_position < last_position
+        )
         self.reorder_button.setEnabled(True)
         self.refresh_button.setEnabled(has_selection)
         self.logs_button.setEnabled(has_single_selection)
@@ -1079,10 +1121,35 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
     def _move_selected(self, direction: int) -> None:
         if not self._is_current_order_sort():
             return
-        plugin_id = self._selected_plugin_id()
-        if plugin_id is None:
+        selected_plugin_ids = self._selected_plugin_ids()
+        if not selected_plugin_ids:
             return
-        self.plugin_manager.move_plugin(plugin_id, direction)
+        # 多选整体移动:在完整顺序(而非过滤后的可见行)上计算,选中块组内相对顺序保持不变。
+        current_order = [int(plugin.id) for plugin in self._all_plugins]
+        new_order = order_after_step_move(
+            current_order, selected_plugin_ids, direction
+        )
+        self._persist_plugin_order(new_order)
+
+    def _move_selected_to_edge(self, *, top: bool) -> None:
+        if not self._is_current_order_sort():
+            return
+        selected_plugin_ids = self._selected_plugin_ids()
+        if not selected_plugin_ids:
+            return
+        current_order = [int(plugin.id) for plugin in self._all_plugins]
+        new_order = order_after_edge_move(current_order, selected_plugin_ids, top)
+        self._persist_plugin_order(new_order)
+
+    def _persist_plugin_order(self, new_order: list[int]) -> None:
+        current_order = [int(plugin.id) for plugin in self._all_plugins]
+        if new_order == current_order:
+            return
+        try:
+            self.plugin_manager.reorder_plugins(new_order)
+        except Exception as exc:
+            QMessageBox.warning(self, "调整顺序失败", str(exc))
+            return
         self.plugin_tabs_dirty = True
         self.reload_plugins()
 
