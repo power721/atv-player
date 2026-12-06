@@ -1830,6 +1830,78 @@ def test_main_window_reloads_only_changed_plugins_when_plugin_manager_closes(qtb
     assert window._plugin_definitions[1]["title"] == "插件2-新"
 
 
+def test_main_window_reorders_plugin_tabs_without_reloading_plugins_when_only_order_changed(qtbot, monkeypatch) -> None:
+    """纯换序关窗:零插件重载,现有页面控件复用,tab 按新顺序重排。
+
+    回归:sort_order 曾算作内容变化,170+ 插件全量重新 exec+init 卡死 UI。
+    """
+    load_all_calls: list[str] = []
+    load_changed_calls: list[tuple[str, ...]] = []
+
+    class OrderOnlyPluginManager:
+        def load_enabled_plugins(self, drive_detail_loader=None, offline_download_detail_loader=None):
+            load_all_calls.append("all")
+            return []
+
+        def load_plugins(self, plugin_ids, drive_detail_loader=None, offline_download_detail_loader=None):
+            load_changed_calls.append(tuple(str(plugin_id) for plugin_id in plugin_ids))
+            return []
+
+        def list_plugins(self):
+            # 新顺序:2 在 1 前面
+            return [
+                type("Plugin", (), {"id": "plugin-2", "enabled": True})(),
+                type("Plugin", (), {"id": "plugin-1", "enabled": True})(),
+            ]
+
+    window = MainWindow(
+        douban_controller=FakeDoubanController(),
+        telegram_controller=FakeTelegramController(),
+        live_controller=FakeLiveController(),
+        emby_controller=FakeEmbyController(),
+        jellyfin_controller=FakeJellyfinController(),
+        browse_controller=FakeBrowseController(),
+        history_controller=FakeHistoryController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        live_source_manager=FakeLiveSourceManager(),
+        plugin_manager=OrderOnlyPluginManager(),
+        spider_plugins=[
+            {"id": "plugin-1", "title": "插件1", "controller": object(), "search_enabled": True},
+            {"id": "plugin-2", "title": "插件2", "controller": object(), "search_enabled": True},
+        ],
+    )
+    qtbot.addWidget(window)
+
+    pages_before = {plugin_id: page for page, _controller, plugin_id in window._plugin_pages}
+
+    class FakeDialog:
+        def __init__(self, manager, parent=None, **kwargs) -> None:
+            self.manager = manager
+            self.builtin_tabs_saved = _NoOpSignal()
+            self.parent = parent
+            self.plugin_tabs_dirty = True
+            self.changed_plugin_ids = []
+            self.plugin_order_dirty = True
+
+        def exec(self) -> int:
+            return 1
+
+    monkeypatch.setattr(main_window_module, "PluginManagerDialog", FakeDialog)
+
+    window._open_plugin_manager()
+
+    # 不允许全量重载,也不允许逐个加载插件(load_plugins 只收到空请求)
+    assert load_all_calls == []
+    assert load_changed_calls == [()]
+    assert [definition["id"] for definition in window._plugin_definitions] == ["plugin-2", "plugin-1"]
+    assert [definition.key for definition in window._plugin_tab_definitions] == ["plugin:plugin-2", "plugin:plugin-1"]
+    pages_after = {plugin_id: page for page, _controller, plugin_id in window._plugin_pages}
+    assert pages_after.keys() == {"plugin-1", "plugin-2"}
+    # 页面控件全部复用,零重建
+    assert pages_after == pages_before
+
+
 def test_main_window_passes_config_and_save_callback_to_browse_page(qtbot) -> None:
     saved = {"count": 0}
     config = AppConfig()

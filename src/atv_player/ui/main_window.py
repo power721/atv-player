@@ -5335,8 +5335,15 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return list(loaded_plugins)
         return []
 
-    def _reload_changed_plugin_tabs(self, changed_plugin_ids: list[str]) -> bool:
-        if self._plugin_manager is None or not changed_plugin_ids:
+    def _reload_changed_plugin_tabs(
+        self,
+        changed_plugin_ids: list[str],
+        *,
+        order_only: bool = False,
+    ) -> bool:
+        # order_only:纯换序(changed 为空)不 load 任何插件,只按新顺序重排现有
+        # tab/页面;170+ 插件逐个重新 exec+init 会在 UI 线程卡死数分钟。
+        if self._plugin_manager is None or (not changed_plugin_ids and not order_only):
             return False
         list_plugins = getattr(self._plugin_manager, "list_plugins", None)
         load_plugins = getattr(self._plugin_manager, "load_plugins", None)
@@ -5653,7 +5660,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if not bool(getattr(dialog, "plugin_tabs_dirty", False)):
             return
         changed_plugin_ids = [str(plugin_id) for plugin_id in getattr(dialog, "changed_plugin_ids", []) if str(plugin_id)]
-        if self._reload_changed_plugin_tabs(changed_plugin_ids):
+        if self._reload_changed_plugin_tabs(
+            changed_plugin_ids,
+            order_only=bool(getattr(dialog, "plugin_order_dirty", False)),
+        ):
             return
         self._plugin_definitions = self._load_plugin_definitions_with_manager("load_enabled_plugins")
         self._rebuild_spider_plugin_tabs()

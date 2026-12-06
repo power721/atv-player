@@ -107,11 +107,13 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self._save_builtin_tab_overrides = save_builtin_tab_overrides or (lambda _payload: None)
         self._source_health_store = source_health_store
         self.changed_plugin_ids: list[int] = []
+        self.plugin_order_dirty = False
         self._import_in_progress = False
         self._refresh_in_progress = False
         self._refresh_target_plugin_ids: list[int] = []
         self._delete_in_progress = False
         self._initial_plugin_snapshot: dict[int, tuple] = {}
+        self._initial_plugin_order: list[int] = []
         self._initial_plugin_snapshot_captured = False
         self._all_plugins = []
         # 16 个动作按钮(含置顶/置底),加宽默认尺寸避免工具栏横向溢出
@@ -516,11 +518,16 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self._plugin_actions_cache.clear()
         plugins = self.plugin_manager.list_plugins()
         current_snapshot = self._plugin_snapshot(plugins)
+        current_order = [int(plugin.id) for plugin in plugins]
         if not self._initial_plugin_snapshot_captured:
             self._initial_plugin_snapshot = current_snapshot
+            self._initial_plugin_order = current_order
             self._initial_plugin_snapshot_captured = True
         self.changed_plugin_ids = self._diff_plugin_ids(self._initial_plugin_snapshot, current_snapshot)
-        self.plugin_tabs_dirty = bool(self.changed_plugin_ids)
+        # 顺序≠内容:纯换序不进 changed_plugin_ids(那会触发全量重载),
+        # 单独标 dirty,主窗口据此只重排 tab、不重新加载插件。
+        self.plugin_order_dirty = current_order != self._initial_plugin_order
+        self.plugin_tabs_dirty = bool(self.changed_plugin_ids) or self.plugin_order_dirty
         self._all_plugins = list(plugins)
         self._rebuild_category_filter_options(plugins)
         self._render_plugins(self._visible_plugins(self._all_plugins), selected_plugin_ids)
@@ -668,6 +675,7 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         return item
 
     def _plugin_snapshot(self, plugins) -> dict[int, tuple]:
+        """内容指纹:换序(sort_order)不算内容变化,顺序由 plugin_order_dirty 单独跟踪。"""
         snapshot: dict[int, tuple] = {}
         for plugin in plugins:
             snapshot[int(plugin.id)] = (
@@ -675,7 +683,6 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
                 plugin.source_value,
                 plugin.display_name,
                 bool(plugin.enabled),
-                int(plugin.sort_order),
                 plugin.cached_file_path,
                 int(plugin.last_loaded_at),
                 plugin.last_error,

@@ -1676,6 +1676,46 @@ def test_plugin_manager_dialog_moves_selected_plugins_to_top(qtbot) -> None:
     assert manager.reorder_calls == [[2, 3, 1]]
 
 
+def test_plugin_manager_dialog_reports_pure_reorder_as_order_only(qtbot) -> None:
+    """纯换序只标 order dirty,不进 changed_plugin_ids。
+
+    回归:sort_order 曾算作内容变化,置顶后全列表重编号,
+    170+ 插件全被当"已修改"→ 关窗触发全量重新 exec+init 卡死 UI。
+    """
+    manager = ThreePluginManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    _select_rows(dialog, 1, 2)
+    dialog._move_selected_to_edge(top=True)
+
+    assert dialog.plugin_tabs_dirty is True
+    assert dialog.plugin_order_dirty is True
+    assert dialog.changed_plugin_ids == []
+
+    # 内容变化(启用状态翻转)仍要进 changed_plugin_ids;换序后 plugins[0] 是 id=2,按 id 查
+    plugin_one = next(plugin for plugin in manager.plugins if plugin.id == 1)
+    plugin_one.enabled = not plugin_one.enabled
+    dialog.reload_plugins()
+    assert dialog.changed_plugin_ids == [1]
+    assert dialog.plugin_order_dirty is True
+
+
+def test_plugin_manager_dialog_reports_no_order_dirty_without_reorder(qtbot) -> None:
+    manager = ThreePluginManager()
+    dialog = PluginManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    manager.plugins[0].enabled = not manager.plugins[0].enabled
+    dialog.reload_plugins()
+
+    assert dialog.changed_plugin_ids == [1]
+    assert dialog.plugin_order_dirty is False
+    assert dialog.plugin_tabs_dirty is True
+
+
 def test_plugin_manager_dialog_moves_selected_plugins_to_bottom(qtbot) -> None:
     manager = ThreePluginManager()
     dialog = PluginManagerDialog(manager)
