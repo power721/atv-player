@@ -62,6 +62,52 @@ def test_loader_exposes_stable_id_from_plain_python_metadata(tmp_path: Path) -> 
     assert loaded.config.manifest_id == "02544b320a6d45de997bc0bd3975d0c060b8"
 
 
+def test_loader_reads_categories_from_plain_python_constant(tmp_path: Path) -> None:
+    plugin_path = tmp_path / "星耀4K.py"
+    plugin_path.write_text(
+        'PLUGIN_CATEGORIES = ["影视", "网盘"]\n' + PLUGIN_SOURCE,
+        encoding="utf-8",
+    )
+    loader = SpiderPluginLoader(cache_dir=tmp_path / "cache")
+    config = SpiderPluginConfig(id=7, source_type="local", source_value=str(plugin_path))
+
+    loaded = loader.load(config)
+
+    assert loaded.config.categories == "影视,网盘"
+
+
+def test_loader_reads_categories_from_secspider_package_payload(tmp_path: Path) -> None:
+    package_text, keyring = build_secspider_package(
+        'PLUGIN_CATEGORIES = ["网盘", "影视", "网盘"]\n' + PLUGIN_SOURCE,
+        name="玩偶聚合",
+    )
+    plugin_path = tmp_path / "玩偶聚合.py"
+    plugin_path.write_text(package_text, encoding="utf-8")
+    loader = SpiderPluginLoader(cache_dir=tmp_path / "cache", keyring=keyring)
+    config = SpiderPluginConfig(id=42, source_type="local", source_value=str(plugin_path))
+
+    loaded = loader.load(config)
+
+    # 加密包与明文 .py 走同一条路:解密后从模块常量取,去重保序
+    assert loaded.config.categories == "网盘,影视"
+
+
+def test_loader_keeps_stored_categories_when_source_declares_none(tmp_path: Path) -> None:
+    plugin_path = tmp_path / "无分类.py"
+    plugin_path.write_text(PLUGIN_SOURCE, encoding="utf-8")
+    loader = SpiderPluginLoader(cache_dir=tmp_path / "cache")
+    config = SpiderPluginConfig(
+        id=8,
+        source_type="local",
+        source_value=str(plugin_path),
+        categories="短剧",
+    )
+
+    loaded = loader.load(config)
+
+    assert loaded.config.categories == "短剧"
+
+
 def test_loader_can_defer_plugin_init_until_explicit_initialization(tmp_path: Path) -> None:
     plugin_path = tmp_path / "懒加载插件.py"
     plugin_path.write_text(

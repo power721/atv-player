@@ -546,6 +546,8 @@ class SpiderPluginConfig:
     plugin_version: int = 1
     category_overrides_json: str = ""
     manifest_id: str = ""
+    # 逗号拼接的插件分类(来自爬虫源码 PLUGIN_CATEGORIES / 加密包 //@tags: 头),如 "影视,网盘"。
+    categories: str = ""
 
 
 @dataclass(slots=True)

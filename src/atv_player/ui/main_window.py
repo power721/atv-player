@@ -21,6 +21,7 @@ from PySide6.QtCore import (
     QRect,
     QSize,
     Qt,
+    QSignalBlocker,
     QTimer,
     QUrl,
     Signal,
@@ -115,10 +116,13 @@ from atv_player.ui.poster_grid_page import FilterPanelExpansionState, PosterGrid
 from atv_player.ui.qt_compat import qbytearray_to_bytes, to_qbytearray
 from atv_player.ui.simplified_home_page import SimplifiedHomePage
 from atv_player.ui.theme import (
+    FlatComboBox,
+    build_form_combobox_qss,
     build_navigation_tabbar_qss,
     build_pill_button_qss,
     build_round_icon_button_qss,
     build_search_line_edit_qss,
+    configure_form_flat_combobox,
     current_resolved_theme,
     current_tokens,
 )
@@ -1260,6 +1264,8 @@ class _TabDefinition:
     page: QWidget
     search_controller: Any | None = None
     global_search_only: bool = False
+    # 插件级分类(逗号拼接,来自爬虫源码 PLUGIN_CATEGORIES),仅插件 tab 有值
+    categories: str = ""
 
 
 @dataclass(slots=True)
@@ -1301,6 +1307,14 @@ class _NavigationTabs(QWidget):
         self.plugin_overflow_button = QPushButton("更多", self)
         self.plugin_overflow_button.setCheckable(True)
         self.plugin_overflow_button.hide()
+        # 首页插件分类筛选:选项由主窗口从已启用插件动态聚合,无分类数据时保持隐藏
+        tokens = current_tokens()
+        self.plugin_category_combo = FlatComboBox(self)
+        self.plugin_category_combo.addItem("全部分类", "")
+        self.plugin_category_combo.setStyleSheet(build_form_combobox_qss(tokens, border_radius=15, min_height=26))
+        configure_form_flat_combobox(self.plugin_category_combo, tokens, border_radius=15, height=26)
+        self.plugin_category_combo.setMaxVisibleItems(12)
+        self.plugin_category_combo.hide()
         self.content_stack = QStackedWidget(self)
         self._visible_widgets: list[QWidget] = []
         layout = QVBoxLayout(self)
@@ -1310,6 +1324,7 @@ class _NavigationTabs(QWidget):
         nav_row.setContentsMargins(0, 0, 0, 0)
         nav_row.setSpacing(8)
         nav_row.addWidget(self.tab_bar, 1)
+        nav_row.addWidget(self.plugin_category_combo, 0)
         nav_row.addWidget(self.plugin_overflow_button, 0)
         self.nav_row_widget = QWidget(self)
         self.nav_row_widget.setLayout(nav_row)
@@ -1413,13 +1428,21 @@ class _NavigationTabs(QWidget):
 
     def minimumSizeHint(self) -> QSize:
         content_hint = self.content_stack.minimumSizeHint()
-        nav_height = max(self.tab_bar.minimumSizeHint().height(), self.plugin_overflow_button.minimumSizeHint().height())
+        nav_height = max(
+            self.tab_bar.minimumSizeHint().height(),
+            self.plugin_overflow_button.minimumSizeHint().height(),
+            self.plugin_category_combo.minimumSizeHint().height(),
+        )
         spacing = self.layout().spacing() if self.layout() is not None else 0
         return QSize(0, nav_height + spacing + content_hint.height())
 
     def sizeHint(self) -> QSize:
         content_hint = self.content_stack.sizeHint()
-        nav_height = max(self.tab_bar.sizeHint().height(), self.plugin_overflow_button.sizeHint().height())
+        nav_height = max(
+            self.tab_bar.sizeHint().height(),
+            self.plugin_overflow_button.sizeHint().height(),
+            self.plugin_category_combo.sizeHint().height(),
+        )
         spacing = self.layout().spacing() if self.layout() is not None else 0
         return QSize(0, nav_height + spacing + content_hint.height())
 
@@ -1579,6 +1602,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.nav_tabs = _NavigationTabs()
         self.nav_tabs.tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.plugin_overflow_button = self.nav_tabs.plugin_overflow_button
+        self.plugin_category_combo = self.nav_tabs.plugin_category_combo
+        self._plugin_category_filter = ""
+        self.plugin_category_combo.currentIndexChanged.connect(self._handle_plugin_category_filter_changed)
         self._tab_width_measure_bar = QTabBar(self)
         self._tab_width_measure_bar.setDocumentMode(True)
         self._tab_width_measure_bar.hide()
@@ -2733,6 +2759,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                     controller=controller,
                     search_enabled=callable(getattr(controller, "search_items", None)),
                     source_kind="plugin",
+                    categories=definition.categories,
                 )
         plugin_metadata_entries = self._classic_plugin_metadata_entries()
         if plugin_metadata_entries:
@@ -2768,6 +2795,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                     controller=None,
                     search_enabled=True,
                     source_kind="plugin",
+                    categories=str(getattr(plugin, "categories", "") or ""),
                 )
             )
         return entries
@@ -3125,17 +3153,26 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             total_nav_width += self._plugin_overflow_button_width() + button_spacing
         if total_nav_width <= 0:
             total_nav_width = max(self.nav_tabs.width(), 0)
+            if self.plugin_category_combo.isVisible():
+                total_nav_width -= self.plugin_category_combo.width() + button_spacing
         builtin_width = sum(
             self._plugin_tab_title_width(definition.title)
             for definition in self._visible_builtin_tab_definitions()
             if not definition.global_search_only
         )
         available = total_nav_width - builtin_width
+        plugin_definitions = self._plugin_tab_definitions
+        if self._plugin_category_filter:
+            plugin_definitions = [
+                definition
+                for definition in plugin_definitions
+                if self._plugin_category_filter in (definition.categories or "").split(",")
+            ]
         total_plugin_width = sum(
             self._plugin_tab_title_width(definition.title)
-            for definition in self._plugin_tab_definitions
+            for definition in plugin_definitions
         )
-        if self._plugin_tab_definitions and total_plugin_width > available:
+        if plugin_definitions and total_plugin_width > available:
             available -= self._plugin_overflow_button_width() + button_spacing
         return max(available, 0)
 
@@ -3145,13 +3182,21 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             visible = [definition for definition in self._plugin_tab_definitions if definition.key in restore_keys]
             hidden = [definition for definition in self._plugin_tab_definitions if definition.key not in restore_keys]
             return visible, hidden
+        definitions = self._plugin_tab_definitions
+        # 首页分类筛选:先按插件分类过滤,再做宽度分拆(放不下的仍进"更多"抽屉)
+        if self._plugin_category_filter:
+            definitions = [
+                definition
+                for definition in definitions
+                if self._plugin_category_filter in (definition.categories or "").split(",")
+            ]
         available = self._available_plugin_tab_width()
-        if not self._plugin_tab_definitions:
+        if not definitions:
             return [], []
         visible: list[_TabDefinition] = []
         hidden: list[_TabDefinition] = []
         used = 0
-        for definition in self._plugin_tab_definitions:
+        for definition in definitions:
             width = self._plugin_tab_title_width(definition.title)
             if used + width <= available:
                 visible.append(definition)
@@ -3189,6 +3234,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         return visible, hidden
 
     def _refresh_navigation_tabs(self) -> None:
+        # 单一收口:任何路径(启动异步逐个加载/插件管理器变更/重载)改完插件 tab 后都会
+        # 走到这里刷新,分类下拉选项在此重建,保证可见性判定读到最新 categories。
+        self._rebuild_plugin_category_filter_options()
         current_widget = self._active_widget or self.nav_tabs.currentWidget()
         title_overrides = self._global_search_title_overrides() if self._global_search_active else {}
         for definition in self._all_tab_definitions():
@@ -3201,6 +3249,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._hidden_plugin_tab_definitions = hidden_results
             self.plugin_overflow_button.setVisible(bool(hidden_results))
             self.plugin_overflow_button.setText(f"更多({len(hidden_results)})" if hidden_results else "更多")
+            # 全局搜索期间按搜索结果展示 tab,插件分类筛选不参与
+            self.plugin_category_combo.setVisible(False)
             if not hidden_results:
                 self._close_plugin_overflow_drawer()
         else:
@@ -3220,20 +3270,28 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             if placeholder_definition is not None:
                 self._hidden_plugin_tab_definitions = []
                 self.plugin_overflow_button.hide()
+                self.plugin_category_combo.setVisible(False)
                 self._close_plugin_overflow_drawer()
                 definitions = [*visible_builtin_definitions, placeholder_definition]
             else:
                 self._hidden_plugin_tab_definitions = hidden_plugins
                 self.plugin_overflow_button.setVisible(bool(hidden_plugins))
                 self.plugin_overflow_button.setText(f"更多({len(hidden_plugins)})" if hidden_plugins else "更多")
+                # 有分类选项(除"全部分类"外还有聚合项)才显示分类筛选下拉
+                self.plugin_category_combo.setVisible(self.plugin_category_combo.count() > 1)
                 if not hidden_plugins:
                     self._close_plugin_overflow_drawer()
                 definitions = [*visible_builtin_definitions, *visible_plugins]
 
         self.nav_tabs.blockSignals(True)
         self.nav_tabs.clear()
-        for definition in definitions:
+        for index, definition in enumerate(definitions):
             self.nav_tabs.addTab(definition.page, title_overrides.get(definition.key, definition.title))
+            if definition.categories:
+                # 首页展示插件归属分类:tab 悬停可见
+                self.nav_tabs.tab_bar.setTabToolTip(
+                    index, f"分类：{definition.categories.replace(',', '、')}"
+                )
         self.nav_tabs.blockSignals(False)
 
         if not self._global_search_active and self._restore_pending_tab_selection(definitions):
@@ -5217,7 +5275,13 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         page.selected_category_changed.connect(
             lambda category_id, page=page: self._handle_selected_category_changed(page, category_id)
         )
-        tab_definition = _TabDefinition(f"plugin:{plugin_id}", title, page, controller)
+        tab_definition = _TabDefinition(
+            f"plugin:{plugin_id}",
+            title,
+            page,
+            controller,
+            categories=str(_plugin_value(definition, "categories") or ""),
+        )
         return page, controller, plugin_id, tab_definition
 
     def _append_plugin_definition(self, definition) -> None:
@@ -5334,6 +5398,38 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._append_plugin_page_from_definition(definition)
         if not self._defer_navigation_refresh:
             self._refresh_visible_tabs()
+
+    def _rebuild_plugin_category_filter_options(self) -> None:
+        """首页分类下拉:从已启用插件的 categories 动态聚合,不硬编码词表。
+
+        无分类数据时整个下拉隐藏(零打扰);选中项被插件更新淘汰时回落"全部分类"。
+        """
+        combo = self.plugin_category_combo
+        categories: list[str] = []
+        for definition in self._plugin_tab_definitions:
+            for category in (definition.categories or "").split(","):
+                category = category.strip()
+                if category and category not in categories:
+                    categories.append(category)
+        current = self._plugin_category_filter
+        blocker = QSignalBlocker(combo)
+        combo.clear()
+        combo.addItem("全部分类", "")
+        for category in categories:
+            combo.addItem(category, category)
+        if current:
+            index = combo.findData(current)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            else:
+                self._plugin_category_filter = ""
+        del blocker
+        combo.setVisible(bool(categories))
+
+    def _handle_plugin_category_filter_changed(self, index: int) -> None:
+        del index
+        self._plugin_category_filter = str(self.plugin_category_combo.currentData() or "")
+        self._refresh_visible_tabs()
 
     def _build_placeholder_player_request(
         self, item: Any, *, source_kind: str = "plugin", source_key: str = "",

@@ -147,6 +147,13 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.enabled_filter_combo.setStyleSheet(build_form_combobox_qss(tokens, border_radius=15, min_height=26))
         configure_form_flat_combobox(self.enabled_filter_combo, tokens, border_radius=15, height=26)
         self._configure_filter_combo(self.enabled_filter_combo, minimum_contents_length=6)
+        # 插件分类筛选:选项从已装插件的 categories 动态聚合(爬虫源码 PLUGIN_CATEGORIES),
+        # 宿主不硬编码词表,未知分类照常显示。
+        self.category_filter_combo = FlatComboBox(self)
+        self.category_filter_combo.addItem("全部分类", "")
+        self.category_filter_combo.setStyleSheet(build_form_combobox_qss(tokens, border_radius=15, min_height=26))
+        configure_form_flat_combobox(self.category_filter_combo, tokens, border_radius=15, height=26)
+        self._configure_filter_combo(self.category_filter_combo, minimum_contents_length=6)
         self.sort_combo = FlatComboBox(self)
         self.sort_combo.addItem("当前顺序", "sort_order")
         self.sort_combo.addItem("名称", "name")
@@ -158,9 +165,9 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.empty_state_label = QLabel("没有匹配的插件", self)
         self.empty_state_label.hide()
 
-        self.plugin_table = QTableWidget(0, 8, self)
+        self.plugin_table = QTableWidget(0, 9, self)
         self.plugin_table.setHorizontalHeaderLabels(
-            ["名称", "来源", "版本", "地址", "启用", "状态", "最近加载", "健康"]
+            ["名称", "来源", "版本", "地址", "分类", "启用", "状态", "最近加载", "健康"]
         )
         self.plugin_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.plugin_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -172,14 +179,16 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
         self.plugin_table.setColumnWidth(1, 72)
         self.plugin_table.setColumnWidth(2, 64)
-        self.plugin_table.setColumnWidth(4, 64)
-        self.plugin_table.setColumnWidth(5, 160)
-        self.plugin_table.setColumnWidth(6, 168)
-        self.plugin_table.setColumnWidth(7, 64)
+        self.plugin_table.setColumnWidth(4, 96)
+        self.plugin_table.setColumnWidth(5, 64)
+        self.plugin_table.setColumnWidth(6, 160)
+        self.plugin_table.setColumnWidth(7, 168)
+        self.plugin_table.setColumnWidth(8, 64)
         self.add_local_button = QPushButton("添加本地插件")
         self.add_remote_button = QPushButton("添加远程插件")
         self.import_github_button = QPushButton("批量导入")
@@ -259,6 +268,7 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.filters_layout = QHBoxLayout()
         self.filters_layout.setSpacing(12)
         self.filters_layout.addWidget(self.search_input, 1)
+        self.filters_layout.addWidget(self.category_filter_combo)
         self.filters_layout.addWidget(self.enabled_filter_combo)
         self.filters_layout.addWidget(self.sort_combo)
         self.filters_layout.addWidget(self.clear_filters_button)
@@ -325,6 +335,7 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.logs_button.clicked.connect(self._show_logs)
         self.delete_button.clicked.connect(self._delete_selected)
         self.search_input.textChanged.connect(self._apply_view_filters)
+        self.category_filter_combo.currentIndexChanged.connect(self._apply_view_filters)
         self.enabled_filter_combo.currentIndexChanged.connect(self._apply_view_filters)
         self.sort_combo.currentIndexChanged.connect(self._apply_view_filters)
         self.clear_filters_button.clicked.connect(self._clear_view_filters)
@@ -511,7 +522,27 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         self.changed_plugin_ids = self._diff_plugin_ids(self._initial_plugin_snapshot, current_snapshot)
         self.plugin_tabs_dirty = bool(self.changed_plugin_ids)
         self._all_plugins = list(plugins)
+        self._rebuild_category_filter_options(plugins)
         self._render_plugins(self._visible_plugins(self._all_plugins), selected_plugin_ids)
+
+    def _rebuild_category_filter_options(self, plugins) -> None:
+        categories: list[str] = []
+        for plugin in plugins:
+            for category in str(getattr(plugin, "categories", "") or "").split(","):
+                category = category.strip()
+                if category and category not in categories:
+                    categories.append(category)
+        current = self.category_filter_combo.currentData()
+        blocker = QSignalBlocker(self.category_filter_combo)
+        self.category_filter_combo.clear()
+        self.category_filter_combo.addItem("全部分类", "")
+        for category in categories:
+            self.category_filter_combo.addItem(category, category)
+        if current:
+            index = self.category_filter_combo.findData(current)
+            if index >= 0:
+                self.category_filter_combo.setCurrentIndex(index)
+        del blocker
 
     def _apply_view_filters(self) -> None:
         selected_plugin_ids = self._selected_plugin_ids()
@@ -520,10 +551,12 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
     def _clear_view_filters(self) -> None:
         blockers = [
             QSignalBlocker(self.search_input),
+            QSignalBlocker(self.category_filter_combo),
             QSignalBlocker(self.enabled_filter_combo),
             QSignalBlocker(self.sort_combo),
         ]
         self.search_input.clear()
+        self.category_filter_combo.setCurrentIndex(0)
         self.enabled_filter_combo.setCurrentIndex(0)
         self.sort_combo.setCurrentIndex(0)
         del blockers
@@ -541,10 +574,13 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
 
     def _visible_plugins(self, plugins) -> list:
         search_term = self.search_input.text().strip().casefold()
+        category_filter = str(self.category_filter_combo.currentData() or "")
         enabled_filter = self.enabled_filter_combo.currentData()
         filtered = []
         for plugin in plugins:
             if not self._matches_search(plugin, search_term):
+                continue
+            if category_filter and category_filter not in str(plugin.categories or "").split(","):
                 continue
             if enabled_filter == "enabled" and not plugin.enabled:
                 continue
@@ -587,13 +623,14 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
             self.plugin_table.setItem(row, 1, QTableWidgetItem(_display_source_type(plugin.source_type)))
             self.plugin_table.setItem(row, 2, QTableWidgetItem(str(plugin.plugin_version)))
             self.plugin_table.setItem(row, 3, QTableWidgetItem(plugin.source_value))
-            self.plugin_table.setItem(row, 4, QTableWidgetItem("是" if plugin.enabled else "否"))
-            self.plugin_table.setItem(row, 5, QTableWidgetItem(plugin.last_error or "正常"))
+            self.plugin_table.setItem(row, 4, QTableWidgetItem(str(plugin.categories or "").replace(",", "、")))
+            self.plugin_table.setItem(row, 5, QTableWidgetItem("是" if plugin.enabled else "否"))
+            self.plugin_table.setItem(row, 6, QTableWidgetItem(plugin.last_error or "正常"))
             loaded_at = ""
             if plugin.last_loaded_at:
                 loaded_at = datetime.fromtimestamp(plugin.last_loaded_at).strftime("%Y-%m-%d %H:%M:%S")
-            self.plugin_table.setItem(row, 6, QTableWidgetItem(loaded_at))
-            self.plugin_table.setItem(row, 7, self._build_plugin_health_item(plugin))
+            self.plugin_table.setItem(row, 7, QTableWidgetItem(loaded_at))
+            self.plugin_table.setItem(row, 8, self._build_plugin_health_item(plugin))
         self.empty_state_label.setVisible(len(plugins) == 0)
         self._restore_selection(selected_plugin_ids)
         self._sync_action_state()

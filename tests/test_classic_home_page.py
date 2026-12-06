@@ -288,3 +288,32 @@ def test_classic_home_page_click_category_emits_signal(qtbot) -> None:
     page.category_tab_bar.setCurrentIndex(1)
     qtbot.wait(50)
     assert len(emitted) >= 1
+
+
+def test_classic_home_page_source_popup_groups_plugin_sources_by_category(qtbot) -> None:
+    from PySide6.QtWidgets import QLabel
+
+    from atv_player.ui.classic_home_page import ClassicHomePage, SourceEntry
+
+    entries = [
+        SourceEntry(key="douban", title="豆瓣", controller=FakePluginController(), source_kind="builtin"),
+        SourceEntry(key="plugin:1", title="星耀4K", controller=FakePluginController(), source_kind="plugin", categories="影视"),
+        SourceEntry(key="plugin:2", title="玩偶聚合", controller=FakePluginController(), source_kind="plugin", categories="网盘,影视"),
+        # 未声明分类的旧插件仍归"插件源"小节
+        SourceEntry(key="plugin:3", title="老插件", controller=FakePluginController(), source_kind="plugin"),
+    ]
+    page = ClassicHomePage(entries, initial_source_key="douban")
+    qtbot.addWidget(page)
+
+    section_titles = [
+        label.text()
+        for label in page.source_popup.findChildren(QLabel)
+        if label.objectName() == "classicSourcePopupSectionTitle"
+    ]
+
+    # 内置源在前,插件源按主分类分组(多分类只按首词分组),未分类兜底
+    assert section_titles == ["内置源", "影视", "网盘", "插件源"]
+    assert list(page.source_popup.source_buttons) == ["douban", "plugin:1", "plugin:2", "plugin:3"]
+    # 源按钮悬停展示全部分类
+    assert page.source_popup.source_button("plugin:2").toolTip() == "玩偶聚合\n分类：网盘、影视"
+    assert page.source_popup.source_button("plugin:3").toolTip() == "老插件"

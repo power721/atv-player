@@ -85,6 +85,7 @@ class SpiderPluginLoader:
         module_name = f"spider_plugin_{config.id}_{source_path.stem}"
         source_language = self._detect_source_language(source_path)
         manifest_id = config.manifest_id
+        categories = config.categories
         if source_language == "js":
             spider = NodeSpider(
                 plugin_path=source_path,
@@ -116,6 +117,16 @@ class SpiderPluginLoader:
             manifest_id = (
                 str(getattr(module, "PLUGIN_ID", "") or "").strip() or manifest_id
             )
+            # 爬虫源码顶层 PLUGIN_CATEGORIES(加密包与明文 .py 同一条路),空/非法则保留库内旧值
+            source_categories = getattr(module, "PLUGIN_CATEGORIES", None)
+            if isinstance(source_categories, (list, tuple)):
+                cleaned = [
+                    str(item).strip()
+                    for item in source_categories
+                    if str(item).strip()
+                ]
+                if cleaned:
+                    categories = ",".join(dict.fromkeys(cleaned))
             spider = spider_cls()
         initialized = False
         initialize_lock = threading.Lock()
@@ -154,6 +165,7 @@ class SpiderPluginLoader:
             plugin_version=config.plugin_version,
             category_overrides_json=config.category_overrides_json,
             manifest_id=manifest_id,
+            categories=categories,
         )
         logger.info(
             "Loaded spider plugin id=%s name=%s source_type=%s search_enabled=%s",

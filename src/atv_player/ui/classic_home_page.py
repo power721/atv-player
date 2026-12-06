@@ -29,6 +29,8 @@ class SourceEntry:
     controller: object | None
     search_enabled: bool = True
     source_kind: str = "plugin"
+    # 插件级分类(逗号拼接,首词为主分类),classic 源弹窗按主分类分组展示
+    categories: str = ""
 
 
 class ClassicSourcePopup(QWidget):
@@ -101,14 +103,12 @@ class ClassicSourcePopup(QWidget):
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.source_buttons = {}
-        grouped_entries = self._group_entries()
-        show_sections = len([entries for entries in grouped_entries.values() if entries]) > 1
+        sections = self._grouped_sections()
+        show_sections = len(sections) > 1
         row = 0
-        for source_kind, entries in grouped_entries.items():
-            if not entries:
-                continue
+        for section_title, entries in sections:
             if show_sections:
-                label = QLabel(self._SOURCE_KIND_LABELS.get(source_kind, "其他源"), self._grid_widget)
+                label = QLabel(section_title, self._grid_widget)
                 label.setObjectName("classicSourcePopupSectionTitle")
                 self._grid_layout.addWidget(label, row, 0, 1, self.COLUMN_COUNT)
                 row += 1
@@ -131,20 +131,41 @@ class ClassicSourcePopup(QWidget):
         button.setFlat(True)
         button.setStyleSheet(self._source_button_qss())
         button.setMinimumWidth(self._preferred_column_width(button.fontMetrics()))
-        button.setToolTip(entry.title)
+        button.setToolTip(
+            f"{entry.title}\n分类：{entry.categories.replace(',', '、')}" if entry.categories else entry.title
+        )
         button.clicked.connect(lambda checked=False, key=entry.key: self._select_source(key))
         return button
 
-    def _group_entries(self) -> dict[str, list[SourceEntry]]:
-        grouped: dict[str, list[SourceEntry]] = {source_kind: [] for source_kind in self._SOURCE_KIND_ORDER}
+    def _grouped_sections(self) -> list[tuple[str, list[SourceEntry]]]:
+        """按 内置源 → 插件源(按主分类分组,未分类归"插件源") → 其他源 输出弹窗小节。"""
+        builtin_entries: list[SourceEntry] = []
+        plugin_by_category: dict[str, list[SourceEntry]] = {}
+        uncategorized_plugins: list[SourceEntry] = []
+        other_sections: dict[str, list[SourceEntry]] = {}
         for entry in self._entries:
             source_kind = self._normalized_source_kind(entry)
-            grouped.setdefault(source_kind, []).append(entry)
-        return {
-            source_kind: grouped[source_kind]
-            for source_kind in (*self._SOURCE_KIND_ORDER, *grouped.keys())
-            if source_kind in grouped and grouped[source_kind]
-        }
+            if source_kind == "builtin":
+                builtin_entries.append(entry)
+                continue
+            if source_kind == "plugin":
+                primary = (getattr(entry, "categories", "") or "").split(",")[0].strip()
+                if primary:
+                    plugin_by_category.setdefault(primary, []).append(entry)
+                else:
+                    uncategorized_plugins.append(entry)
+                continue
+            other_sections.setdefault(source_kind, []).append(entry)
+        sections: list[tuple[str, list[SourceEntry]]] = []
+        if builtin_entries:
+            sections.append((self._SOURCE_KIND_LABELS["builtin"], builtin_entries))
+        for category, entries in plugin_by_category.items():
+            sections.append((category, entries))
+        if uncategorized_plugins:
+            sections.append((self._SOURCE_KIND_LABELS["plugin"], uncategorized_plugins))
+        for source_kind, entries in other_sections.items():
+            sections.append((self._SOURCE_KIND_LABELS.get(source_kind, "其他源"), entries))
+        return sections
 
     @staticmethod
     def _normalized_source_kind(entry: SourceEntry) -> str:

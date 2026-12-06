@@ -35,6 +35,8 @@ class SpiderPluginDefinition:
     controller: object
     search_enabled: bool
     sort_order: int = 0
+    # 逗号拼接的插件分类(来自爬虫源码 PLUGIN_CATEGORIES),首页按分类筛选插件 tab 用
+    categories: str = ""
 
 
 def _source_file_identity(path: Path) -> tuple[int, int] | None:
@@ -99,9 +101,10 @@ def _parse_manifest_plugin_id(entry: object) -> str:
     return str(entry.get("id") or "").strip()
 
 
-def _parse_plugin_source_metadata(source_text: str) -> tuple[str, int]:
+def _parse_plugin_source_metadata(source_text: str) -> tuple[str, int, str]:
     plugin_id = ""
     plugin_version = 1
+    plugin_categories = ""
     for raw_line in source_text.splitlines()[:16]:
         line = raw_line.strip()
         id_match = re.match(r"^//\s*@id\s*:\s*(.+?)\s*$", line)
@@ -111,6 +114,12 @@ def _parse_plugin_source_metadata(source_text: str) -> tuple[str, int]:
         version_match = re.match(r"^//\s*@version\s*:\s*(\d+)\s*$", line)
         if version_match is not None:
             plugin_version = max(1, int(version_match.group(1)))
+            continue
+        # 加密包的明文 //@tags: 头(secspider_tool 打包时从源码 PLUGIN_CATEGORIES 镜像),
+        # 让宿主不解密也能筛出分类;明文 .py 则走下方 AST 分支读常量。
+        tags_match = re.match(r"^//\s*@tags\s*:\s*(.+?)\s*$", line)
+        if tags_match is not None:
+            plugin_categories = tags_match.group(1).strip()
     try:
         module = ast.parse(source_text)
         for node in module.body:
@@ -120,16 +129,24 @@ def _parse_plugin_source_metadata(source_text: str) -> tuple[str, int]:
             name = next(
                 (target.id for target in targets if isinstance(target, ast.Name)), ""
             )
-            if name not in {"PLUGIN_ID", "PLUGIN_VERSION"}:
+            if name not in {"PLUGIN_ID", "PLUGIN_VERSION", "PLUGIN_CATEGORIES"}:
                 continue
             value = ast.literal_eval(node.value)
             if name == "PLUGIN_ID" and isinstance(value, str) and value.strip():
                 plugin_id = value.strip()
             elif name == "PLUGIN_VERSION" and isinstance(value, int):
                 plugin_version = max(1, value)
+            elif (
+                name == "PLUGIN_CATEGORIES"
+                and isinstance(value, (list, tuple))
+                and value
+            ):
+                cleaned = [str(item).strip() for item in value if str(item).strip()]
+                if cleaned:
+                    plugin_categories = ",".join(dict.fromkeys(cleaned))
     except (SyntaxError, ValueError):
         pass
-    return plugin_id, plugin_version
+    return plugin_id, plugin_version, plugin_categories
 
 
 def _raw_github_url(owner: str, repo: str, branch: str, relative_path: str) -> str:
@@ -210,7 +227,7 @@ class SpiderPluginManager:
             if source_path.suffix.lower() not in {".py", ".txt"} or not source_path.is_file():
                 continue
             try:
-                manifest_id, _ = _parse_plugin_source_metadata(
+                manifest_id, _, source_categories = _parse_plugin_source_metadata(
                     source_path.read_text(encoding="utf-8")
                 )
             except (OSError, UnicodeDecodeError):
@@ -233,6 +250,8 @@ class SpiderPluginManager:
                 source_type=plugin.source_type,
                 source_value=plugin.source_value,
                 manifest_id=manifest_id,
+                # 顺手补分类:库里空、源里读到了才写入,否则保留现值
+                categories=plugin.categories or (source_categories or None),
             )
             updated += 1
         return updated
@@ -245,6 +264,7 @@ class SpiderPluginManager:
         *,
         manifest_id: str = "",
         plugin_version: int = 1,
+        categories: str = "",
     ) -> SpiderPluginConfig:
         existing = self._repository.find_plugin_by_manifest_id(manifest_id)
         if existing is None:
@@ -254,6 +274,7 @@ class SpiderPluginManager:
                 display_name,
                 plugin_version=plugin_version,
                 manifest_id=manifest_id,
+                categories=categories,
             )
         self._repository.update_plugin(
             existing.id,
@@ -268,14 +289,17 @@ class SpiderPluginManager:
             plugin_version=plugin_version,
             category_overrides_json=existing.category_overrides_json,
             manifest_id=manifest_id,
+            # 导入期提取不到分类时保留现有值,加载成功后由 loader 回填覆盖
+            categories=categories or None,
         )
         return self._repository.get_plugin(existing.id)
 
     def add_local_plugin(self, path: str) -> None:
         manifest_id = ""
         plugin_version = 1
+        categories = ""
         if Path(path).suffix.lower() in {".py", ".txt"}:
-            manifest_id, plugin_version = _parse_plugin_source_metadata(
+            manifest_id, plugin_version, categories = _parse_plugin_source_metadata(
                 Path(path).read_text(encoding="utf-8")
             )
         plugin = self._upsert_single_plugin(
@@ -284,6 +308,7 @@ class SpiderPluginManager:
             Path(path).stem,
             manifest_id=manifest_id,
             plugin_version=plugin_version,
+            categories=categories,
         )
         self.refresh_plugin(plugin.id)
 
@@ -291,20 +316,23 @@ class SpiderPluginManager:
         name = _default_plugin_name("remote", url)
         manifest_id = ""
         plugin_version = 1
+        categories = ""
         if Path(urlparse(url).path).suffix.lower() in {".py", ".txt"}:
             try:
-                manifest_id, plugin_version = _parse_plugin_source_metadata(
+                manifest_id, plugin_version, categories = _parse_plugin_source_metadata(
                     self._fetch_text(url)
                 )
             except Exception:
                 manifest_id = ""
                 plugin_version = 1
+                categories = ""
         plugin = self._upsert_single_plugin(
             "remote",
             url,
             name,
             manifest_id=manifest_id,
             plugin_version=plugin_version,
+            categories=categories,
         )
         self.refresh_plugin(plugin.id)
 
@@ -356,6 +384,7 @@ class SpiderPluginManager:
             plugin_version=plugin.plugin_version,
             category_overrides_json=plugin.category_overrides_json,
             manifest_id=loaded.config.manifest_id,
+            categories=loaded.config.categories,
         )
         identity = _source_file_identity(self._plugin_source_path(plugin, loaded))
         if identity is None:
@@ -535,6 +564,8 @@ class SpiderPluginManager:
             controller=controller,
             search_enabled=loaded.search_enabled,
             sort_order=plugin.sort_order,
+            # 加载期源码常量(加密包解密后/明文 .py)是最新真值,库内值兜底
+            categories=loaded.config.categories or plugin.categories,
         )
 
     def _build_action_context(
@@ -758,7 +789,7 @@ class SpiderPluginManager:
                 )
                 self._repository.append_log(plugin.id, "error", str(exc))
                 continue
-            self._persist_loaded_manifest_id(plugin, loaded)
+            self._persist_loaded_plugin_metadata(plugin, loaded)
             yield self._build_plugin_definition(
                 plugin,
                     loaded,
@@ -811,7 +842,7 @@ class SpiderPluginManager:
                 )
                 self._repository.append_log(plugin.id, "error", str(exc))
                 continue
-            self._persist_loaded_manifest_id(plugin, loaded)
+            self._persist_loaded_plugin_metadata(plugin, loaded)
             definitions.append(
                 self._build_plugin_definition(
                     plugin,
@@ -822,11 +853,16 @@ class SpiderPluginManager:
             )
         return definitions
 
-    def _persist_loaded_manifest_id(
+    def _persist_loaded_plugin_metadata(
         self, plugin: SpiderPluginConfig, loaded: LoadedSpiderPlugin
     ) -> None:
+        """启动加载成功后把源码里的 manifest_id/categories 机会性回写库内(有变化才写)。"""
         manifest_id = loaded.config.manifest_id.strip()
-        if not manifest_id or manifest_id == plugin.manifest_id:
+        categories = loaded.config.categories
+        if (
+            (not manifest_id or manifest_id == plugin.manifest_id)
+            and categories == plugin.categories
+        ):
             return
         self._repository.update_plugin(
             plugin.id,
@@ -840,7 +876,8 @@ class SpiderPluginManager:
             category_overrides_json=plugin.category_overrides_json,
             source_type=plugin.source_type,
             source_value=plugin.source_value,
-            manifest_id=manifest_id,
+            manifest_id=manifest_id or plugin.manifest_id,
+            categories=categories or plugin.categories,
         )
 
 

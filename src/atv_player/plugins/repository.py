@@ -41,7 +41,8 @@ class SpiderPluginRepository:
                     config_text TEXT NOT NULL DEFAULT '',
                     plugin_version INTEGER NOT NULL DEFAULT 1,
                     category_overrides_json TEXT NOT NULL DEFAULT '',
-                    manifest_id TEXT NOT NULL DEFAULT ''
+                    manifest_id TEXT NOT NULL DEFAULT '',
+                    categories TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -54,6 +55,8 @@ class SpiderPluginRepository:
                 conn.execute("ALTER TABLE spider_plugins ADD COLUMN category_overrides_json TEXT NOT NULL DEFAULT ''")
             if "manifest_id" not in plugin_columns:
                 conn.execute("ALTER TABLE spider_plugins ADD COLUMN manifest_id TEXT NOT NULL DEFAULT ''")
+            if "categories" not in plugin_columns:
+                conn.execute("ALTER TABLE spider_plugins ADD COLUMN categories TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS spider_plugin_logs (
@@ -113,6 +116,7 @@ class SpiderPluginRepository:
         enabled: bool = True,
         plugin_version: int = 1,
         manifest_id: str = "",
+        categories: str = "",
     ) -> SpiderPluginConfig:
         with self._connect() as conn:
             next_order = conn.execute(
@@ -123,11 +127,20 @@ class SpiderPluginRepository:
                 INSERT INTO spider_plugins (
                     source_type, source_value, display_name, enabled, sort_order,
                     cached_file_path, last_loaded_at, last_error, config_text, plugin_version,
-                    category_overrides_json, manifest_id
+                    category_overrides_json, manifest_id, categories
                 )
-                VALUES (?, ?, ?, ?, ?, '', 0, '', '', ?, '', ?)
+                VALUES (?, ?, ?, ?, ?, '', 0, '', '', ?, '', ?, ?)
                 """,
-                (source_type, source_value, display_name, int(enabled), next_order, int(plugin_version), manifest_id),
+                (
+                    source_type,
+                    source_value,
+                    display_name,
+                    int(enabled),
+                    next_order,
+                    int(plugin_version),
+                    manifest_id,
+                    categories,
+                ),
             )
         return self.get_plugin(_require_lastrowid(cursor))
 
@@ -137,7 +150,7 @@ class SpiderPluginRepository:
                 """
                 SELECT id, source_type, source_value, display_name, enabled, sort_order,
                        cached_file_path, last_loaded_at, last_error, config_text, plugin_version,
-                       category_overrides_json, manifest_id
+                       category_overrides_json, manifest_id, categories
                 FROM spider_plugins
                 WHERE id = ?
                 """,
@@ -155,7 +168,7 @@ class SpiderPluginRepository:
                 """
                 SELECT id, source_type, source_value, display_name, enabled, sort_order,
                        cached_file_path, last_loaded_at, last_error, config_text, plugin_version,
-                       category_overrides_json, manifest_id
+                       category_overrides_json, manifest_id, categories
                 FROM spider_plugins
                 ORDER BY sort_order ASC, id ASC
                 """
@@ -183,6 +196,7 @@ class SpiderPluginRepository:
         source_type: str | None = None,
         source_value: str | None = None,
         manifest_id: str | None = None,
+        categories: str | None = None,
     ) -> None:
         current = None
         if (
@@ -190,6 +204,7 @@ class SpiderPluginRepository:
             or source_type is None
             or source_value is None
             or manifest_id is None
+            or categories is None
         ):
             current = self.get_plugin(plugin_id)
         if category_overrides_json is None:
@@ -204,13 +219,16 @@ class SpiderPluginRepository:
         if manifest_id is None:
             assert current is not None
             manifest_id = current.manifest_id
+        if categories is None:
+            assert current is not None
+            categories = current.categories
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE spider_plugins
                 SET source_type = ?, source_value = ?, display_name = ?, enabled = ?, cached_file_path = ?,
                     last_loaded_at = ?, last_error = ?, config_text = ?, plugin_version = ?,
-                    category_overrides_json = ?, manifest_id = ?
+                    category_overrides_json = ?, manifest_id = ?, categories = ?
                 WHERE id = ?
                 """,
                 (
@@ -225,6 +243,7 @@ class SpiderPluginRepository:
                     int(plugin_version),
                     category_overrides_json,
                     manifest_id,
+                    categories,
                     plugin_id,
                 ),
             )
@@ -263,7 +282,7 @@ class SpiderPluginRepository:
                 """
                 SELECT id, source_type, source_value, display_name, enabled, sort_order,
                        cached_file_path, last_loaded_at, last_error, config_text, plugin_version,
-                       category_overrides_json, manifest_id
+                       category_overrides_json, manifest_id, categories
                 FROM spider_plugins
                 WHERE source_value = ?
                 """,
@@ -284,7 +303,7 @@ class SpiderPluginRepository:
                 """
                 SELECT id, source_type, source_value, display_name, enabled, sort_order,
                        cached_file_path, last_loaded_at, last_error, config_text, plugin_version,
-                       category_overrides_json, manifest_id
+                       category_overrides_json, manifest_id, categories
                 FROM spider_plugins
                 WHERE manifest_id = ?
                 ORDER BY id ASC

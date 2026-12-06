@@ -1998,6 +1998,81 @@ def test_main_window_keeps_personal_tabs_before_dynamic_spider_tabs(qtbot) -> No
     ]
 
 
+def test_main_window_home_category_filter_filters_plugin_tabs(qtbot) -> None:
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        spider_plugins=[
+            {"title": "影视一号", "controller": FakeSpiderController("影视一号"), "search_enabled": True, "categories": "影视"},
+            {"title": "玩偶聚合", "controller": FakeSpiderController("玩偶聚合"), "search_enabled": True, "categories": "网盘,影视"},
+            {"title": "短剧一号", "controller": FakeSpiderController("短剧一号"), "search_enabled": True, "categories": "短剧"},
+        ],
+        plugin_manager=FakePluginManager(),
+    )
+    qtbot.addWidget(window)
+    window.resize(1400, 700)
+    window.show()
+
+    combo = window.plugin_category_combo
+    # 分类下拉动态聚合自已启用插件(保序去重),不硬编码词表
+    assert [combo.itemText(index) for index in range(combo.count())] == ["全部分类", "影视", "网盘", "短剧"]
+    assert [combo.itemData(index) for index in range(combo.count())] == ["", "影视", "网盘", "短剧"]
+
+    texts = [window.nav_tabs.tabText(index) for index in range(window.nav_tabs.count())]
+    assert "影视一号" in texts and "玩偶聚合" in texts and "短剧一号" in texts
+
+    # 选"影视":主/副分类含"影视"的插件 tab 保留,纯短剧 tab 被滤掉;内置 tab 不受影响
+    combo.setCurrentText("影视")
+    texts = [window.nav_tabs.tabText(index) for index in range(window.nav_tabs.count())]
+    assert "影视一号" in texts
+    assert "玩偶聚合" in texts
+    assert "短剧一号" not in texts
+    assert "豆瓣电影" in texts and "文件浏览" in texts
+
+    # 首页展示:插件 tab 悬停显示归属分类
+    film_tab_index = texts.index("影视一号")
+    assert window.nav_tabs.tab_bar.tabToolTip(film_tab_index) == "分类：影视"
+
+    # 回落"全部分类"恢复全部插件 tab
+    combo.setCurrentText("全部分类")
+    texts = [window.nav_tabs.tabText(index) for index in range(window.nav_tabs.count())]
+    assert "短剧一号" in texts
+
+
+def test_main_window_home_category_filter_hidden_without_categories(qtbot) -> None:
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        spider_plugins=[
+            # 老插件未声明分类:下拉保持隐藏,行为与改动前一致
+            {"title": "老插件", "controller": FakeSpiderController("老插件"), "search_enabled": True},
+        ],
+        plugin_manager=FakePluginManager(),
+    )
+    qtbot.addWidget(window)
+    window.resize(1200, 700)
+    window.show()
+
+    combo = window.plugin_category_combo
+    assert combo.count() == 1
+    assert combo.currentText() == "全部分类"
+    assert not combo.isVisibleTo(window.nav_tabs)
+
+
 def test_main_window_places_global_catalog_after_douban(qtbot) -> None:
     window = MainWindow(
         douban_controller=FakeStaticController(),

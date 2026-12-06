@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -42,6 +43,7 @@ class FakeLoader:
                 last_error=config.last_error,
                 config_text=config.config_text,
                 manifest_id=config.manifest_id,
+                categories=config.categories,
             ),
             spider=object(),
             plugin_name="",
@@ -279,6 +281,24 @@ class CategoryLoader(FakeLoader):
         )
 
 
+class DiscoveringCategoriesLoader(FakeLoader):
+    """模拟真实 loader:加载老库记录(无 categories)时从源码发现分类。"""
+
+    def load(
+        self,
+        config: SpiderPluginConfig,
+        force_refresh: bool = False,
+        initialize: bool = True,
+    ) -> LoadedSpiderPlugin:
+        loaded = super().load(config, force_refresh, initialize)
+        return LoadedSpiderPlugin(
+            config=replace(loaded.config, categories="短剧,网盘"),
+            spider=loaded.spider,
+            plugin_name=loaded.plugin_name,
+            search_enabled=loaded.search_enabled,
+        )
+
+
 def test_manager_load_plugins_loads_only_requested_enabled_plugins(tmp_path: Path) -> None:
     repository = SpiderPluginRepository(tmp_path / "app.db")
     repository.add_plugin("local", "/plugins/a.py", "插件A", enabled=True)
@@ -289,6 +309,18 @@ def test_manager_load_plugins_loads_only_requested_enabled_plugins(tmp_path: Pat
     definitions = manager.load_plugins([second.id, "999", "3"])
 
     assert [definition.id for definition in definitions] == [second.id]
+
+
+def test_manager_startup_load_persists_discovered_categories(tmp_path: Path) -> None:
+    # 老安装(库内无 categories)+ 源码已声明分类:definition 立即带真值,DB 顺手回写
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    plugin = repository.add_plugin("local", "/plugins/x.py", "短剧站")
+    manager = SpiderPluginManager(repository, DiscoveringCategoriesLoader())
+
+    definitions = manager.load_enabled_plugins()
+
+    assert definitions[0].categories == "短剧,网盘"
+    assert repository.get_plugin(plugin.id).categories == "短剧,网盘"
 
 
 def test_manager_add_remote_plugin_uses_decoded_url_filename_as_default_name(tmp_path: Path) -> None:
@@ -383,6 +415,90 @@ def test_manager_backfills_stable_id_for_existing_plain_python_plugin(tmp_path: 
     plugin = repository.get_plugin(old_plugin.id)
     assert plugin.id == old_plugin.id
     assert plugin.manifest_id == stable_id
+
+
+def test_parse_plugin_source_metadata_reads_tags_header_and_ast_constant() -> None:
+    from atv_player.plugins import _parse_plugin_source_metadata
+
+    # 加密 txt 的明文 //@tags: 头(不解密即可筛)
+    package_text = (
+        "//@name:玩偶聚合\n"
+        "//@version:3\n"
+        "//@id:81be9f99a08a4df9bfcab958ab7a6c0109d0\n"
+        "//@tags:网盘,影视\n"
+        "payload.base64:AAAA\n"
+    )
+    assert _parse_plugin_source_metadata(package_text) == (
+        "81be9f99a08a4df9bfcab958ab7a6c0109d0",
+        3,
+        "网盘,影视",
+    )
+
+    # 明文 .py 的顶层常量
+    plain_text = (
+        'PLUGIN_ID = "02544b320a6d45de997bc0bd3975d0c060b8"\n'
+        'PLUGIN_CATEGORIES = ["短剧", "网盘"]\n'
+        "class Spider: pass\n"
+    )
+    assert _parse_plugin_source_metadata(plain_text) == (
+        "02544b320a6d45de997bc0bd3975d0c060b8",
+        1,
+        "短剧,网盘",
+    )
+
+
+def test_manager_add_local_txt_plugin_imports_categories_from_tags_header(tmp_path: Path) -> None:
+    plugin_path = tmp_path / "玩偶聚合.txt"
+    plugin_path.write_text(
+        "//@id:81be9f99a08a4df9bfcab958ab7a6c0109d0\n//@version:2\n//@tags:网盘,影视\npayload.base64:AAAA\n",
+        encoding="utf-8",
+    )
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    manager = SpiderPluginManager(repository, FakeLoader())
+
+    manager.add_local_plugin(str(plugin_path))
+
+    plugin = repository.list_plugins()[0]
+    assert plugin.categories == "网盘,影视"
+
+
+def test_manager_add_local_plain_plugin_imports_categories_from_constant(tmp_path: Path) -> None:
+    plugin_path = tmp_path / "星芽短剧.py"
+    plugin_path.write_text(
+        'PLUGIN_ID = "02544b320a6d45de997bc0bd3975d0c060b8"\n'
+        'PLUGIN_CATEGORIES = ["短剧"]\nclass Spider: pass\n',
+        encoding="utf-8",
+    )
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    manager = SpiderPluginManager(repository, FakeLoader())
+
+    manager.add_local_plugin(str(plugin_path))
+
+    plugin = repository.list_plugins()[0]
+    assert plugin.categories == "短剧"
+
+
+def test_manager_refresh_persists_categories_from_loaded_plugin(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    plugin = repository.add_plugin("local", "/tmp/x.py", "X", categories="影视")
+    assert repository.get_plugin(plugin.id).categories == "影视"
+
+    class CategoryLoader(FakeLoader):
+        def load(self, config, force_refresh=False, initialize=True):
+            loaded = super().load(config, force_refresh, initialize)
+            return LoadedSpiderPlugin(
+                config=replace(loaded.config, categories="短剧,网盘"),
+                spider=loaded.spider,
+                plugin_name=loaded.plugin_name,
+                search_enabled=loaded.search_enabled,
+            )
+
+    manager = SpiderPluginManager(repository, CategoryLoader())
+    manager.refresh_plugin(plugin.id)
+
+    assert repository.get_plugin(plugin.id).categories == "短剧,网盘"
 
 
 def test_manager_import_github_repository_imports_manifest_plugins_and_disables_invalid_entries(tmp_path: Path) -> None:

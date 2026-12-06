@@ -57,6 +57,7 @@ class FakePluginManager:
                 sort_order=0,
                 config_text="token=local",
                 plugin_version=3,
+                categories="影视,网盘",
             ),
             SpiderPluginConfig(
                 id=2,
@@ -68,6 +69,7 @@ class FakePluginManager:
                 last_error="下载失败",
                 config_text="token=remote\ncookie=1\n",
                 plugin_version=7,
+                categories="网盘",
             ),
         ]
         self.logs = {
@@ -320,8 +322,8 @@ def test_plugin_manager_dialog_shows_health_badge_from_store(qtbot, tmp_path) ->
     qtbot.addWidget(dialog)
     dialog.show()
 
-    health_0 = dialog.plugin_table.item(0, 7)
-    health_1 = dialog.plugin_table.item(1, 7)
+    health_0 = dialog.plugin_table.item(0, 8)
+    health_1 = dialog.plugin_table.item(1, 8)
     assert health_0 is not None and health_0.text() == "●"
     assert health_1 is not None and health_1.text() == "●"
     # 第一行(健康)绿色,第二行(异常)红色
@@ -341,9 +343,11 @@ def test_plugin_manager_dialog_renders_rows_and_status(qtbot) -> None:
     assert dialog.plugin_table.item(0, 0).text() == "本地A"
     assert dialog.plugin_table.item(0, 1).text() == "本地"
     assert dialog.plugin_table.item(0, 2).text() == "3"
+    assert dialog.plugin_table.item(0, 4).text() == "影视、网盘"
     assert dialog.plugin_table.item(1, 1).text() == "远程"
     assert dialog.plugin_table.item(1, 2).text() == "7"
-    assert dialog.plugin_table.item(1, 5).text() == "下载失败"
+    assert dialog.plugin_table.item(1, 4).text() == "网盘"
+    assert dialog.plugin_table.item(1, 6).text() == "下载失败"
 
 
 def test_plugin_manager_dialog_renders_search_filter_sort_controls(qtbot) -> None:
@@ -372,6 +376,17 @@ def test_plugin_manager_dialog_renders_search_filter_sort_controls(qtbot) -> Non
     assert dialog.sort_combo.property("flat_combo_field_bg") == tokens.input_bg
     assert dialog.sort_combo.property("flat_combo_border_color") == tokens.input_border
     assert dialog.sort_combo.property("flat_combo_height") == 26
+    assert isinstance(dialog.category_filter_combo, FlatComboBox)
+    assert dialog.category_filter_combo.currentText() == "全部分类"
+    assert dialog.category_filter_combo.currentData() == ""
+    assert dialog.category_filter_combo.sizeAdjustPolicy() == QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+    assert dialog.category_filter_combo.minimumContentsLength() == 6
+    assert dialog.category_filter_combo.maxVisibleItems() == 12
+    assert dialog.category_filter_combo.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Preferred
+    assert dialog.category_filter_combo.styleSheet() != ""
+    assert dialog.category_filter_combo.property("flat_combo_field_bg") == tokens.input_bg
+    assert dialog.category_filter_combo.property("flat_combo_border_color") == tokens.input_border
+    assert dialog.category_filter_combo.property("flat_combo_height") == 26
     assert dialog.clear_filters_button.text() == "清空"
     assert dialog.filters_layout.spacing() == 12
 
@@ -387,7 +402,7 @@ def test_plugin_manager_dialog_filter_combos_reserve_minimum_width_for_longest_l
     dialog = PluginManagerDialog(FakePluginManager())
     qtbot.addWidget(dialog)
 
-    for combo in (dialog.enabled_filter_combo, dialog.sort_combo):
+    for combo in (dialog.enabled_filter_combo, dialog.sort_combo, dialog.category_filter_combo):
         longest_label_width = max(combo.fontMetrics().horizontalAdvance(combo.itemText(index)) for index in range(combo.count()))
         left_padding = int(combo.property("flat_combo_left_padding") or 12)
         indicator_padding = int(combo.property("flat_combo_indicator_padding") or 40)
@@ -450,6 +465,35 @@ def test_plugin_manager_dialog_filters_enabled_state(qtbot) -> None:
 
     dialog.enabled_filter_combo.setCurrentText("仅禁用")
     assert _visible_plugin_ids(dialog) == [2]
+
+
+def test_plugin_manager_dialog_aggregates_and_filters_by_category(qtbot) -> None:
+    dialog = PluginManagerDialog(FakePluginManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    # 分类下拉动态聚合自已装插件(保序、无重复),不硬编码词表
+    combo = dialog.category_filter_combo
+    assert [combo.itemText(index) for index in range(combo.count())] == ["全部分类", "影视", "网盘"]
+    assert [combo.itemData(index) for index in range(combo.count())] == ["", "影视", "网盘"]
+    assert _visible_plugin_ids(dialog) == [1, 2]
+
+    # 多分类插件出现在它所属的每个分类筛选下
+    combo.setCurrentText("影视")
+    assert _visible_plugin_ids(dialog) == [1]
+    combo.setCurrentText("网盘")
+    assert _visible_plugin_ids(dialog) == [1, 2]
+
+    # 与启用状态筛选可叠加
+    dialog.enabled_filter_combo.setCurrentText("仅禁用")
+    assert _visible_plugin_ids(dialog) == [2]
+    dialog.enabled_filter_combo.setCurrentText("全部")
+
+    # 清空按钮把分类筛选一并复位
+    combo.setCurrentText("影视")
+    dialog.clear_filters_button.click()
+    assert combo.currentText() == "全部分类"
+    assert _visible_plugin_ids(dialog) == [1, 2]
 
 
 def test_plugin_manager_dialog_sorts_by_name_without_mutating_manager_order(qtbot) -> None:
@@ -615,13 +659,15 @@ def test_plugin_manager_dialog_stretches_source_column_to_fill_width(qtbot) -> N
     assert header.sectionResizeMode(1) == QHeaderView.ResizeMode.Fixed
     assert header.sectionResizeMode(2) == QHeaderView.ResizeMode.Fixed
     assert header.sectionResizeMode(4) == QHeaderView.ResizeMode.Fixed
-    assert header.sectionResizeMode(5) == QHeaderView.ResizeMode.Interactive
-    assert header.sectionResizeMode(6) == QHeaderView.ResizeMode.Fixed
+    assert header.sectionResizeMode(5) == QHeaderView.ResizeMode.Fixed
+    assert header.sectionResizeMode(6) == QHeaderView.ResizeMode.Interactive
+    assert header.sectionResizeMode(7) == QHeaderView.ResizeMode.Fixed
     assert dialog.plugin_table.columnWidth(1) >= 60
     assert dialog.plugin_table.columnWidth(2) >= 50
-    assert dialog.plugin_table.columnWidth(4) >= 50
-    assert dialog.plugin_table.columnWidth(5) >= 120
-    assert dialog.plugin_table.columnWidth(6) >= 150
+    assert dialog.plugin_table.columnWidth(4) >= 80
+    assert dialog.plugin_table.columnWidth(5) >= 50
+    assert dialog.plugin_table.columnWidth(6) >= 120
+    assert dialog.plugin_table.columnWidth(7) >= 150
     assert dialog.plugin_table.viewport().width() >= 900
 
 
