@@ -116,3 +116,15 @@ danmu_api 相对 atv-player **最大能力落差**，但 atv-player 设计列为
 **逐项核对免对齐**：8152715 弹幕排序（processing/subtitle 已按时间排）、78f7377 腾讯集标题/时长（已用 play_title/video_subtitle/timeLong）、3cbf474 爱奇艺集数补齐（mesh `itemNumber` 独立取数不靠标题）、e7fb658 B站 proto 标签 varint（atv-player 解析器本就 varint + 按 wire type 跳过）、1c9340f 模型 null 缺省（Python `get`/isinstance 无 JS 解构默认值坑）、249cbe5 TMDB 检索词（danmaku 匹配不用 TMDB）。
 
 **架构不同/无此功能判无关**：aiyifan×2、hanjutv（无此源）、merge×3（无跨源合并功能）、NipaPlay 中转×3（需登录的自建机制）、local-danmu×4（无本地弹幕管理）、cache/forward/widget/ui/ci/docs。
+
+---
+
+## 2026-12-06 对齐落地记录（danmu_api 4c86579..74bb105，54 实质提交）
+
+**已对齐：**
+- **B站分集按集号排序**（d8f131c/#565）：番剧详情接口返回顺序与 ep_id 均可能与集号不一致（ep_id 常与集号反向）；`_season_search_items_from_payload` 集号全部可提取时按集号升序，任一提取失败保持接口原序。atv-player 从不按 ep_id 重排（无上游那个自伤 bug），但对"接口本身乱序"同样暴露，默认选取与截断受益。
+- **标题尾部括号年份重试**（78f859e/#560 标题部分）：`episode_title_matches` 精确比对未命中时剥掉尾部 `(2024)`/【2024】/[2024]/（2024）年份注记再重试——上游语义"精确键优先，仅未命中才忽略年份"。系列 key（`build_danmaku_series_key`）**有意不改**：三体(2020动画)/三体(2023剧) 这类同名异作靠年份区分，偏好层不能折叠。
+
+**逐项核对免对齐**：28db7c5 首季末尾数字（续作序号门已覆盖，冒烟验证"错爱2"系列保留、错爱(2007)电影与外传拒）；ce2d270+d28c531 iqiyi 集号判定/改写（我们分集名不经 album_order 合成，itemNumber 仅用于展开启发式）；2a61576 youku 平台 seq（我们走网页 component API，集号取自 displayName/showVideoStage 文本=平台声明序号，与 openapi seq 语义等价）；82f7d05 缓存键纳入偏移签名（ASS 缓存键已含 `time_offset_seconds`，XML 缓存存原始弹幕）；78f859e S00 部分 + c1c8f4d（`S00E01`→第1集，与上游"特别篇映射正常季集"语义一致；Emby 文件名解析属其 favorites 场景）。
+
+**架构不同/无此功能判无关**：match-recovery 全家（46a7bc5/ee467f1/384c60c/d8c5677/cf87903/8d50436/aebe8b1/e603dd1/0d28679/4c7bab7——favorites 恢复引擎，atv-player 有 season_alignment+两层记忆）；1bb109e 多源时点去重容差（无多源合并）；2e7eefd TITLE_PLATFORM_MAP（偏好系统已等价）；0eb9c33/619612b/22f545d dandan-api 服务端内部（我们是客户端）；5aaa010 ASS 输出（自渲染）；95f60dd/4e96c32 lanerc/5dm 新源（可选功能暂不加）；f8ef25a 集过滤正则（无此配置）；9255809 local-danmu；e93dc46/89a1d17 hongguo（网页链路 vs 我们 app API 在 atv-spiders）；05e62bc/e78bfe4/21aa21a/2636d63/74bb105/trace×2/ai/forward/test 其余基础设施。

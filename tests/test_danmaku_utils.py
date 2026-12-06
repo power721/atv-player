@@ -735,3 +735,19 @@ def test_play_item_episode_number_extension_strip_keeps_guards() -> None:
     # 分辨率数字不是集号;无数字文件名不硬造
     assert _play_item_episode_number(item_with_title("1920x1080.mp4")) is None
     assert _play_item_episode_number(item_with_title("仙逆.mp4")) is None
+
+
+def test_episode_title_matches_ignores_trailing_release_year_on_fallback() -> None:
+    # 精确比对未命中时剥掉标题尾部括号年份再重试(对齐 danmu_api #560):
+    # 网盘文件名/元数据常带"(2024)"式年份注记,平台候选名通常不带
+    assert episode_title_matches("错爱 (2024) 第1集", "错爱 第1集") is True
+    assert episode_title_matches(
+        "变形金刚3：月黑之时(2011)", "变形金刚3：月黑之时"
+    ) is True
+    assert episode_title_matches("凡人修仙传【2024】 第2集", "凡人修仙传 第2集") is True
+    assert episode_title_matches("错爱 第1集", "错爱 (2024) 第1集") is True
+    # 年份重试不吞正常不匹配:异剧照拒、续作序号门照旧
+    assert episode_title_matches("错爱 (2024) 第1集", "完美世界 第1集") is False
+    assert episode_title_matches("错爱 (2024) 第1集", "错爱2 后传 第1集") is False
+    # 粘连年份("错爱2024")无括号信息,不参与重试
+    assert episode_title_matches("错爱2024第1集", "错爱 第1集") is False

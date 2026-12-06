@@ -987,3 +987,124 @@ def test_expand_page_url_expands_season_from_douban_ss_url() -> None:
     assert 1001 in ep_ids and 1002 in ep_ids
     # 展开的 item 应写入 _metadata_by_url，供 resolve 复用
     assert all(provider._metadata_by_url.get(item.url) is item for item in items if item.ep_id)
+
+
+def test_bilibili_season_expansion_sorts_episodes_by_number() -> None:
+    # 详情接口返回顺序与集号不一致时按集号升序(ep_id 还常与集号反向),
+    # 对齐 danmu_api #565
+    def fake_get(url: str, **kwargs):
+        params = kwargs.get("params") or {}
+        if "x/frontend/finger/spi" in url:
+            return JsonResponse(
+                {"code": 0, "data": {"b_3": "buvid3-demo", "b_4": "buvid4-demo"}}
+            )
+        if "x/web-interface/nav" in url:
+            return JsonResponse(
+                {
+                    "code": 0,
+                    "data": {
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/abc123.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/def456.png",
+                        }
+                    },
+                }
+            )
+        if "search/type" in url:
+            if params["search_type"] == "media_bangumi":
+                return JsonResponse(
+                    {
+                        "code": 0,
+                        "data": {
+                            "result": [
+                                {
+                                    "title": "乱序番",
+                                    "season_id": 111,
+                                    "url": "//www.bilibili.com/bangumi/play/ss111",
+                                }
+                            ]
+                        },
+                    }
+                )
+            return JsonResponse({"code": 0, "data": {"result": []}})
+        if "pgc/view/web/season" in url and params.get("season_id") == 111:
+            return JsonResponse(
+                {
+                    "code": 0,
+                    "result": {
+                        "title": "乱序番",
+                        "main_section": {
+                            "episodes": [
+                                {
+                                    "ep_id": 92003,
+                                    "cid": 3003,
+                                    "share_copy": "乱序番 第3集",
+                                    "duration": 1400,
+                                },
+                                {
+                                    "ep_id": 92001,
+                                    "cid": 3001,
+                                    "share_copy": "乱序番 第1集",
+                                    "duration": 1300,
+                                },
+                                {
+                                    "ep_id": 92002,
+                                    "cid": 3002,
+                                    "share_copy": "乱序番 第2集",
+                                    "duration": 1350,
+                                },
+                            ]
+                        },
+                    },
+                }
+            )
+        return JsonResponse({"code": 0, "data": {}}, text="")
+
+    provider = BilibiliDanmakuProvider(get=fake_get)
+
+    items = provider.search("乱序番")
+
+    assert [item.name for item in items] == [
+        "乱序番 第1集",
+        "乱序番 第2集",
+        "乱序番 第3集",
+    ]
+    assert [item.ep_id for item in items] == [92001, 92002, 92003]
+
+
+def test_bilibili_season_expansion_keeps_api_order_when_number_missing() -> None:
+    # 任一分集提取不到集号时保持接口返回顺序,不做部分排序
+    def no_request(*args, **kwargs):
+        raise AssertionError("no request expected")
+
+    provider = BilibiliDanmakuProvider(get=no_request)
+    payload = {
+        "result": {
+            "main_section": {
+                "episodes": [
+                    {
+                        "ep_id": 93002,
+                        "cid": 3102,
+                        "share_copy": "无号番 后篇",
+                        "duration": 1400,
+                    },
+                    {
+                        "ep_id": 93001,
+                        "cid": 3101,
+                        "share_copy": "无号番 第1集",
+                        "duration": 1300,
+                    },
+                ]
+            }
+        }
+    }
+    item = DanmakuSearchItem(
+        provider="bilibili",
+        name="无号番",
+        url="https://www.bilibili.com/bangumi/play/ss222",
+        season_id=222,
+    )
+
+    items = provider._season_search_items_from_payload(item, payload, "无号番")
+
+    assert [entry.name for entry in items] == ["无号番 后篇", "无号番 第1集"]

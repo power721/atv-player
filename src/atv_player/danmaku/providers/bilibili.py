@@ -15,7 +15,11 @@ import httpx
 from atv_player.danmaku.errors import DanmakuResolveError, DanmakuSearchError
 from atv_player.danmaku.models import DanmakuRecord, DanmakuSearchItem
 from atv_player.danmaku.providers._concurrency import iter_bounded_settled
-from atv_player.danmaku.utils import normalize_name, similarity_score
+from atv_player.danmaku.utils import (
+    extract_episode_number,
+    normalize_name,
+    similarity_score,
+)
 
 
 _SEARCH_TYPE_PRIORITY = {"media_bangumi": 0, "media_ft": 1}
@@ -299,6 +303,17 @@ class BilibiliDanmakuProvider:
                     search_type=item.search_type,
                 )
             )
+        # 详情接口返回的分集顺序可能与集号不一致(ep_id 还常与集号反向);
+        # 集号全部可提取时按集号升序,任一提取失败保持接口原序(对齐 danmu_api #565)。
+        episode_numbers = [extract_episode_number(entry.name) for entry in output]
+        if output and all(number is not None for number in episode_numbers):
+            output = [
+                entry
+                for _number, entry in sorted(
+                    zip(episode_numbers, output, strict=True),
+                    key=lambda pair: pair[0],
+                )
+            ]
         return output
 
     def _season_episode_name(self, series_title: str, episode: dict) -> str:

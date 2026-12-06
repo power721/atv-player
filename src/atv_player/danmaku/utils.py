@@ -895,6 +895,17 @@ def similarity_score(left: str, right: str) -> float:
     return SequenceMatcher(None, _simplify_name(left), _simplify_name(right)).ratio()
 
 
+# 标题尾部括号年份注记(全/半角圆括号、方括号、【】),精确比对不中才剥掉重试;
+# 粘连形式("错爱2024")无括号信息,不参与重试(对齐 danmu_api #560 的模式)。
+_TRAILING_RELEASE_YEAR_RE = re.compile(
+    r"\s*[（(［\[【]\s*(?:19|20)\d{2}\s*[)）\]］】]\s*$"
+)
+
+
+def _strip_trailing_release_year(name: str) -> str:
+    return _TRAILING_RELEASE_YEAR_RE.sub("", str(name)).strip()
+
+
 def episode_title_matches(target: str, candidate: str) -> bool:
     if _has_sequel_number_mismatch(target, candidate):
         return False
@@ -902,7 +913,24 @@ def episode_title_matches(target: str, candidate: str) -> bool:
     candidate_base = _simplify_name(strip_episode_suffix(candidate))
     if not target_base or not candidate_base:
         return True
-    return candidate_base == target_base or candidate_base.startswith(target_base)
+    if candidate_base == target_base or candidate_base.startswith(target_base):
+        return True
+    # 精确比对未命中时忽略标题尾部括号年份再重试(对齐 danmu_api #560):网盘
+    # 文件名/元数据常带"(2024)"式年份注记,平台候选名通常不带。年份本身仍是
+    # 区分同名异作的信息,只在重试时放弃,主比对保持严格。
+    def _yearless(name: str) -> str:
+        return _simplify_name(_strip_trailing_release_year(strip_episode_suffix(name)))
+
+    target_yearless = _yearless(target)
+    candidate_yearless = _yearless(candidate)
+    if target_yearless != target_base or candidate_yearless != candidate_base:
+        if not target_yearless or not candidate_yearless:
+            return False
+        return (
+            candidate_yearless == target_yearless
+            or candidate_yearless.startswith(target_yearless)
+        )
+    return False
 
 
 def episode_matches_request(candidate: str, requested_episode: int, target: str) -> bool:
