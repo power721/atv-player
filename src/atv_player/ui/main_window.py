@@ -3950,11 +3950,16 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 page.ensure_loaded()
                 return
 
-    def _overflow_drawer_items(self) -> list[tuple[str, str, bool]]:
+    def _overflow_drawer_items(self) -> list[tuple]:
         active_key = self._tab_key_for_widget(self._active_widget or self.nav_tabs.currentWidget())
         title_overrides = self._global_search_title_overrides() if self._global_search_active else {}
         return [
-            (definition.key, title_overrides.get(definition.key, definition.title), definition.key == active_key)
+            (
+                definition.key,
+                title_overrides.get(definition.key, definition.title),
+                definition.key == active_key,
+                definition.categories,
+            )
             for definition in self._hidden_plugin_tab_definitions
         ]
 

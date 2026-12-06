@@ -2073,6 +2073,49 @@ def test_main_window_home_category_filter_hidden_without_categories(qtbot) -> No
     assert not combo.isVisibleTo(window.nav_tabs)
 
 
+def test_plugin_tab_drawer_shows_category_tooltip(qtbot) -> None:
+    from atv_player.ui.plugin_tab_drawer import PluginTabDrawer
+
+    drawer = PluginTabDrawer()
+    qtbot.addWidget(drawer)
+    drawer.set_plugins(
+        [
+            ("plugin:1", "玩偶聚合", True, "网盘,影视"),
+            ("plugin:2", "老插件", False),
+        ]
+    )
+
+    assert drawer.list_widget.item(0).toolTip() == "分类：网盘、影视"
+    # 未声明分类的条目不加提示
+    assert drawer.list_widget.item(1).toolTip() == ""
+
+
+def test_main_window_overflow_drawer_items_carry_categories(qtbot) -> None:
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        spider_plugins=[
+            {"title": "玩偶聚合", "controller": FakeSpiderController("玩偶聚合"), "search_enabled": True, "categories": "网盘,影视"},
+        ],
+        plugin_manager=FakePluginManager(),
+    )
+    qtbot.addWidget(window)
+
+    # 模拟插件 tab 全部溢出到"更多"抽屉
+    window._hidden_plugin_tab_definitions = list(window._plugin_tab_definitions)
+    window._sync_plugin_overflow_drawer()
+
+    item = next(entry for entry in window._plugin_overflow_drawer.visible_items() if entry.text() == "玩偶聚合")
+    assert item.toolTip() == "分类：网盘、影视"
+
+
 def test_main_window_places_global_catalog_after_douban(qtbot) -> None:
     window = MainWindow(
         douban_controller=FakeStaticController(),

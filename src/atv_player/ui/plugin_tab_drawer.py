@@ -44,7 +44,8 @@ class PluginTabDrawer(QWidget):
         escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         escape_shortcut.activated.connect(self.close_requested.emit)
 
-    def set_plugins(self, items: list[tuple[str, str, bool]]) -> None:
+    def set_plugins(self, items: list[tuple]) -> None:
+        # 条目形态: (key, title, active) 或 (key, title, active, categories)
         self._items = list(items)
         self._apply_filter()
 
@@ -76,11 +77,15 @@ class PluginTabDrawer(QWidget):
         keyword = self.search_edit.text().strip().lower()
         self.list_widget.clear()
         active_item: QListWidgetItem | None = None
-        for key, title, active in self._items:
+        for entry in self._items:
+            key, title, active = entry[0], entry[1], entry[2]
             if keyword and keyword not in title.lower():
                 continue
             item = QListWidgetItem(title)
             item.setData(Qt.ItemDataRole.UserRole, key)
+            if len(entry) > 3 and entry[3]:
+                # 插件归属分类,与导航 tab 悬停提示同口径
+                item.setToolTip(f"分类：{str(entry[3]).replace(',', '、')}")
             if active:
                 font = item.font()
                 font.setBold(True)
