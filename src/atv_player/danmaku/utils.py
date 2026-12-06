@@ -804,6 +804,8 @@ def match_provider(reg_src: str) -> str | None:
         return "sohu"
     if "miguvideo.com" in host:
         return "migu"
+    if "ixigua.com" in host:
+        return "xigua"
     return None
 
 

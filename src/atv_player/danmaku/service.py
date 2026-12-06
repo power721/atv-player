@@ -20,6 +20,7 @@ from atv_player.danmaku.providers import (
     RenrenDanmakuProvider,
     SohuDanmakuProvider,
     TencentDanmakuProvider,
+    XiguaDanmakuProvider,
     YoukuDanmakuProvider,
 )
 from atv_player.danmaku.providers._concurrency import iter_bounded_settled
@@ -105,6 +106,7 @@ _PROVIDER_LABELS = {
     "sohu": "搜狐",
     "migu": "咪咕",
     "renren": "人人",
+    "xigua": "西瓜",
     "dandan": "弹弹Play",
     "bahamut": "巴哈姆特",
     "animeko": "Animeko",
@@ -1081,6 +1083,7 @@ def create_default_danmaku_service(
         "sohu": SohuDanmakuProvider(get=get),
         "migu": MiguDanmakuProvider(get=get, post=post),
         "renren": RenrenDanmakuProvider(get=get),
+        "xigua": XiguaDanmakuProvider(get=get),
         "dandan": DandanDanmakuProvider(get=get, base_url_loader=dandan_base_url_loader),
         "bahamut": BahamutDanmakuProvider(get=get),
         "animeko": AnimekoDanmakuProvider(get=get, post=post),
@@ -1094,6 +1097,7 @@ def create_default_danmaku_service(
         "sohu",
         "migu",
         "renren",
+        "xigua",
         "dandan",
         "bahamut",
         "animeko",
