@@ -1331,6 +1331,22 @@ class _NavigationTabs(QWidget):
         layout.addWidget(self.nav_row_widget)
         layout.addWidget(self.content_stack, 1)
         self.tab_bar.currentChanged.connect(self._handle_tab_bar_changed)
+        # 抽屉插件页显示时 Qt6 无法把 currentIndex 清回 -1(setCurrentIndex(-1) 在有 tab 时被
+        # 静默忽略),栏上残留旧索引:点击该 tab 不会触发 currentChanged,须在鼠标释放时补齐
+        self.tab_bar.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        if (
+            obj is self.tab_bar
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            index = self.tab_bar.tabAt(event.position().toPoint())
+            if index >= 0 and index == self.tab_bar.currentIndex():
+                widget = self.widget(index)
+                if widget is not None and self.currentWidget() is not widget:
+                    self.setCurrentIndex(index)
+        return super().eventFilter(obj, event)
 
     def _handle_tab_bar_changed(self, index: int) -> None:
         widget = self.widget(index)
@@ -1394,8 +1410,14 @@ class _NavigationTabs(QWidget):
         widget = self.widget(index)
         if widget is None:
             return
+        previous_widget = self.currentWidget()
+        previous_index = self.tab_bar.currentIndex()
         self.tab_bar.setCurrentIndex(index)
         self.content_stack.setCurrentWidget(widget)
+        # 抽屉页停留期间栏上索引未变(见 __init__ 注释),此时切回该 tab 不会触发
+        # tab_bar.currentChanged,须自行补发通知
+        if previous_index == index and previous_widget is not widget and not self.signalsBlocked():
+            self.currentChanged.emit(index)
 
     def setCurrentWidget(self, widget: QWidget) -> None:
         if not _is_valid_qt_widget(widget):
@@ -1410,10 +1432,10 @@ class _NavigationTabs(QWidget):
             if previous_index == index and previous_widget is not widget and not self.signalsBlocked():
                 self.currentChanged.emit(index)
             return
+        # 隐藏插件/内置页无可见 tab:Qt6 有 tab 时 setCurrentIndex(-1) 是静默 no-op,
+        # 栏上索引残留旧 tab。选中态视觉由 hiddenPluginActive/hiddenTabActive QSS 压平,
+        # 点击残留 tab 的补齐靠 eventFilter。
         previous_index = self.tab_bar.currentIndex()
-        self.tab_bar.blockSignals(True)
-        self.tab_bar.setCurrentIndex(-1)
-        self.tab_bar.blockSignals(False)
         self.content_stack.setCurrentWidget(widget)
         if not self.signalsBlocked() and (previous_index != -1 or previous_widget is not widget):
             self.currentChanged.emit(-1)

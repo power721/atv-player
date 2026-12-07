@@ -3866,6 +3866,82 @@ def test_main_window_selecting_hidden_plugin_from_drawer_switches_content_withou
     assert window.nav_tabs.tab_bar.property("hiddenPluginActive") is False
 
 
+def _drawer_tab_bar_click_setup(qtbot, monkeypatch):
+    controllers = [CountingSpiderController(f"插件{i}") for i in range(1, 4)]
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        spider_plugins=[
+            {"id": f"plugin-{index}", "title": f"插件{index}", "controller": controller, "search_enabled": True}
+            for index, controller in enumerate(controllers, start=1)
+        ],
+        plugin_manager=WidthAwarePluginManager(),
+    )
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "_available_plugin_tab_width", lambda: 100)
+    monkeypatch.setattr(window, "_plugin_tab_title_width", lambda title: 88)
+    window.show()
+    window._refresh_navigation_tabs()
+
+    def tab_index_by_title(title: str) -> int:
+        for index in range(window.nav_tabs.count()):
+            if window.nav_tabs.tabText(index) == title:
+                return index
+        raise AssertionError(f"tab not found: {title}")
+
+    return window, tab_index_by_title
+
+
+def test_main_window_clicking_stale_tab_after_hidden_plugin_selection_switches_back(qtbot, monkeypatch) -> None:
+    window, tab_index_by_title = _drawer_tab_bar_click_setup(qtbot, monkeypatch)
+    tab_bar = window.nav_tabs.tab_bar
+    history_index = tab_index_by_title("播放记录")
+
+    qtbot.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(history_index).center())
+    assert window.nav_tabs.currentWidget() is window.history_page
+
+    window._open_plugin_overflow_drawer()
+    window._plugin_overflow_drawer.select_plugin_by_title("插件3")
+    plugin_page = window._plugin_pages[2][0]
+    assert window.nav_tabs.currentWidget() is plugin_page
+    # Qt6 有 tab 时 setCurrentIndex(-1) 是静默 no-op,栏上索引残留旧的"播放记录"
+    assert tab_bar.currentIndex() == history_index
+
+    # 再点残留索引指向的"播放记录"必须能切回(eventFilter 补齐死点击)
+    qtbot.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(history_index).center())
+
+    assert window.nav_tabs.currentWidget() is window.history_page
+    assert window._active_widget is window.history_page
+    assert window.nav_tabs.tab_bar.property("hiddenPluginActive") is False
+    assert window.plugin_overflow_button.isChecked() is False
+
+
+def test_main_window_set_current_index_reattaches_stale_tab_after_hidden_plugin_selection(qtbot, monkeypatch) -> None:
+    window, tab_index_by_title = _drawer_tab_bar_click_setup(qtbot, monkeypatch)
+    history_index = tab_index_by_title("播放记录")
+    window.nav_tabs.setCurrentWidget(window.history_page)
+
+    window._open_plugin_overflow_drawer()
+    window._plugin_overflow_drawer.select_plugin_by_title("插件3")
+    plugin_page = window._plugin_pages[2][0]
+    assert window.nav_tabs.currentWidget() is plugin_page
+    assert window.nav_tabs.tab_bar.currentIndex() == history_index
+
+    # 程序化切回残留索引:tab_bar 索引不变不会发 currentChanged,setCurrentIndex 须自行补发
+    window.nav_tabs.setCurrentIndex(history_index)
+
+    assert window.nav_tabs.currentWidget() is window.history_page
+    assert window._active_widget is window.history_page
+    assert window.plugin_overflow_button.isChecked() is False
+
+
 def test_main_window_resize_keeps_active_hidden_plugin_page_instance(qtbot, monkeypatch) -> None:
     controllers = [CountingSpiderController(f"插件{i}") for i in range(1, 4)]
     available_width = {"value": 100}
