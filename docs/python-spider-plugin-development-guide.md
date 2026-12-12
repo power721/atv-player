@@ -15,14 +15,18 @@
 - `init(self, extend="")`
 - `getName(self)`
 - `homeContent(self, filter)`
+- `homeVideoContent(self)`（`homeContent` 无推荐列表时的回退）
 - `categoryContent(self, tid, pg, filter, extend)`
 - `searchContent(self, key, quick, pg=1, category="")`
 - `detailContent(self, ids)`
 - `playerContent(self, flag, id, vipFlags)`
-- `danmaku(self)`
+- `danmaku(self)`（旧版布尔聚合开关）/ `danmaku(self, id, emit)`（新版流式直供）
+- `danmakuContent(self, flag, id)`（直供扩展）
 - `getManagerActions(self)`
 - `runManagerAction(self, action_id, context)`
 - `runPlayerAction(self, action_id, context)`
+- `proxy(self, params)`（本地代理 `/proxy` 路由，见 §8）
+- `destroy(self)`（插件删除时释放自建资源）
 
 ### 当前宿主会读取的播放扩展字段
 
@@ -44,21 +48,30 @@
 - `jx`
 - `playUrl`
 - `playerContent()["danmu"]`
-- `localProxy(...)`
-- `self.backend_parse = True`（这是 `alist-tvbox` 后端提供的 [Atvp.py](https://github.com/power721/alist-tvbox/blob/master/src/main/resources/static/Atvp.py) 兼容运行层使用的特殊配置，`atv-player` 直加载模式不读取）
-- `homeVideoContent(...)`
-- `liveContent(...)`
-- `isVideoFormat(...)`
-- `manualVideoCheck(...)`
-- `action(...)`
+- `self.backend_parse = True`（这是 `alist-tvbox` 后端提供的 [Atvp.py](https://github.com/power721/alist-tvbox/blob/master/resources/Atvp.py) 兼容运行层使用的特殊配置，`atv-player` 直加载模式不读取）
+- `liveContent(...)` / `isVideoFormat(...)` / `manualVideoCheck(...)` / `action(...)`（基类提供默认返回；宿主暂无消费链路）
+- `getProxyUrl(...)` / 旧 `localProxy(...)` 名（新入口是 `proxy(params)` 与 `proxyUrl(params)`，见 §8）
 
 这几个点非常重要：
 
-1. 旧式布尔开关 `playerContent()["danmu"]` 已经无效；聚合弹幕搜索只看 `danmaku()`，直供弹幕走新的 `danmaku` 字段 / `danmakuContent()` 方法（见 §9.5）
+1. 旧式布尔开关 `playerContent()["danmu"]` 已经无效；聚合弹幕搜索只看 `danmaku()`，直供弹幕走 `danmaku` 字段 / `danmakuContent()` 方法 / 新版 `danmaku(id, emit)`（见 §9.5）
 2. 对 Spider 插件来源，`danmaku()` 不仅控制弹幕能力，也控制自动元数据增强和播放器内刮削能力是否挂载
-3. `localProxy(...)` 在 `atv-player` 当前实现里没有运行时入口，写了也不会被调用
-4. `self.backend_parse = True` 不是通用传统字段，而是 `alist-tvbox` 后端提供的 [Atvp.py](https://github.com/power721/alist-tvbox/blob/master/src/main/resources/static/Atvp.py) 兼容运行层读取的特殊配置；如果 Spider 返回的是网盘资源或磁力资源，就必须配置这个参数，`atv-player` 当前直加载模式不会读取它
+3. 本地代理已接线：`proxyUrl(params)` 生成 `http://127.0.0.1:PORT/proxy?do=py&siteKey=...`，请求路由到同实例的 `proxy(params)`（见 §8）
+4. `self.backend_parse = True` 不是通用传统字段，而是 `alist-tvbox` 后端提供的 [Atvp.py](https://github.com/power721/alist-tvbox/blob/master/resources/Atvp.py) 兼容运行层读取的特殊配置；如果 Spider 返回的是网盘资源或磁力资源，就必须配置这个参数，`atv-player` 当前直加载模式不会读取它
 5. 许多旧爬虫会返回 `jx` / `playUrl`，但 `atv-player` 当前只看 `parse`、`url`、`header`
+
+### 新版 Python 爬虫 API（双轨并存）
+
+源码中使用 `self.net` / `self.local` / `self.dialog` / `self.js` / `loadModule` / `loadSpider` / `getDependence` 任一标记的插件，加载时自动获得站点隔离运行时（`atv_player.plugins.runtime`）：
+
+- `self.net`：`req` / `json` / `batch` / `map` / `session` / `openStream` / `stream` / `download` / `ws` / `connect` / `cached` / `cachedText` / `peek` / `refresh` / `clearCache` / `getCookie` / `setCookie` / `getUserAgent` / `sleep`，时间参数一律毫秒，`req` 失败写 `error` 字段不抛错
+- `self.local`：站点隔离 JSON 值持久化（`get` / `set` / `delete`），按插件 id 隔离，与旧 `getCache`/`setCache` 是不同数据空间
+- `self.dialog`：`self.dialog(options, callback=None)`，返回 `{button, values}`，取消返回 `None`；Qt 弹窗在主线程执行，爬虫线程阻塞等待
+- `self.js`：`eval(source, options)`（未配备 QuickJS 模块时明确报错，不是静默失败）
+- `loadModule(name)` / `loadSpider(name)`：相对入口源解析同名 `.py` 依赖/子爬虫，模块按站点+世代隔离；子爬虫共享父站点的 `net` / `local` / `js` / `dialog`，不自动 `init`
+- `getDependence()`：声明依赖在 `init` 前预载，`init` 内可直接 `import`
+
+不使用上述标记的旧版插件保持原有行为（`fetch` / `post` / `getCache` 等），不建运行时、零额外开销。两代爬虫可共存，页码参数为双轨兼容值（`pg == 1` 与 `pg == "1"` 同时成立，可做整数运算）。
 
 ## 2. 宿主如何调用你的插件
 
@@ -546,48 +559,39 @@ self.backend_parse = True
 - 如果你的插件需要兼容 [Atvp.py](https://github.com/power721/alist-tvbox/blob/master/src/main/resources/static/Atvp.py)，但返回的是普通站内直链/播放页，再根据链路决定是否需要它
 - 但不要把 `atv-player` 直加载模式里的功能是否可用，建立在这个字段上
 
-## 8. `localProxy(...)` 的真实情况
+## 8. 本地代理：`proxy(params)` 与 `proxyUrl(params)` 已接线
 
 ### 结论
 
-`localProxy(...)` 在 `atv-player` 当前实现里没有效果。
+新版入口 `proxy(self, params)` 已接入运行时 HTTP 路由：
 
-根因不是你的爬虫写法，而是宿主没有把这个接口接到运行时 HTTP 入口：
+- `self.proxyUrl(params)` 生成 `http://127.0.0.1:PORT/proxy?do=py&siteKey=...&<你的参数>`
+- 对该 URL 的请求会路由回**当前已加载的插件实例**的 `proxy(params)`，`params` 是扁平字符串键值 dict（query 已解码，含 `do` / `siteKey`）
+- 插件删除或刷新换代后，`siteKey` 固定不变，始终指向最新世代实例
 
-- 插件控制器不会调用 `localProxy(...)`
-- 本地 HLS 代理也不会转发到插件的 `localProxy(...)`
+`proxy(params)` 返回 `[status, mime, body, headers]`（headers 可省略）：
 
-因此像下面这种传统写法：
+- `status`：100–599 整数；`mime`：字符串
+- `body`：文本 / `bytes` / `bytearray` / 流读取器（`net.stream(...)` 的结果可直接透传，分块转发）
+- `headers` 值为字符串或字符串序列（多值以 `, ` 合并）；`Content-Length` / `Transfer-Encoding` 由本地服务管理，传入会被丢弃
+- 返回形状非法或抛错 → HTTP 500；未加载的 `siteKey` → HTTP 404
 
-```python
-def localProxy(self, params):
-    ...
-    return [200, "application/vnd.apple.mpegurl", rewritten.encode("utf-8")]
-```
+### 迁移提示
 
-在当前 `atv-player` 中不会生效。
+旧写法 `localProxy(self, param)` / `self.getProxyUrl(params)` 在本宿主没有入口；写法对应关系：
 
-### 文档应该怎么理解这个能力
-
-- 对 `TVBox`/`Atvp` 风格宿主：这是可用接口
-- 对当前 `atv-player`：这是未接线的兼容接口
+| 旧写法 | 现行写法 |
+| --- | --- |
+| `localProxy(self, params)` | `proxy(self, params)`（同名参数语义） |
+| `self.getProxyUrl({"k": "v"})` | `self.proxyUrl({"k": "v"})` |
+| `self.getProxyUrl(False)` | `self.proxyUrl(local=False)`（区域网 IP 基址） |
+| 代理结果第五格 Base64 旗标 | 已移除；需要二进制时直接返回 `bytes` |
 
 ### 实际建议
 
-如果你的目标宿主是当前 `atv-player`，优先选择：
-
-1. 在 `playerContent(...)` 中直接返回最终媒体 URL
-2. 必要时返回 `parse=1` 交给宿主解析器
-3. 把网盘/磁力链接原样返回给宿主做后续处理
-
-不要依赖 `localProxy(...)` 做：
-
-- `m3u8` 重写
-- 分片代理
-- 防盗链中转
-- 动态签名转发
-
-除非未来宿主明确把这条链路接上。
+- 自建 m3u8 重写、分片代理、防盗链中转、动态签名转发都可以走 `proxy(params)` + `proxyUrl(params)`
+- `proxyUrl` 的参数只接受字符串键值；`do` / `siteKey` 是保留参数
+- 代理返回的 URL 会由宿主原样交给播放器，本地服务自身的路由（`/proxy`、`/m3u`、`/driver` 等）不会被二次代理
 
 ## 9. 弹幕支持
 
@@ -696,13 +700,35 @@ def danmakuContent(self, flag, id):
 
 宿主在起播后的弹幕后台线程里调用它（不在 `playerContent` 里同步调用，所以可以做耗时 的签名请求与翻页）。返回 `None`、空串或抛异常都视为本集无直供弹幕。JS 插件同样支持：导出 `danmakuContent(flag, id)` 即可。
 
+**方式三（新版 API）：`danmakuUrl(id)` + `danmaku(id, emit)` 流式直供**
+
+```python
+def playerContent(self, flag, id, vipFlags):
+    return {"parse": 0, "url": play_url, "danmaku": self.danmakuUrl(id)}
+
+def danmaku(self, id, emit):
+    for item in fetch_comments(id):          # 你的签名/解密逻辑
+        emit({"text": item["content"],      # 必填,≤4096 字符
+              "time": item["offset"],       # 秒,默认 0
+              "size": 25, "color": 0xFFFFFF, "type": 1})
+    def stop():
+        ...
+    return stop                              # 必须返回停止函数
+```
+
+- `self.danmakuUrl(id)` 生成 `spider://<siteKey>/<id>` 标记 URL，放进 `danmaku` 字段；宿主解析后回调插件实例的 `danmaku(id, emit)` 收集条目，合成 B站式 XML 进入现有直供管线
+- 也可以不填 `danmaku` 字段：只要覆写了三参签名的 `danmaku(self, id, emit)`，宿主就会按 `PlayItem.vod_id` 直调
+- `{state, msg}` 形态的状态帧（`ready` / `retrying` / `error`）会被忽略；非法条目（无文本、超长）跳过
+- 收集窗口：入口返回后静默期 0.3s 即收口（VOD 爬虫先取全量再 emit），2s 封顶
+- 三参 `danmaku(id, emit)` 与单参 `danmaku()` 布尔开关同名不同签名，宿主按签名探测分发，互不干扰；覆写流式签名时聚合搜索门恒为关
+
 **语义边界：**
 
-- 直供与聚合互不隐含：`danmaku()` 只控制聚合搜索；`danmaku` 字段 / `danmakuContent` 只控制直供。需要签名的源建议把 `danmaku()` 保持 `False`（聚合源大概率不收录，白扫），只用直供。
-- 优先级：payload `danmaku` 字段 > `danmakuContent` 方法 > 聚合搜索。直供失败（网络错误、方法抛异常）时，若 `danmaku()` 为 `True` 才回退聚合搜索。
+- 直供与聚合互不隐含：`danmaku()` 只控制聚合搜索；`danmaku` 字段 / `danmakuContent` / 流式 `danmaku(id, emit)` 只控制直供。需要签名的源建议把 `danmaku()` 保持 `False`（聚合源大概率不收录，白扫），只用直供。
+- 优先级：payload `danmaku` 字段 > 流式 `danmaku(id, emit)` > `danmakuContent` 方法 > 聚合搜索。直供失败（网络错误、方法抛异常）时，若 `danmaku()` 为 `True` 才回退聚合搜索。
 - 直供不受短剧排除影响（聚合搜索会跳过短剧条目，直供不会——短剧恰恰是直供的主要场景）。
 - 直供结果按 `插件名 + 播放项 id` 缓存 3 天，重播不重新请求；插件侧也可自行用 `getCache/setCache` 再做一层。
-- 实现了 `danmakuContent` 的插件即使 `danmaku()` 为 `False`、条目是短剧，也会正常挂载播放器弹幕控制与下集弹幕预取。
+- 实现了 `danmakuContent` 或流式 `danmaku(id, emit)` 的插件即使 `danmaku()` 为 `False`、条目是短剧，也会正常挂载播放器弹幕控制与下集弹幕预取。
 
 ## 10. 外挂字幕与卡拉 OK 歌词
 

@@ -23,6 +23,7 @@ BUILD_DIR = PROJECT_ROOT / "build"
 SPIDER_PLUGIN_RUNTIME_HIDDEN_IMPORTS = (
     "bs4",
     "pyquery",
+    "websocket",
 )
 SPIDER_PLUGIN_RUNTIME_COLLECT_SUBMODULES = (
     "Crypto",

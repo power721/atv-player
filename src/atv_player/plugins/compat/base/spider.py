@@ -7,6 +7,7 @@ from abc import ABCMeta
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import urlencode
 
 import requests
 from lxml import etree
@@ -15,6 +16,9 @@ from atv_player.network_proxy import ProxyDecider, build_requests_proxies_for_ur
 
 _CACHE_ROOT = Path.home() / ".cache" / "atv-player" / "plugins" / "spider-cache"
 _proxy_decider_loader: Callable[[], ProxyDecider | None] | None = None
+# 本地代理服务地址提供器:local=True → 127.0.0.1;False → 区域网 IP。
+# 由 app 在服务启动后装配(生成 http://host:port 基址,不含 query)。
+_proxy_server_provider: Callable[[bool], str] | None = None
 
 
 def set_cache_root(path: Path | str) -> None:
@@ -26,6 +30,11 @@ def set_cache_root(path: Path | str) -> None:
 def set_proxy_decider_loader(loader: Callable[[], ProxyDecider | None] | None) -> None:
     global _proxy_decider_loader
     _proxy_decider_loader = loader
+
+
+def set_proxy_server_provider(provider: Callable[[bool], str] | None) -> None:
+    global _proxy_server_provider
+    _proxy_server_provider = provider
 
 
 def _effective_proxy_decider() -> ProxyDecider | None:
@@ -65,13 +74,83 @@ class Spider(metaclass=ABCMeta):
     def homeContent(self, filter):
         return {"class": [], "list": []}
 
+    # ── 新版 API 默认入口(旧版子类语义不变) ─────────────────────────────────
+
+    def homeVideoContent(self):
+        return {"list": []}
+
+    def liveContent(self, url):
+        return ""
+
+    def proxy(self, params):
+        return [404, "text/plain", ""]
+
+    def isVideoFormat(self, url):
+        return False
+
+    def manualVideoCheck(self):
+        return False
+
+    def action(self, action):
+        return {}
+
+    def getDependence(self):
+        return []
+
+    def loadModule(self, name):
+        runtime = getattr(self, "runtime", None)
+        if runtime is None:
+            raise RuntimeError("Python spider runtime is unavailable")
+        return runtime.load_reference(name)
+
+    def loadSpider(self, name):
+        runtime = getattr(self, "runtime", None)
+        if runtime is None:
+            raise RuntimeError("Python spider runtime is unavailable")
+        spider = runtime.spider(name)
+        # 子爬虫共用目前站点的 net/local/js/dialog(参考实现语义,不自动 init)
+        for attr in ("net", "local", "js", "dialog"):
+            if hasattr(self, attr):
+                setattr(spider, attr, getattr(self, attr))
+        return spider
+
+    def proxyUrl(self, params=None, local=True):
+        if params is None:
+            params = {}
+        if not isinstance(params, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in params.items()
+        ):
+            raise TypeError(
+                "Proxy parameters require a dict with string keys and values"
+            )
+        if not isinstance(local, bool):
+            raise TypeError("Proxy local flag requires a boolean")
+        if "do" in params or "siteKey" in params:
+            raise ValueError("Reserved proxy parameter")
+        if _proxy_server_provider is None:
+            raise RuntimeError("Proxy server is unavailable")
+        site_key = str(getattr(self, "siteKey", "") or "")
+        if not site_key:
+            raise ValueError("Proxy requires a site key")
+        base = str(_proxy_server_provider(local))
+        query = urlencode({"do": "py", "siteKey": site_key, **params})
+        return base + "?" + query
+
+    def danmakuUrl(self, id):
+        site_key = str(getattr(self, "siteKey", "") or "")
+        danmaku_id = str(id or "")
+        if not site_key or not danmaku_id:
+            raise ValueError("Danmaku requires a site key and ID")
+        return f"spider://{site_key}/{danmaku_id}"
+
     def categoryContent(self, tid, pg, filter, extend):
         return {"list": [], "page": pg, "pagecount": 1, "total": 0}
 
     def detailContent(self, ids):
         return {"list": []}
 
-    def searchContent(self, key, quick, pg=1, category=""):
+    def searchContent(self, key, quick, pg="1", category=""):
         raise NotImplementedError
 
     def playerContent(self, flag, id, vipFlags):

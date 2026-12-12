@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import ast
+import logging
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -26,6 +28,8 @@ from atv_player.plugins.controller import (
 )
 from atv_player.plugins.loader import LoadedSpiderPlugin, SpiderPluginLoader
 from atv_player.plugins.repository import SpiderPluginRepository
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -209,6 +213,9 @@ class SpiderPluginManager:
         self._refreshed_loads: dict[int, tuple[LoadedSpiderPlugin, tuple[int, int]]] = (
             {}
         )
+        # 本地代理 /proxy 分发注册表:siteKey(插件 id)→ 当前世代已加载实例
+        self._proxy_registry: dict[int, LoadedSpiderPlugin] = {}
+        self._proxy_registry_lock = threading.Lock()
 
     def list_plugins(self) -> list[SpiderPluginConfig]:
         return self._repository.list_plugins()
@@ -391,6 +398,8 @@ class SpiderPluginManager:
             self._refreshed_loads.pop(plugin_id, None)
         else:
             self._refreshed_loads[plugin_id] = (loaded, identity)
+        # 本地代理分发立即指向新世代;旧世代等 UI/播放引用清零后由 finalize 收尾
+        self._register_proxy_target(plugin_id, loaded)
 
     @staticmethod
     def _plugin_source_path(
@@ -424,7 +433,13 @@ class SpiderPluginManager:
         return self._loader.load(plugin, initialize=initialize)
 
     def delete_plugin(self, plugin_id: int) -> None:
-        self._refreshed_loads.pop(plugin_id, None)
+        stashed = self._refreshed_loads.pop(plugin_id, None)
+        if stashed is not None:
+            self._release_loaded(stashed[0])
+        with self._proxy_registry_lock:
+            loaded = self._proxy_registry.pop(plugin_id, None)
+        if loaded is not None:
+            self._release_loaded(loaded)
         self._repository.delete_plugin(plugin_id)
 
     def list_logs(self, plugin_id: int):
@@ -558,6 +573,8 @@ class SpiderPluginManager:
                 source_name=source_name,
             ),
         )
+        # 供本地代理 /proxy 按 siteKey 分发到当前世代实例
+        self._register_proxy_target(plugin.id, loaded)
         return SpiderPluginDefinition(
             id=plugin.id,
             title=title,
@@ -567,6 +584,49 @@ class SpiderPluginManager:
             # 加载期源码常量(加密包解密后/明文 .py)是最新真值,库内值兜底
             categories=loaded.config.categories or plugin.categories,
         )
+
+    # ── 本地代理 /proxy 分发(新版 API proxy 入口) ────────────────────────────
+
+    def _register_proxy_target(
+        self, plugin_id: int, loaded: LoadedSpiderPlugin
+    ) -> None:
+        with self._proxy_registry_lock:
+            self._proxy_registry[plugin_id] = loaded
+
+    def handle_spider_proxy_request(self, params: dict[str, str]):
+        """处理本地代理 /proxy 请求:按 siteKey 找插件、确保 init、调 spider.proxy。
+
+        params 为扁平字符串键值(query 已解码,含 do/siteKey)。返回
+        `(status, mime, body, headers)`;插件缺失/不支持返回 None(上层 404),
+        爬虫返回形状非法等错误向外抛(上层 500)。
+        """
+        from atv_player.plugins.runtime.net import coerce_spider_proxy_response
+
+        site_key = str(params.get("siteKey") or "")
+        try:
+            plugin_id = int(site_key)
+        except (TypeError, ValueError):
+            return None
+        with self._proxy_registry_lock:
+            loaded = self._proxy_registry.get(plugin_id)
+        if loaded is None:
+            return None
+        if loaded.initialize_spider is not None:
+            loaded.initialize_spider()
+        spider = loaded.spider
+        proxy = getattr(spider, "proxy", None)
+        if not callable(proxy):
+            return None
+        return coerce_spider_proxy_response(proxy(dict(params)))
+
+    @staticmethod
+    def _release_loaded(loaded: LoadedSpiderPlugin | None) -> None:
+        release = getattr(loaded, "release", None)
+        if callable(release):
+            try:
+                release()
+            except BaseException:
+                logger.warning("Spider plugin release failed", exc_info=True)
 
     def _build_action_context(
         self,

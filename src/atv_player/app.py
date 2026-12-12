@@ -6,6 +6,7 @@ import gc
 import httpx
 import inspect
 import os
+import socket
 import threading
 import time
 import logging
@@ -123,7 +124,10 @@ from atv_player.live_source_repository import LiveSourceRepository
 from atv_player.log_store import AppLogService, StructuredJsonlHandler
 from atv_player.logging_utils import configure_logging
 from atv_player.plugins import SpiderPluginLoader, SpiderPluginManager
-from atv_player.plugins.compat.base.spider import set_proxy_decider_loader as set_spider_proxy_decider_loader
+from atv_player.plugins.compat.base.spider import (
+    set_proxy_decider_loader as set_spider_proxy_decider_loader,
+    set_proxy_server_provider as set_spider_proxy_server_provider,
+)
 from atv_player.plugins.repository import SpiderPluginRepository
 from atv_player.playback_parsers import BuiltInPlaybackParserService
 from atv_player.player.m3u8_ad_filter import M3U8AdFilter
@@ -396,6 +400,20 @@ def _infer_series_year_from_playlist(playlist: list[PlayItem]) -> str:
     return max(year_scores.items(), key=lambda entry: (entry[1], entry[0]))[0]
 
 
+def _detect_lan_ip() -> str:
+    """取本机区域网出口 IP(UDP connect 不发包,仅查路由表);失败回退 127.0.0.1。"""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(0.5)
+            sock.connect(("192.0.2.1", 80))
+            return str(sock.getsockname()[0]) or "127.0.0.1"
+        finally:
+            sock.close()
+    except OSError:
+        return "127.0.0.1"
+
+
 def build_application() -> tuple[QApplication, SettingsRepository, AppLogService]:
     app_instance_getter = getattr(QApplication, "instance", None)
     app = app_instance_getter() if callable(app_instance_getter) else None
@@ -403,6 +421,10 @@ def build_application() -> tuple[QApplication, SettingsRepository, AppLogService
         app = QApplication(sys.argv)
     _install_button_pointing_hand_cursor(app)
     _install_main_thread_gc_workaround(app)
+    # 新版爬虫 API 的 dialog 桥:必须主线程装配,爬虫工作线程经此弹 Qt 对话框
+    from atv_player.plugins.runtime.dialog import ensure_dialog_dispatcher
+
+    ensure_dialog_dispatcher()
     app.setApplicationName("atv-player")
     if hasattr(app, "setApplicationVersion"):
         app.setApplicationVersion(resolve_app_version())
@@ -537,6 +559,7 @@ class AppCoordinator(QObject):
                 "_base_url_loader",
                 lambda: self.repo.load_config().base_url,
             )
+            self._wire_spider_proxy_runtime()
         else:
             self._live_source_repository = _NullLiveSourceRepository()
             self._live_epg_repository = None
@@ -576,6 +599,30 @@ class AppCoordinator(QObject):
     def _save_shared_config(self, config: AppConfig) -> None:
         self._apply_runtime_config(config)
         self.repo.save_config(config)
+
+    def _wire_spider_proxy_runtime(self) -> None:
+        """新版爬虫 API 的本地代理接线:/proxy 分发 + proxyUrl 服务地址。
+
+        提前 start 让端口一次定稳(2323 被占会回落随机端口,先启动可避免
+        爬虫 init 期生成的代理 URL 带上过期端口)。
+        """
+        server = self._m3u8_ad_filter.proxy_server
+        server.start()
+        server.set_spider_proxy_resolver(self._plugin_manager.handle_spider_proxy_request)
+        set_spider_proxy_server_provider(self._build_spider_proxy_base_url)
+
+    def _build_spider_proxy_base_url(self, local: bool) -> str:
+        server = self._m3u8_ad_filter.proxy_server
+        if local:
+            host = "127.0.0.1"
+        else:
+            host = _detect_lan_ip()
+            logger.debug(
+                "spider proxyUrl(local=False) 返回区域网地址 host=%s(本地代理仅监听回环)",
+                host,
+                extra={"log_category": "plugin", "log_source": "app"},
+            )
+        return f"http://{host}:{server.port}/proxy"
 
     def _build_spider_plugin_loader(self, cache_dir: Path):
         try:

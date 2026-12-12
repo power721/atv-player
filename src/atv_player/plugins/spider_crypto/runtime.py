@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import sys
 import types
 
@@ -62,7 +63,12 @@ class SecSpiderRuntime:
         except ValueError as exc:
             raise SecSpiderDecryptError("gcm decrypt failed") from exc
 
-    def load_module(self, package: SecSpiderPackage, module_name: str) -> types.ModuleType:
+    def load_module(
+        self,
+        package: SecSpiderPackage,
+        module_name: str,
+        import_hook=None,
+    ) -> types.ModuleType:
         self._verify_signature(package)
         wrap_key, wrap_nonce = self._derive_wrap_material(package)
         content_key = self._decrypt_gcm(
@@ -80,6 +86,9 @@ class SecSpiderRuntime:
             raise SecSpiderHashError("source hash mismatch")
         module = types.ModuleType(module_name)
         module.__file__ = f"<secspider:{package.header('name')}>"
+        if import_hook is not None:
+            # 新版 API:入口模块的 import 走站点 Runtime(声明的依赖可路由)
+            module.__dict__["__builtins__"] = {**vars(builtins), "__import__": import_hook}
         previous_module = sys.modules.get(module_name)
         sys.modules[module_name] = module
         try:

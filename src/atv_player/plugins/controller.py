@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable
 from collections.abc import Mapping
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
@@ -357,6 +357,39 @@ _SPIDER_DANMAKU_HEADER_WHITELIST = {"referer", "user-agent", "cookie"}
 # 自动解析逐候选下载兜底:错剧/无弹幕的模糊匹配会把整部剧 60+ 集当候选串行试完
 # (每个 ~1s,两分钟级请求风暴)。连续失败到该上限即放弃,后续候选不再尝试。
 _DANMAKU_AUTO_RESOLVE_MAX_CANDIDATE_FAILURES = 5
+# 新版 API danmaku(id, emit) 收集窗口:入口返回后再等的余量,供爬虫补发剩余弹幕
+_DANMAKU_EMIT_COLLECT_GRACE_SECONDS = 2.0
+# emit 条目文本上限(对齐参考实现 4096 字符)
+_DANMAKU_EMIT_MAX_TEXT = 4096
+
+
+class _SpiderPageParam(int):
+    """双轨页码:旧爬虫当 int 用,新爬虫当 "1" 字符串比较都成立。
+
+    新旧两代爬虫对 pg 的用法并存:存量爬虫做 `pg + 1`/`pg == 1` 整数运算,
+    新版契约(FongMi 侧)传字符串页码,爬虫可能 `pg == "1"`。本类继承 int,
+    仅扩展与自身字符串形态的相等比较,其余行为与 int 完全一致。
+    """
+
+    __slots__ = ()
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, str):
+            return str(self.__int__()) == other
+        return int.__eq__(self, other)
+
+    def __ne__(self, other) -> bool:
+        return not self.__eq__(other)
+
+    def __hash__(self) -> int:
+        return int.__hash__(self)
+
+
+def _spider_page_param(page) -> "_SpiderPageParam":
+    try:
+        return _SpiderPageParam(max(1, int(page or 1)))
+    except (TypeError, ValueError):
+        return _SpiderPageParam(1)
 
 
 def _spider_danmaku_xml_valid(xml_text: str) -> bool:
@@ -368,7 +401,8 @@ def _spider_danmaku_xml_valid(xml_text: str) -> bool:
 def _map_spider_danmaku_source(payload: object) -> SpiderDanmakuDirectSource | None:
     """解析 playerContent payload 的 `danmaku` 字段(直供弹幕声明)。
 
-    值域:URL 字符串 / 内联 XML 字符串 / {"url":..., "header":{...}} / {"xml":...} /
+    值域:URL 字符串(http(s) 或新版 spider://)/ 内联 XML 字符串 /
+    {"url":..., "header":{...}} / {"xml":...} /
     [{"name":..., "url":...}] 列表(TVBox 弹幕约定,取首个带 URL 条目)。
     旧 TVBox 布尔 `danmu` 不是本字段,继续被忽略。
     """
@@ -377,7 +411,7 @@ def _map_spider_danmaku_source(payload: object) -> SpiderDanmakuDirectSource | N
         if _spider_danmaku_xml_valid(inline_xml):
             return SpiderDanmakuDirectSource(xml=inline_xml)
         url = str(payload.get("url") or "").strip()
-        if url.startswith(("http://", "https://")):
+        if url.startswith(("http://", "https://", "spider://")):
             return SpiderDanmakuDirectSource(url=url, headers=_normalize_headers(payload.get("header")))
         _log_invalid_spider_danmaku_payload(payload)
         return None
@@ -385,7 +419,7 @@ def _map_spider_danmaku_source(payload: object) -> SpiderDanmakuDirectSource | N
         value = payload.strip()
         if _spider_danmaku_xml_valid(value):
             return SpiderDanmakuDirectSource(xml=value)
-        if value.startswith(("http://", "https://")):
+        if value.startswith(("http://", "https://", "spider://")):
             return SpiderDanmakuDirectSource(url=value)
         _log_invalid_spider_danmaku_payload(payload)
         return None
@@ -394,7 +428,7 @@ def _map_spider_danmaku_source(payload: object) -> SpiderDanmakuDirectSource | N
             if not isinstance(entry, Mapping):
                 continue
             url = str(entry.get("url") or "").strip()
-            if url.startswith(("http://", "https://")):
+            if url.startswith(("http://", "https://", "spider://")):
                 headers = _normalize_headers(entry.get("header"))
                 return SpiderDanmakuDirectSource(url=url, headers=headers)
         _log_invalid_spider_danmaku_payload(payload)
@@ -409,6 +443,92 @@ def _log_invalid_spider_danmaku_payload(payload: object) -> None:
         "Spider plugin playerContent returned unsupported danmaku payload type=%s",
         type(payload).__name__,
     )
+
+
+def _spider_danmaku_stream_supported(spider) -> bool:
+    """新版 API danmaku(id, emit) 覆写探测:参数多于 self 即视为流式弹幕入口。
+
+    旧版语义是 `danmaku() -> bool`(聚合弹幕开关),两者同名不同签名,
+    必须先探测再调用,否则布尔开关路径会把 TypeError 当插件故障。
+    """
+    func = getattr(type(spider), "danmaku", None)
+    if func is None:
+        return False
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return len(params) >= 3
+
+
+def _spider_home_video_supported(spider) -> bool:
+    """homeVideoContent 覆写探测(基类默认不算,避免旧爬虫误触发空请求)。"""
+    func = getattr(type(spider), "homeVideoContent", None)
+    if func is None:
+        return False
+    return func is not _compat_spider_class().homeVideoContent
+
+
+def _compat_spider_class():
+    from atv_player.plugins.compat.base.spider import Spider
+
+    return Spider
+
+
+def _parse_spider_danmaku_url(url: str) -> str:
+    """解析 `spider://{siteKey}/{id}` 直供弹幕 URL,返回 id(非该形态返回空)。"""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return ""
+    if (parsed.scheme or "").lower() != "spider":
+        return ""
+    return unquote((parsed.path or "").lstrip("/"))
+
+
+def _spider_danmaku_item_to_xml(item: object, now_seconds: int) -> str:
+    """emit 条目({text, time?, size?, color?, type?})转 B 站式 <d> 行;状态帧/非法项返回空。"""
+    from xml.sax.saxutils import escape
+
+    if not isinstance(item, Mapping):
+        return ""
+    if "state" in item:
+        return ""
+    text = str(item.get("text") or "")
+    if not text.strip() or len(text) > _DANMAKU_EMIT_MAX_TEXT:
+        return ""
+    try:
+        time_offset = max(0.0, float(item.get("time") or 0))
+    except (TypeError, ValueError):
+        time_offset = 0.0
+    try:
+        mode = int(item.get("type") or 1)
+    except (TypeError, ValueError):
+        mode = 1
+    if mode not in (1, 4, 5):
+        mode = 1
+    try:
+        size = int(item.get("size") or 25)
+    except (TypeError, ValueError):
+        size = 25
+    if not 1 <= size <= 96:
+        size = 25
+    try:
+        color = int(item.get("color")) if item.get("color") is not None else 0xFFFFFF
+    except (TypeError, ValueError):
+        color = 0xFFFFFF
+    if not 0 <= color <= 0xFFFFFF:
+        color = 0xFFFFFF
+    payload = f"{time_offset:.2f},{mode},{size},{color},{now_seconds},0,0,0"
+    return f'<d p="{payload}">{escape(text)}</d>'
+
+
+def _spider_danmaku_items_to_xml(items: list[object]) -> str:
+    """收集到的 emit 条目合成 B 站式 XML,交给现有直供弹幕管线(XML→ASS→mpv 次字幕)。"""
+    now_seconds = int(time.time())
+    converted = (_spider_danmaku_item_to_xml(item, now_seconds) for item in items)
+    entries = [entry for entry in converted if entry]
+    return "\n".join(["<i>", *entries, "</i>"])
 
 
 def _query_requests_explicit_episode(query_name: str) -> tuple[bool, int | None]:
@@ -821,8 +941,11 @@ class SpiderPluginController:
         self._plugin_log_writer = plugin_log_writer
         self._danmaku_service = danmaku_service
         self._danmaku_preference_store = danmaku_preference_store
+        # 双轨弹幕入口:旧版 danmaku() 布尔开关 vs 新版 danmaku(id, emit) 流式直供
+        self._danmaku_stream_supported = _spider_danmaku_stream_supported(spider)
+        self._home_video_supported = _spider_home_video_supported(spider)
         self._danmaku_enabled = (
-            bool(getattr(self._spider, "danmaku", lambda: False)()) if self._spider_initialized else False
+            self._resolve_danmaku_bool_gate() if self._spider_initialized else False
         )
         self._danmaku_content_supported = (
             self._probe_danmaku_content_support() if self._spider_initialized else False
@@ -870,6 +993,19 @@ class SpiderPluginController:
             playlist,
         )
 
+    def _resolve_danmaku_bool_gate(self) -> bool:
+        """旧版 danmaku() 布尔聚合开关;新版流式签名下恒为关(聚合仅旧版显式开启)。"""
+        if self._danmaku_stream_supported:
+            return False
+        try:
+            return bool(getattr(self._spider, "danmaku", lambda: False)())
+        except Exception:
+            logger.exception(
+                "Spider plugin danmaku gate probe failed plugin=%s",
+                self._plugin_name,
+            )
+            return False
+
     def _ensure_spider_initialized(self) -> None:
         if self._spider_initialized:
             return
@@ -878,7 +1014,11 @@ class SpiderPluginController:
                 return
             if self._spider_initializer is not None:
                 self._spider_initializer()
-            self._danmaku_enabled = bool(getattr(self._spider, "danmaku", lambda: False)())
+            self._danmaku_stream_supported = _spider_danmaku_stream_supported(
+                self._spider
+            )
+            self._home_video_supported = _spider_home_video_supported(self._spider)
+            self._danmaku_enabled = self._resolve_danmaku_bool_gate()
             self._danmaku_content_supported = self._probe_danmaku_content_support()
             self._comments_content_supported = self._probe_comments_content_support()
             self._spider_initialized = True
@@ -929,6 +1069,8 @@ class SpiderPluginController:
 
     def _direct_danmaku_available(self, item: PlayItem) -> bool:
         if item.danmaku_source is not None:
+            return True
+        if self._danmaku_stream_supported and bool(str(item.vod_id or "").strip()):
             return True
         return self._danmaku_content_supported and bool(str(item.vod_id or "").strip())
 
@@ -1012,6 +1154,18 @@ class SpiderPluginController:
             for item in payload.get("class", [])
         ]
         items = self._map_items(payload)
+        if not items and self._home_video_supported:
+            # 新版 API homeVideoContent:homeContent 无推荐时回退,激活进"推荐"伪分类
+            try:
+                home_video_payload = self._spider.homeVideoContent() or {}
+            except Exception as exc:
+                logger.warning(
+                    "Spider plugin homeVideoContent failed plugin=%s error=%s",
+                    self._plugin_name,
+                    exc,
+                )
+            else:
+                items = self._map_items(home_video_payload)
         if items:
             items = self._annotate_items_with_category(items)
         self._has_home_recommendations = bool(items)
@@ -1136,7 +1290,12 @@ class SpiderPluginController:
                 filter=False,
                 extend=dict(filters or {}),
             )
-            payload = self._spider.categoryContent(category_id, page, False, dict(filters or {})) or {}
+            payload = (
+                self._spider.categoryContent(
+                    category_id, _spider_page_param(page), False, dict(filters or {})
+                )
+                or {}
+            )
         except Exception as exc:
             logger.exception(
                 "Spider plugin category load failed plugin=%s category_id=%s page=%s",
@@ -1173,7 +1332,9 @@ class SpiderPluginController:
                     pg=page,
                     category=category,
                 )
-                payload = self._spider.searchContent(keyword, False, page, category)
+                payload = self._spider.searchContent(
+                    keyword, False, _spider_page_param(page), category
+                )
             else:
                 self._log_spider_method_call(
                     "searchContent",
@@ -1181,7 +1342,9 @@ class SpiderPluginController:
                     quick=False,
                     pg=page,
                 )
-                payload = self._spider.searchContent(keyword, False, page)
+                payload = self._spider.searchContent(
+                    keyword, False, _spider_page_param(page)
+                )
             payload = payload or {}
         except Exception as exc:
             logger.exception(
@@ -2156,6 +2319,58 @@ class SpiderPluginController:
                 headers[str(key)] = str(value)
         return headers
 
+    def _collect_stream_danmaku_xml(self, danmaku_id: str) -> str:
+        """新版 API danmaku(id, emit):同步收集 emit 条目合成 XML,收完即停。
+
+        入口必须立即返回停止函数(VOD 爬虫先取全量再 emit);收集窗口
+        只覆盖入口返回后的余量。实时流式弹幕(边播边发)不适用本管线。
+        """
+        items: list[object] = []
+        lock = threading.Lock()
+
+        def emit(item) -> None:
+            with lock:
+                items.append(item)
+
+        self._log_spider_method_call("danmaku", id=danmaku_id)
+        stop = self._spider.danmaku(danmaku_id, emit)
+        if not callable(stop):
+            raise ValueError("danmaku must return a stop function")
+        # 收集窗口:VOD 爬虫通常在入口内同步 emit 完毕再返回停止函数——静默期
+        # (0.3s 无新增)即提前收口;尾批/异步补发以 2s 封顶等待。
+        deadline = time.time() + _DANMAKU_EMIT_COLLECT_GRACE_SECONDS
+        quiet_seconds = 0.0
+        last_count = 0
+        while time.time() < deadline:
+            time.sleep(0.05)
+            with lock:
+                count = len(items)
+            if count == last_count:
+                quiet_seconds += 0.05
+                if quiet_seconds >= 0.3:
+                    break
+            else:
+                quiet_seconds = 0.0
+                last_count = count
+        try:
+            stop()
+        except Exception:
+            logger.warning(
+                "Spider plugin danmaku stop failed plugin=%s id=%s",
+                self._plugin_name,
+                danmaku_id,
+                exc_info=True,
+            )
+        with lock:
+            collected = list(items)
+        logger.info(
+            "Spider plugin collected stream danmaku plugin=%s id=%s items=%s",
+            self._plugin_name,
+            danmaku_id,
+            len(collected),
+        )
+        return _spider_danmaku_items_to_xml(collected)
+
     def _fetch_direct_danmaku_xml(
         self,
         item: PlayItem,
@@ -2166,6 +2381,11 @@ class SpiderPluginController:
         if source.xml:
             return source.xml
         if source.url:
+            spider_danmaku_id = _parse_spider_danmaku_url(source.url)
+            if spider_danmaku_id:
+                if not is_prefetch:
+                    self._log_danmaku_event("弹幕下载中", item, detail="插件流式弹幕")
+                return self._collect_stream_danmaku_xml(spider_danmaku_id)
             if not is_prefetch:
                 self._log_danmaku_event("弹幕下载中", item, detail=source.url)
             response = httpx.get(
@@ -2176,6 +2396,10 @@ class SpiderPluginController:
             )
             response.raise_for_status()
             return str(response.text or "").strip()
+        if self._danmaku_stream_supported and bool(str(item.vod_id or "").strip()):
+            if not is_prefetch:
+                self._log_danmaku_event("弹幕下载中", item, detail="插件流式弹幕")
+            return self._collect_stream_danmaku_xml(str(item.vod_id))
         if not is_prefetch:
             self._log_danmaku_event("弹幕下载中", item, detail="插件直供")
         self._log_spider_method_call("danmakuContent", flag=item.play_source, id=item.vod_id)

@@ -681,6 +681,130 @@ class LocalHlsProxyServer:
     def set_ad_filter_mode(self, ad_filter_mode: str) -> None:
         self._ad_filter_mode = ad_filter_mode
 
+    def set_spider_proxy_resolver(self, resolver) -> None:
+        """装配爬虫本地代理分发器。
+
+        params(dict[str,str]) → (status, mime, body, headers|None) | None;
+        None/缺失插件 → 404,resolver 异常/返回形状非法 → 500。body 支持
+        文本/bytes/bytearray/流读取器(分块转发,Transfer-Encoding 由本服务管理)。
+        """
+        self._spider_proxy_resolver = resolver
+
+    def _spider_proxy_lookup(self, path: str) -> dict[str, str] | None:
+        """解析 /proxy?do=py&siteKey=... 的扁平字符串参数;非本路由返回 None。"""
+        parsed = urlparse(path)
+        if parsed.path != "/proxy":
+            return None
+        params: dict[str, str] = {}
+        for key, values in parse_qs(parsed.query, keep_blank_values=True).items():
+            if values:
+                params[key] = values[0]
+        return params
+
+    def _stream_spider_proxy_response(
+        self,
+        path: str,
+        request_headers: dict[str, str],
+        handler: BaseHTTPRequestHandler,
+    ) -> bool:
+        params = self._spider_proxy_lookup(path)
+        if params is None:
+            return False
+        resolver = getattr(self, "_spider_proxy_resolver", None)
+        if resolver is None or str(params.get("do") or "") != "py":
+            self._send_spider_proxy_error(handler, 404, "spider proxy is unavailable")
+            return True
+        try:
+            resolved = resolver(params)
+        except Exception as exc:
+            logger.warning(
+                "Spider proxy resolve failed path=%s: %s", path, exc, exc_info=True
+            )
+            self._send_spider_proxy_error(handler, 500, str(exc))
+            return True
+        if resolved is None:
+            self._send_spider_proxy_error(handler, 404, "missing spider site")
+            return True
+        status, mime, body, headers = resolved
+        self._send_spider_proxy_body(handler, status, mime, body, headers)
+        return True
+
+    @staticmethod
+    def _send_spider_proxy_error(
+        handler: BaseHTTPRequestHandler, status: int, message: str
+    ) -> None:
+        payload = str(message or "spider proxy error").encode("utf-8")
+        handler.send_response(status)
+        handler.send_header("Content-Type", "text/plain; charset=utf-8")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.end_headers()
+        try:
+            handler.wfile.write(payload)
+        except Exception as exc:
+            if not _is_client_disconnect_error(exc):
+                raise
+
+    @staticmethod
+    def _send_spider_proxy_body(
+        handler: BaseHTTPRequestHandler,
+        status: int,
+        mime: str,
+        body,
+        headers: dict[str, str] | None,
+    ) -> None:
+        read = getattr(body, "read", None)
+        if read is None and callable(getattr(body, "pull", None)):
+            read = body.pull
+        try:
+            if read is not None:
+                # 流式正文:分块转发后关闭(Transfer-Encoding 由本服务管理)
+                handler.send_response(status)
+                handler.send_header("Content-Type", str(mime))
+                if headers:
+                    for key, value in headers.items():
+                        handler.send_header(str(key), str(value))
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.end_headers()
+                try:
+                    while True:
+                        chunk = read(65536)
+                        if chunk is None or chunk == b"":
+                            break
+                        if not isinstance(chunk, (bytes, bytearray)):
+                            raise ValueError("spider proxy stream chunk must be bytes")
+                        handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                        handler.wfile.write(bytes(chunk))
+                        handler.wfile.write(b"\r\n")
+                    handler.wfile.write(b"0\r\n\r\n")
+                finally:
+                    close = getattr(body, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            logger.debug(
+                                "Spider proxy stream close failed", exc_info=True
+                            )
+                return
+            if isinstance(body, str):
+                payload = body.encode("utf-8")
+            elif isinstance(body, (bytes, bytearray)):
+                payload = bytes(body)
+            else:
+                raise ValueError("spider proxy body must be text, bytes or a stream")
+            handler.send_response(status)
+            handler.send_header("Content-Type", str(mime))
+            if headers:
+                for key, value in headers.items():
+                    handler.send_header(str(key), str(value))
+            handler.send_header("Content-Length", str(len(payload)))
+            handler.end_headers()
+            handler.wfile.write(payload)
+        except Exception as exc:
+            if _is_client_disconnect_error(exc):
+                return
+            raise
+
     def create_playlist_url(self, url: str, headers: dict[str, str] | None = None) -> str:
         token = self._registry.create_session(url, normalize_media_request_headers(url, headers))
         return f"http://{self.host}:{self.port}/m3u/{quote(token, safe='')}"
@@ -2176,6 +2300,10 @@ class LocalHlsProxyServer:
                     if parent._stream_iso_response(self.path, dict(self.headers.items()), self):
                         return
                     if parent._stream_cenc_response(self.path, dict(self.headers.items()), self):
+                        return
+                    if parent._stream_spider_proxy_response(
+                        self.path, dict(self.headers.items()), self
+                    ):
                         return
                 except Exception as exc:
                     if _is_client_stall_timeout(exc):

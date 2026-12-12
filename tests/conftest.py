@@ -24,9 +24,11 @@ def isolate_danmaku_cache_dir(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None
 def isolate_proxy_decider_loaders():
     poster_loader_module.set_proxy_decider_loader(None)
     spider_base_module.set_proxy_decider_loader(None)
+    spider_base_module.set_proxy_server_provider(None)
     yield
     poster_loader_module.set_proxy_decider_loader(None)
     spider_base_module.set_proxy_decider_loader(None)
+    spider_base_module.set_proxy_server_provider(None)
 
 
 @pytest.fixture(autouse=True)

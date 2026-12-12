@@ -112,6 +112,30 @@ def rewrite_media_playlist(text: str, playlist_url: str) -> PlaylistRewriteResul
     )
 
 
+def _is_local_server_route(url: str) -> bool:
+    """本地代理服务自身路由(/proxy、/m3u、/driver 等)不再二次代理。
+
+    爬虫本地代理 URL(127.0.0.1/proxy?...)指向本应用自己的服务:探测会向
+    爬虫 proxy() 多打一次请求(副作用),包一层 /raw 或 /m3u 会话还会破坏
+    爬虫自身的代理语义。本应用自产的本地路由一律原样直连。
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    hostname = parsed.hostname or ""
+    if hostname != "localhost":
+        try:
+            if not ip_address(hostname).is_loopback:
+                return False
+        except ValueError:
+            return False
+    path = parsed.path or ""
+    return path == "/proxy" or path.startswith(
+        ("/m3u", "/seg", "/asset", "/raw", "/iso/", "/dash/", "/mpd", "/driver/")
+    )
+
+
 def _is_remote_m3u8_url(url: str) -> bool:
     parsed = urlparse(url)
     hostname = parsed.hostname or ""
@@ -200,6 +224,8 @@ class M3U8AdFilter:
         self._bluray_iso_inspector = bluray_iso_inspector or BlurayIsoInspector()
 
     def should_prepare(self, url: str) -> bool:
+        if _is_local_server_route(url):
+            return False
         if parse_cenc_media_fragment(url) is not None:
             return True
         if is_remote_iso_url(url):
