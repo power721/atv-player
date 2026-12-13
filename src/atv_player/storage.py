@@ -1,5 +1,6 @@
 import json
 import hashlib
+import math
 import platform
 from pathlib import Path
 import sys
@@ -449,6 +450,26 @@ def _normalize_home_mode(value: object) -> str:
     return text if text in _VALID_HOME_MODES else "browse"
 
 
+def _normalize_manga_reading_layout(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"single_page", "continuous"} else "continuous"
+
+
+def _normalize_manga_scale_mode(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"auto", "fit_window", "fit_width"} else "auto"
+
+
+def _normalize_manga_zoom(value: object) -> float:
+    try:
+        zoom = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(zoom):
+        return 1.0
+    return min(4.0, max(0.25, zoom))
+
+
 class SettingsRepository:
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
@@ -602,7 +623,10 @@ class SettingsRepository:
                     following_episode_grid_columns INTEGER NOT NULL DEFAULT 1,
                     following_backend_enabled INTEGER NOT NULL DEFAULT 0,
                     following_backend_auto_subscribe INTEGER NOT NULL DEFAULT 0,
-                    home_mode TEXT NOT NULL DEFAULT 'browse'
+                    home_mode TEXT NOT NULL DEFAULT 'browse',
+                    manga_reading_layout TEXT NOT NULL DEFAULT 'continuous',
+                    manga_scale_mode TEXT NOT NULL DEFAULT 'auto',
+                    manga_zoom REAL NOT NULL DEFAULT 1.0
                 )
                 """
             )
@@ -1043,6 +1067,18 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN home_mode TEXT NOT NULL DEFAULT 'browse'"
                 )
+            if "manga_reading_layout" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_reading_layout TEXT NOT NULL DEFAULT 'continuous'"
+                )
+            if "manga_scale_mode" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_scale_mode TEXT NOT NULL DEFAULT 'auto'"
+                )
+            if "manga_zoom" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_zoom REAL NOT NULL DEFAULT 1.0"
+                )
             conn.execute(
                 """
                 INSERT INTO app_config (
@@ -1318,7 +1354,10 @@ class SettingsRepository:
                     subtitle_assrt_token,
                     subtitle_opensubtitles_api_key,
                     subtitle_subsource_api_key,
-                    disabled_subtitle_provider_ids
+                    disabled_subtitle_provider_ids,
+                    manga_reading_layout,
+                    manga_scale_mode,
+                    manga_zoom
                 FROM app_config
                 WHERE id = 1
                 """
@@ -1434,6 +1473,9 @@ class SettingsRepository:
             subtitle_opensubtitles_api_key,
             subtitle_subsource_api_key,
             disabled_subtitle_provider_ids,
+            manga_reading_layout,
+            manga_scale_mode,
+            manga_zoom,
         ) = row
         return AppConfig(
             base_url=base_url,
@@ -1597,6 +1639,9 @@ class SettingsRepository:
                 disabled_subtitle_provider_ids,
                 VALID_SUBTITLE_PROVIDER_IDS,
             ),
+            manga_reading_layout=_normalize_manga_reading_layout(manga_reading_layout),
+            manga_scale_mode=_normalize_manga_scale_mode(manga_scale_mode),
+            manga_zoom=_normalize_manga_zoom(manga_zoom),
         )
 
     def save_config(self, config: AppConfig) -> None:
@@ -1713,7 +1758,10 @@ class SettingsRepository:
                     subtitle_assrt_token = ?,
                     subtitle_opensubtitles_api_key = ?,
                     subtitle_subsource_api_key = ?,
-                    disabled_subtitle_provider_ids = ?
+                    disabled_subtitle_provider_ids = ?,
+                    manga_reading_layout = ?,
+                    manga_scale_mode = ?,
+                    manga_zoom = ?
                 WHERE id = 1
                 """,
                 (
@@ -1860,6 +1908,9 @@ class SettingsRepository:
                         ),
                         ensure_ascii=False,
                     ),
+                    _normalize_manga_reading_layout(config.manga_reading_layout),
+                    _normalize_manga_scale_mode(config.manga_scale_mode),
+                    _normalize_manga_zoom(config.manga_zoom),
                 ),
             )
 

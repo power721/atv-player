@@ -72,6 +72,44 @@ def test_settings_repository_round_trips_next_episode_preload(tmp_path: Path) ->
     assert loaded.next_episode_preload_enabled is False
 
 
+def test_settings_repository_round_trips_manga_reader_preferences(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    assert (config.manga_reading_layout, config.manga_scale_mode, config.manga_zoom) == (
+        "continuous",
+        "auto",
+        1.0,
+    )
+
+    config.manga_reading_layout = "continuous"
+    config.manga_scale_mode = "fit_window"
+    config.manga_zoom = 1.5
+    repo.save_config(config)
+
+    loaded = repo.load_config()
+    assert (loaded.manga_reading_layout, loaded.manga_scale_mode, loaded.manga_zoom) == (
+        "continuous",
+        "fit_window",
+        1.5,
+    )
+
+
+def test_settings_repository_normalizes_manga_reader_preferences(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    config.manga_reading_layout = "invalid"
+    config.manga_scale_mode = "invalid"
+    config.manga_zoom = 99
+    repo.save_config(config)
+
+    loaded = repo.load_config()
+    assert (loaded.manga_reading_layout, loaded.manga_scale_mode, loaded.manga_zoom) == (
+        "continuous",
+        "auto",
+        4.0,
+    )
+
+
 def test_settings_repository_round_trips_source_health_flags(tmp_path: Path) -> None:
     repo = SettingsRepository(tmp_path / "app.db")
     config = repo.load_config()

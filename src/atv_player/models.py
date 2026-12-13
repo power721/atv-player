@@ -86,6 +86,9 @@ class AppConfig:
     disabled_metadata_provider_ids: list[str] = field(default_factory=list)
     last_path: str = "/"
     last_active_window: str = "main"
+    manga_reading_layout: str = "continuous"
+    manga_scale_mode: str = "auto"
+    manga_zoom: float = 1.0
     last_playback_source: str = "browse"
     last_playback_source_key: str = ""
     last_playback_mode: str = ""

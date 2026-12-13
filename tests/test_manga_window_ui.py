@@ -19,7 +19,7 @@ from atv_player.models import (
     VodItem,
 )
 from atv_player.ui.manga_page_loader import MangaPageLoader, prune_manga_page_cache
-from atv_player.ui.manga_window import _TILE_HEIGHT, MangaPageView, MangaWindow
+from atv_player.ui.manga_window import _TILE_HEIGHT, MangaContinuousView, MangaPageView, MangaWindow
 
 
 def make_image(width: int, height: int) -> QImage:
@@ -151,7 +151,7 @@ def make_session(
 def open_window(qtbot, session: PlayerSession | None = None):
     controller = RecordingController()
     loader = FakePageLoader()
-    window = MangaWindow(controller, AppConfig(), None, page_loader=loader)
+    window = MangaWindow(controller, AppConfig(manga_reading_layout=manga_window_module._LAYOUT_SINGLE), None, page_loader=loader)
     qtbot.addWidget(window)
     window.show()
     if session is not None:
@@ -191,6 +191,29 @@ def test_manga_window_uses_custom_title_bar_and_shows_resolved_chapter(qtbot) ->
     assert loader.requests == [pages_of("c1")[0], pages_of("c1")[1]]
     assert loader.prefetch_requests == [pages_of("c1")[1]]
     assert controller.reports == [("m1", 0, 0, 2)]
+
+
+def test_manga_details_are_shown_below_chapters_and_scroll(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",))
+    session.vod.vod_director = "作者甲"
+    session.vod.vod_remarks = "更新至第27话"
+    session.vod.vod_time = "2026-12-13"
+    session.vod.type_name = "悬疑"
+    session.vod.vod_content = "漫画简介。" * 240
+    window, _loader, _controller = open_window(qtbot, session)
+
+    assert window.synopsis_panel.isVisible()
+    details = window.synopsis_view.toPlainText()
+    assert "作者：作者甲" in details
+    assert "更新状态：更新至第27话" in details
+    assert "更新时间：2026-12-13" in details
+    assert "类别：悬疑" in details
+    assert session.vod.vod_content in details
+    assert window.synopsis_panel.y() > window.chapter_list.y()
+    assert window.synopsis_view.verticalScrollBar().maximum() > 0
+
+    window.open_session(make_session(chapters=(("c2", "第2话"),), resolved=("c2",)))
+    assert window.synopsis_panel.isHidden()
 
 
 def test_manga_window_displays_page_when_loader_delivers_and_turns_pages(qtbot) -> None:
@@ -567,6 +590,30 @@ def test_manga_window_close_returns_to_main_and_keeps_reading_position(qtbot) ->
     assert loader.shutdown_calls == 0
 
 
+def test_continuous_progress_round_trips_after_return_to_main(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=20)
+    window, loader, controller = open_window(qtbot, session)
+    for url in pages_of("c1", 20):
+        loader.images[url] = make_image(4000, 100)
+    window.scale_combo.setCurrentIndex(window.scale_combo.findData(manga_window_module._MODE_FIT_WINDOW))
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    qtbot.waitUntil(lambda: window.continuous_view._width > 0, timeout=3000)
+    assert window.continuous_view._scroll.verticalScrollBar().maximum() == 0
+
+    for _ in range(14):
+        window.next_page_button.click()
+    assert window.page_label.text() == "15 / 20"
+
+    window.close()
+    assert controller.reports[-1] == ("m1", 0, 14, 20)
+
+    resumed = make_session(
+        chapters=(("c1", "第1话"),), resolved=("c1",), pages=20, start_position=controller.reports[-1][2]
+    )
+    window.open_session(resumed)
+    assert window.page_label.text() == "15 / 20"
+
+
 def test_manga_window_real_close_flushes_progress_and_shuts_loader_down(qtbot) -> None:
     session = make_session(resolved=("c1",))
     window, loader, controller = open_window(qtbot, session)
@@ -679,7 +726,7 @@ def test_page_view_fits_normal_page_and_centers_it(qtbot) -> None:
 
     assert view.is_strip() is False
     assert len(view._tiles) == 1
-    assert (view._tiles[0].width(), view._tiles[0].height()) == (533, 800)
+    assert view._tiles[0].height() <= round(view._viewport.height() * 0.95)
     assert view._scroll.verticalScrollBar().maximum() == 0  # 整页可见,不滚动
 
 
@@ -699,7 +746,7 @@ def test_page_view_splits_tall_strip_into_tiles_and_fits_width(qtbot) -> None:
     # 关闭"自动"后强制整页塞进窗口
     view.set_mode("fit_window")
     qtbot.waitUntil(lambda: len(view._tiles) == 1, timeout=3000)
-    assert (view._tiles[0].width(), view._tiles[0].height()) == (80, 800)
+    assert (view._tiles[0].width(), view._tiles[0].height()) == (76, 760)
 
 
 def test_page_view_lays_out_each_page_once_across_strip_and_normal_pages(qtbot, monkeypatch) -> None:
@@ -721,20 +768,285 @@ def test_page_view_lays_out_each_page_once_across_strip_and_normal_pages(qtbot, 
 
     # 条漫↔普通页切换时滚动条状态在变,但视口宽度不变:每页只排一次,不会"排好又重排"
     width = view._scroll.viewport().width()
-    assert builds == [(800, 533), (400, width), (800, 533)]
+    fit_width = round(view._viewport.height() * 0.95 * 800 / 1200)
+    assert builds == [(800, fit_width), (400, width), (800, fit_width)]
 
 
 def test_page_view_zoom_rescales_tiles(qtbot) -> None:
     view = show_page_view(qtbot, make_image(800, 800))
 
-    assert (view._tiles[0].width(), view._tiles[0].height()) == (800, 800)
+    assert (view._tiles[0].width(), view._tiles[0].height()) == (760, 760)
     view.set_zoom(0.5)
-    assert (view._tiles[0].width(), view._tiles[0].height()) == (400, 400)
+    assert (view._tiles[0].width(), view._tiles[0].height()) == (380, 380)
     view.set_zoom(0.0)
     assert view.zoom == 0.25
     view.set_zoom(99)
     assert view.zoom == 4.0
 
+
+def test_continuous_view_renders_when_reopening_previous_chapter_at_end(qtbot) -> None:
+    loader = FakePageLoader()
+    urls = pages_of("c1", 3)
+    for url in urls:
+        loader.images[url] = make_image(400, 600)
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+
+    view.set_pages(urls, start=2, at_end=True)
+    qtbot.waitUntil(lambda: view._width > 0 and bool(view._tiled), timeout=3000)
+    view.scroll_to_page(2, bottom=True)
+    qtbot.waitUntil(lambda: 2 in view._tiled, timeout=3000)
+    assert view._scroll.verticalScrollBar().value() > 0
+    assert view._notice.isHidden()
+
+    # 清空后重建同一阅读区,如从下一章退回上一章末尾。
+    view.set_pages(urls, start=2, at_end=True)
+    qtbot.waitUntil(lambda: view._width > 0 and bool(view._tiled), timeout=3000)
+    view.scroll_to_page(2, bottom=True)
+    qtbot.waitUntil(lambda: 2 in view._tiled, timeout=3000)
+    assert view._notice.isHidden()
+
+
+def test_reading_layout_and_image_scale_are_independent(qtbot) -> None:
+    window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
+
+    assert [window.layout_combo.itemText(i) for i in range(window.layout_combo.count())] == ["单页", "连读"]
+    assert [window.scale_combo.itemText(i) for i in range(window.scale_combo.count())] == [
+        "自动缩放",
+        "适应窗口",
+        "适应宽度",
+    ]
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    assert window.view_stack.currentWidget() is window.continuous_view
+    assert window.continuous_view._mode == manga_window_module._MODE_AUTO
+
+    window.scale_combo.setCurrentIndex(window.scale_combo.findData(manga_window_module._MODE_FIT_WINDOW))
+    assert window.continuous_view._mode == manga_window_module._MODE_FIT_WINDOW
+    assert window.page_view._mode == manga_window_module._MODE_FIT_WINDOW
+
+
+def test_continuous_page_turn_updates_index_when_all_pages_fit_viewport(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
+    window, loader, controller = open_window(qtbot, session)
+    for url in pages_of("c1", 3):
+        loader.images[url] = make_image(4000, 400)
+    window.scale_combo.setCurrentIndex(window.scale_combo.findData(manga_window_module._MODE_FIT_WINDOW))
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    view = window.continuous_view
+    qtbot.waitUntil(lambda: view._width > 0, timeout=3000)
+    assert view._scroll.verticalScrollBar().maximum() == 0
+
+    window._turn_page(1)
+
+    assert view.current_page == 1
+    assert window._page_index == 1
+    assert window.page_label.text() == "2 / 3"
+    qtbot.waitUntil(lambda: controller.reports[-1][2] == 1, timeout=2000)
+
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._LAYOUT_SINGLE))
+    assert window.view_stack.currentWidget() is window.page_view
+    assert window.page_view._mode == manga_window_module._MODE_FIT_WINDOW
+
+
+def test_manga_reader_preferences_restore_and_persist(qtbot) -> None:
+    config = AppConfig(
+        manga_reading_layout=manga_window_module._MODE_CONTINUOUS,
+        manga_scale_mode=manga_window_module._MODE_FIT_WINDOW,
+        manga_zoom=1.5,
+    )
+    saves: list[bool] = []
+    window = MangaWindow(RecordingController(), config, lambda: saves.append(True), page_loader=FakePageLoader())
+    qtbot.addWidget(window)
+    window.show()
+
+    assert window.layout_combo.currentData() == manga_window_module._MODE_CONTINUOUS
+    assert window.scale_combo.currentData() == manga_window_module._MODE_FIT_WINDOW
+    assert window.page_view.zoom == 1.5
+    assert window.zoom_label.text() == "150%"
+    assert window.view_stack.currentWidget() is window.continuous_view
+    assert saves == []  # 初始化恢复不应立刻写回配置
+
+    window.scale_combo.setCurrentIndex(window.scale_combo.findData(manga_window_module._MODE_FIT_WIDTH))
+    window.zoom_in_button.click()
+
+    assert config.manga_reading_layout == manga_window_module._MODE_CONTINUOUS
+    assert config.manga_scale_mode == manga_window_module._MODE_FIT_WIDTH
+    assert config.manga_zoom == window.page_view.zoom
+    assert len(saves) == 2
+
+def test_continuous_view_rebuilds_tiles_when_scale_mode_changes(qtbot) -> None:
+    loader = FakePageLoader()
+    url = pages_of("c1", 1)[0]
+    loader.images[url] = make_image(400, 2400)
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+    view.set_pages([url])
+    qtbot.waitUntil(lambda: bool(view._tiled), timeout=3000)
+    width_before = view._tiled[0][0].width()
+
+    view.set_mode(manga_window_module._MODE_FIT_WINDOW)
+
+    expected_width = view._page_width(0)
+    assert width_before > expected_width
+    qtbot.waitUntil(lambda: view._tiled[0][0].width() == expected_width, timeout=3000)
+
+    view.resize(view.width(), 600)  # 宽度不变时,适应窗口也要响应高度变化
+    qtbot.waitUntil(lambda: view._viewport.height() < 700, timeout=3000)
+    resized_width = view._page_width(0)
+    qtbot.waitUntil(lambda: view._tiled[0][0].width() == resized_width, timeout=3000)
+
+
+def test_manual_scroll_cancels_pending_height_compensation(qtbot) -> None:
+    loader = FakePageLoader()
+    urls = pages_of("c1", 5)
+    loader.images.update({url: make_image(400, 600) for url in urls})
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+    view.set_pages(urls)
+    qtbot.waitUntil(lambda: view._width > 0, timeout=3000)
+    view.scroll_to_page(3)
+    qtbot.waitUntil(lambda: view._scroll.verticalScrollBar().value() > 0, timeout=3000)
+    scrollbar = view._scroll.verticalScrollBar()
+
+    view._set_slot_height(0, view._heights[0] + 200)
+    assert view._pending_shift == 200
+    moved_to = scrollbar.value() + 120
+    scrollbar.setValue(moved_to)
+    view._flush_scroll_adjustment()
+
+    assert scrollbar.value() == moved_to
+
+
+def test_late_fit_window_image_does_not_undo_active_wheel_scroll(qtbot) -> None:
+    loader = FakePageLoader()
+    urls = pages_of("c1", 10)
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+    view.set_pages(urls)
+    view.set_mode(manga_window_module._MODE_FIT_WINDOW)
+    qtbot.waitUntil(lambda: view._width > 0, timeout=3000)
+    view.scroll_to_page(5)
+    qtbot.waitUntil(lambda: view._scroll.verticalScrollBar().value() > 0, timeout=3000)
+    scrollbar = view._scroll.verticalScrollBar()
+
+    _wheel(view, view._viewport.width() // 2, view._viewport.height() // 2, -120)
+    QApplication.processEvents()
+    after_wheel = scrollbar.value()
+    old_height = view._heights[0]
+    view._sizes[0] = (400, 800)
+    view._set_slot_height(0, max(1, old_height - 400))
+    view._flush_scroll_adjustment()
+
+    assert scrollbar.value() == after_wheel
+
+
+def test_continuous_fit_window_survives_repeated_wheels_while_images_arrive(qtbot) -> None:
+    count = 8
+    urls = pages_of("c1", count)
+    window, loader, _controller = open_window(
+        qtbot,
+        make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=count),
+    )
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    window.scale_combo.setCurrentIndex(window.scale_combo.findData(manga_window_module._MODE_FIT_WINDOW))
+    view = window.continuous_view
+    qtbot.waitUntil(lambda: set(urls).issubset(loader.requests), timeout=3000)
+
+    for index, url in enumerate(urls):
+        dimensions = ((400, 2400), (800, 1100), (500, 1600), (600, 900))[index % 4]
+        loader.deliver(url, make_image(*dimensions))
+        QApplication.processEvents()
+        for _ in range(6):
+            _wheel(view, view._viewport.width() // 2, view._viewport.height() // 2, -120)
+            QApplication.processEvents()
+            qtbot.wait(5)
+
+    assert view.current_page > 0
+    assert view._tiled, (
+        f"tiles cleared current={view.current_page} value={view._scroll.verticalScrollBar().value()} "
+        f"range=({view._scroll.verticalScrollBar().minimum()},{view._scroll.verticalScrollBar().maximum()}) "
+        f"viewport={view._viewport.size()} content={view._content.size()} "
+        f"layout={view._content_layout.geometry()} hint={view._content_layout.sizeHint()} "
+        f"slots={[(slot.y(), slot.height(), slot.minimumHeight(), slot.sizeHint().height()) for slot in view._slots]} "
+        f"heights={view._heights} states={view._states}"
+    )
+    assert view._content_layout.alignment() & Qt.AlignmentFlag.AlignTop
+    top = view._scroll.verticalScrollBar().value()
+    bottom = top + view._viewport.height()
+    visible = [
+        index
+        for index, height in enumerate(view._heights)
+        if view._top(index) < bottom and view._top(index) + height > top
+    ]
+    assert visible
+    assert all(index in view._tiled for index in visible)
+    expected_maximum = max(0, sum(view._heights) - view._viewport.height())
+    assert abs(view._scroll.verticalScrollBar().maximum() - expected_maximum) <= 2
+    view.scroll_to_page(0)
+    qtbot.waitUntil(lambda: view._scroll.verticalScrollBar().value() == 0, timeout=3000)
+    for _ in range(20):
+        _wheel(view, view._viewport.width() // 2, view._viewport.height() // 2, -120)
+        QApplication.processEvents()
+        qtbot.wait(5)
+        frame = view._viewport.grab().toImage()
+        white_pixels = sum(
+            1
+            for y in range(0, frame.height(), 8)
+            for x in range(0, frame.width(), 8)
+            if frame.pixelColor(x, y).red() > 220
+            and frame.pixelColor(x, y).green() > 220
+            and frame.pixelColor(x, y).blue() > 220
+        )
+        assert white_pixels > 100
+
+
+def test_continuous_fit_window_joins_tall_pages_without_black_gaps(qtbot) -> None:
+    loader = FakePageLoader()
+    urls = pages_of("c1", 3)
+    loader.images.update({url: make_image(400, 1600) for url in urls})
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+    view.set_pages(urls)
+    view.set_mode(manga_window_module._MODE_FIT_WINDOW)
+    qtbot.waitUntil(lambda: view._width > 0, timeout=3000)
+
+    expected = view._viewport.height()
+    assert all(abs(height - expected) <= 1 for height in view._heights)
+
+
+def test_continuous_scale_change_keeps_current_page(qtbot) -> None:
+    loader = FakePageLoader()
+    urls = pages_of("c1", 8)
+    loader.images.update({url: make_image(400, 2400) for url in urls})
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+    view.set_pages(urls)
+    qtbot.waitUntil(lambda: bool(view._tiled), timeout=3000)
+    view.scroll_to_page(4)
+    qtbot.waitUntil(lambda: view.current_page == 4, timeout=3000)
+
+    view.set_mode(manga_window_module._MODE_FIT_WINDOW)
+    qtbot.waitUntil(
+        lambda: view._pin is None
+        and abs(view._scroll.verticalScrollBar().value() - view._top(4)) <= view._viewport.height(),
+        timeout=3000,
+    )
+    assert view.current_page == 4
+
+    page_top = view._top(4)
+    assert abs(view._scroll.verticalScrollBar().value() - page_top) <= view._viewport.height()
 
 def test_page_view_tap_zones_turn_pages_or_toggle_chrome(qtbot) -> None:
     view = show_page_view(qtbot, make_image(100, 100))
@@ -996,7 +1308,12 @@ def test_manga_window_recovers_when_the_loader_dropped_a_queued_prefetch(qtbot, 
     first, _second, _third, fourth = pages_of("c1", 4)
     get = BlockingGet(first, release)
     loader = MangaPageLoader(cache_dir=tmp_path / "manga", get=get, proxy_decider=None, max_workers=1)
-    window = MangaWindow(RecordingController(), AppConfig(), None, page_loader=loader)
+    window = MangaWindow(
+        RecordingController(),
+        AppConfig(manga_reading_layout=manga_window_module._LAYOUT_SINGLE),
+        None,
+        page_loader=loader,
+    )
     qtbot.addWidget(window)
     window.show()
     window.open_session(make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=4))
