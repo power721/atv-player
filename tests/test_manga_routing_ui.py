@@ -325,7 +325,7 @@ def test_plugin_detail_failure_is_shown_in_manga_window_not_hidden_main_window(q
 
     window._handle_plugin_open_request_failed(window._plugin_open_request_id, "上游 502")
 
-    assert "详情加载失败: 上游 502" in window.manga_window.page_view._status_label.text()
+    assert "详情加载失败: 上游 502" in window.manga_window._active_view()._status_label.text()
     assert errors == []
 
 
