@@ -72,6 +72,7 @@ from atv_player.heat import (
 )
 from atv_player.log_store import AppLogFilter
 from atv_player.source_health import run_search_with_health, search_health_key
+from atv_player.manga import MANGA_VOD_TAG, is_manga_session, is_manga_vod
 from atv_player.models import (
     AppConfig,
     BuiltinTabOverrides,
@@ -101,6 +102,7 @@ from atv_player.ui.heat_recommendations_dialog import HeatRecommendationsDialog
 from atv_player.ui.history_page import HistoryPage
 from atv_player.ui.icon_cache import load_tinted_icon
 from atv_player.ui.live_source_manager_dialog import LiveSourceManagerDialog
+from atv_player.ui.manga_window import MangaWindow
 from atv_player.ui.media_detail_page import MediaDetailPage
 from atv_player.ui.media_home_page import (
     MediaHomeCard,
@@ -1790,6 +1792,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.msub_controller = msub_controller
         self.player_controller = player_controller
         self.player_window: PlayerWindow | None = None
+        self.manga_window: MangaWindow | None = None
+        # 最近承载会话的窗口类型:两类窗口都留着会话时,"回到播放"回到最近用过的那个。
+        self._last_playback_window_kind = "player"
         self.help_dialog: ShortcutHelpDialog | None = None
         self._following_prompt_dialog: ThemedDialogBase | None = None
         self._following_prompt_detail_button: QPushButton | None = None
@@ -5482,6 +5487,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             vod_director=getattr(item, "vod_director", ""),
             vod_actor=getattr(item, "vod_actor", ""),
         )
+        if is_manga_vod(item):
+            # 漫画条目的占位会话直接进阅读窗口,不先闪一下播放窗口。
+            placeholder_vod.vod_tag = MANGA_VOD_TAG
         return OpenPlayerRequest(
             vod=placeholder_vod,
             playlist=[],
@@ -5554,15 +5562,41 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return request
         return MainWindow._apply_request_fallback_metadata(request, history, prefer_fallback_media_title=True)
 
-    def _current_player_session_is_placeholder(self) -> bool:
-        if self.player_window is None:
-            return False
-        session = getattr(self.player_window, "session", None)
+    @staticmethod
+    def _session_is_placeholder(session) -> bool:
         if session is None:
             return False
         if isinstance(session, dict):
             return bool(session.get("is_placeholder"))
         return bool(getattr(session, "is_placeholder", False))
+
+    def _active_playback_window(self):
+        """当前承载会话的窗口(播放窗口优先,其次漫画窗口);都没有返回 None。"""
+        for window in (self.player_window, self.manga_window):
+            if window is not None and getattr(window, "session", None) is not None:
+                return window
+        return None
+
+    def _playback_placeholder_window(self):
+        for window in (self.player_window, self.manga_window):
+            if window is not None and self._session_is_placeholder(getattr(window, "session", None)):
+                return window
+        return None
+
+    def _forget_playback_window(self, window) -> None:
+        if window is self.player_window:
+            self.player_window = None
+        elif window is self.manga_window:
+            self.manga_window = None
+
+    def _close_playback_window(self, window) -> None:
+        close_window = getattr(window, "close", None)
+        if callable(close_window):
+            close_window()
+        self._forget_playback_window(window)
+
+    def _current_player_session_is_placeholder(self) -> bool:
+        return self._playback_placeholder_window() is not None
 
     def _build_restore_placeholder_request(self) -> OpenPlayerRequest | None:
         source_kind = self.config.last_playback_source or "browse"
@@ -5579,8 +5613,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         )
         vod_id = self.config.last_playback_vod_id or plugin_key
         vod_name = plugin_title or self.config.last_playback_vod_id or "恢复播放"
+        # 上次停在漫画窗口:恢复占位也进阅读窗口(真实会话若不是漫画,再由 _apply_open_player 换回播放窗口)。
+        was_manga = self.config.last_active_window == "manga"
         return OpenPlayerRequest(
-            vod=VodItem(vod_id=vod_id, vod_name=vod_name),
+            vod=VodItem(vod_id=vod_id, vod_name=vod_name, vod_tag=MANGA_VOD_TAG if was_manga else ""),
             playlist=[],
             clicked_index=0,
             source_kind=source_kind,
@@ -5590,12 +5626,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             source_vod_id=self.config.last_playback_vod_id or vod_id,
             source_clicked_vod_id=self.config.last_playback_clicked_vod_id,
             use_local_history=False,
-            initial_log_message="正在恢复播放...",
+            initial_log_message="正在恢复阅读..." if was_manga else "正在恢复播放...",
             is_placeholder=True,
         )
 
     def _open_restore_placeholder_if_needed(self) -> None:
-        if self.player_window is not None:
+        if self._active_playback_window() is not None:
             return
         placeholder_request = self._build_restore_placeholder_request()
         if placeholder_request is None:
@@ -5603,12 +5639,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._open_player_immediately(placeholder_request, restore_paused_state=True)
 
     def _discard_restore_placeholder_and_return_to_main(self) -> None:
-        if not self._current_player_session_is_placeholder():
+        placeholder_window = self._playback_placeholder_window()
+        if placeholder_window is None:
             return
-        close_player = getattr(self.player_window, "close", None) if self.player_window is not None else None
-        if callable(close_player):
-            close_player()
-        self.player_window = None
+        self._close_playback_window(placeholder_window)
         if self.isHidden():
             self._show_main_again()
 
@@ -6776,7 +6810,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._youtube_open_request_vod_id = ""
         if request_id != self._open_request_id:
             return
-        if self.player_window is not None and getattr(self.player_window, "session", None) is not None:
+        if self._active_playback_window() is not None:
             self._append_player_status_log(f"详情加载失败: {message}")
             return
         self.show_error(message)
@@ -6920,9 +6954,16 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _append_player_status_log(self, message: str) -> None:
         if not message:
             return
-        if self.player_window is None:
+        window = self._active_playback_window() or self.player_window
+        if window is None:
             return
-        append_status_log = getattr(self.player_window, "append_status_log", None)
+        if window is not self.player_window:
+            # 漫画窗口没有日志面板:错误直接显示在阅读区(主窗口此时是隐藏的,弹框没人看见)。
+            show_error = getattr(window, "show_error", None)
+            if callable(show_error):
+                show_error(message)
+            return
+        append_status_log = getattr(window, "append_status_log", None)
         if callable(append_status_log):
             append_status_log(message)
 
@@ -7165,6 +7206,11 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         )
 
     def _apply_open_player(self, request, session, restore_paused_state: bool = False) -> None:
+        if is_manga_session(session):
+            self._apply_open_manga(request, session)
+            return
+        # 上次停在漫画窗口时恢复占位开在了阅读窗口里,而恢复出来的其实是视频:换回播放窗口。
+        self._retire_window_for_handoff("manga", placeholder_only=True)
         if self.player_window is None:
             self.player_window = self._create_player_window()
             setattr(
@@ -7176,6 +7222,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 self.player_window.closed_to_main.connect(self._show_main_again)
             if hasattr(self.player_window, "global_search_requested"):
                 self.player_window.global_search_requested.connect(self._handle_favorite_global_search)
+            if hasattr(self.player_window, "manga_handoff_requested"):
+                self.player_window.manga_handoff_requested.connect(self._handle_manga_handoff)
+        self._last_playback_window_kind = "player"
         self._close_help_dialog()
         self._close_following_prompt_dialog(already_handled=True)
         self.config.last_active_window = "player"
@@ -7200,6 +7249,76 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _handle_player_window_closed(self, player_window: object) -> None:
         if self.player_window is player_window:
             self.player_window = None
+
+    def _create_manga_window(self) -> MangaWindow:
+        return MangaWindow(self.player_controller, self.config, self._save_config)
+
+    def _apply_open_manga(self, request, session) -> None:
+        # 让位的播放窗口必须先关:它的收尾会按视频口径写一次进度,要早于阅读窗口落本地阅读进度,
+        # 否则会把刚写的 no_sync 记录盖成可同步的普通记录。
+        self._retire_window_for_handoff("player")
+        window = self.manga_window
+        if window is None:
+            window = self.manga_window = self._create_manga_window()
+            setattr(
+                window,
+                "_on_window_closed",
+                lambda current_window=window: self._handle_manga_window_closed(current_window),
+            )
+            window.closed_to_main.connect(self._show_main_again)
+        self._last_playback_window_kind = "manga"
+        self._close_help_dialog()
+        self._close_following_prompt_dialog(already_handled=True)
+        self.config.last_active_window = "manga"
+        if request is not None:
+            # request 为空 = 播放窗口兜底移交:该会话的来源信息在它打开时已经记过。
+            self.config.last_playback_source = request.source_kind
+            self.config.last_playback_source_key = request.source_key
+            self.config.last_playback_mode = request.source_mode
+            self.config.last_playback_path = request.source_path
+            self.config.last_playback_vod_id = request.source_vod_id
+            self.config.last_playback_clicked_vod_id = request.source_clicked_vod_id
+        self._remember_main_window_state_for_player()
+        self.config.main_window_geometry = self._capture_main_window_geometry()
+        self._save_config()
+        window.open_session(session)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        QTimer.singleShot(0, self.hide)
+
+    def _handle_manga_window_closed(self, manga_window: object) -> None:
+        if self.manga_window is manga_window:
+            self.manga_window = None
+
+    def _handle_manga_handoff(self) -> None:
+        """播放窗口解析出图片页(插件没声明漫画,只在 playerContent 返回 pics://):移交给阅读窗口。"""
+        player_window = self.player_window
+        session = getattr(player_window, "session", None) if player_window is not None else None
+        if session is None or not is_manga_session(session):
+            return
+        self._apply_open_manga(None, session)
+
+    def _retire_window_for_handoff(self, kind: str, *, placeholder_only: bool = False) -> None:
+        """漫画/播放窗口互换时,关掉正在让位的那个窗口。
+
+        关闭会触发 closed_to_main → _show_main_again,而调用方马上要进另一类窗口,所以屏蔽信号。
+        """
+        window = self.manga_window if kind == "manga" else self.player_window
+        session = getattr(window, "session", None) if window is not None else None
+        if session is None or (placeholder_only and not self._session_is_placeholder(session)):
+            return
+        blocker = QSignalBlocker(window)
+        try:
+            close_window = getattr(window, "close", None)
+            if callable(close_window):
+                close_window()
+        finally:
+            del blocker
+        self._forget_playback_window(window)
+        # 兜底移交是在被关窗口自己的调用栈里触发的:多留一轮事件循环的引用,
+        # 免得窗口在信号处理中途被回收。
+        QTimer.singleShot(0, lambda keep_alive=window: None)
 
     def open_player(self, request, restore_paused_state: bool = False) -> None:
         request = self._prepare_request_for_open(request)
@@ -7237,7 +7356,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._discard_restore_placeholder_and_return_to_main()
             self.config.last_active_window = "main"
             self._save_config()
-        if self.player_window is not None and getattr(self.player_window, "session", None) is not None:
+        if self._active_playback_window() is not None:
             # 播放窗口开着(如相关推荐原地换剧失败):错误写进播放器日志,不弹主窗错误框
             self._append_player_status_log(f"播放打开失败: {message}")
             return
@@ -7249,17 +7368,16 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return
         self._returning_to_main = True
         try:
-            if self._current_player_session_is_placeholder():
+            placeholder_window = self._playback_placeholder_window()
+            if placeholder_window is not None:
                 # 返回主窗口即放弃恢复:作废在途恢复/开会话请求,否则迟到的后台
                 # 恢复链路会重新弹出播放窗口并把用户拉离主窗口。
                 self._restore_request_id += 1
                 self._next_player_session_request_id()
-                close_player = getattr(self.player_window, "close", None) if self.player_window is not None else None
-                if callable(close_player):
-                    close_player()
-                self.player_window = None
-            elif self.player_window is not None and getattr(self.player_window, "session", None) is None:
-                self.player_window = None
+                self._close_playback_window(placeholder_window)
+            for window in (self.player_window, self.manga_window):
+                if window is not None and getattr(window, "session", None) is None:
+                    self._forget_playback_window(window)
             self.config.last_active_window = "main"
             self._save_config()
             self._restore_main_window_after_player()
@@ -7362,7 +7480,22 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if rect.isValid() and rect.width() > 0 and rect.height() > 0:
             self._last_normal_geometry = rect
 
-    def show_or_restore_player(self) -> PlayerWindow | None:
+    def show_or_restore_player(self):
+        manga_window = self.manga_window
+        if (
+            self._last_playback_window_kind == "manga"
+            and manga_window is not None
+            and getattr(manga_window, "session", None) is not None
+        ):
+            self._dismiss_visible_global_search_popup()
+            self._close_help_dialog()
+            self.config.last_active_window = "manga"
+            self._save_config()
+            manga_window.show()
+            manga_window.raise_()
+            manga_window.activateWindow()
+            self.hide()
+            return manga_window
         if self.player_window is not None and getattr(self.player_window, "session", None) is not None:
             self._dismiss_visible_global_search_popup()
             self._close_help_dialog()

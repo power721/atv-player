@@ -62,6 +62,7 @@ from atv_player.controllers.douban_controller import _coerce_category_id
 from atv_player.controllers.pagination import page_count_from_payload
 from atv_player.controllers.telegram_search_controller import build_detail_playlist
 from atv_player.episode_titles import seed_original_titles
+from atv_player.manga import is_pics_url, parse_pics_url
 from atv_player.metadata.query import is_short_drama_collection
 from atv_player.models import (
     CategoryFilter,
@@ -2935,6 +2936,9 @@ class SpiderPluginController:
 
     def _resolve_play_item(self, session: PlayerSession, item: PlayItem) -> PlaybackLoadResult | None:
         self._ensure_spider_initialized()
+        if item.manga_pages:
+            # 漫画章节已解析过(切回同一章),图片页仍在,不必再调 playerContent。
+            return
         current_playlist = session.playlist if item in session.playlist else None
         if item.url:
             self._maybe_hydrate_ytdlp_item(item, item.url, vod=session.vod)
@@ -3055,6 +3059,12 @@ class SpiderPluginController:
                 self._plugin_name,
                 item.vod_id,
             )
+        if is_pics_url(url):
+            pages = parse_pics_url(url)
+            if not pages:
+                raise ValueError("插件未返回漫画图片")
+            self._apply_manga_pages(item, session, payload, pages)
+            return None
         if _looks_like_offline_download_link(url):
             if self._offline_download_detail_loader is None:
                 raise ValueError("当前插件未配置磁力链接解析")
@@ -3189,6 +3199,30 @@ class SpiderPluginController:
             item.play_source,
         )
         return None
+
+    def _apply_manga_pages(
+        self,
+        item: PlayItem,
+        session: PlayerSession,
+        payload: dict,
+        pages: list[str],
+    ) -> None:
+        """漫画章节:图片页挂到播放项,`url` 留空,免得被当成媒体地址送进播放器。"""
+        item.manga_pages = pages
+        item.headers = _normalize_headers(payload.get("header"))
+        item.detail_fields = _map_playback_detail_fields(payload.get("ext"))
+        item.detail_actions = _merge_playback_detail_actions(
+            item.detail_actions,
+            _map_playback_detail_actions(payload.get("actions")),
+        )
+        session.video_cover_override = item.video_cover_override
+        logger.info(
+            "Spider plugin resolved manga chapter plugin=%s source=%s play_source=%s pages=%s",
+            self._plugin_name,
+            item.vod_id,
+            item.play_source,
+            len(pages),
+        )
 
     def _maybe_hydrate_ytdlp_item(
         self,

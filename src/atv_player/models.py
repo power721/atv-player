@@ -297,6 +297,9 @@ class PlayItem:
     # TMDB 季级弹幕偏好 key(`tmdb:tv:{id}:s{n}`),由播放窗口从刮削绑定盖章;
     # 空=身份不可信,不参与弹幕两层记忆的跨源复用。
     danmaku_tmdb_season_key: str = ""
+    # 漫画章节:playerContent 的 url 返回 `pics://图1&&图2...` 时拆出的图片地址(按页序)。
+    # 非空即漫画章节,由漫画阅读窗口消费,不进播放器。
+    manga_pages: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -484,6 +487,9 @@ class HistoryRecord:
     source_plugin_name: str = ""
     source_key: str = ""
     source_name: str = ""
+    # 仅本地保存、不参与多端播放进度同步(漫画阅读进度:position 单位是页而非毫秒,
+    # 推到服务端只会变成其他端的垃圾时间)。
+    no_sync: bool = False
 
 
 @dataclass(slots=True)

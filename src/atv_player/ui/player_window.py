@@ -135,6 +135,7 @@ from atv_player.live_danmaku import (
     _ass_escape,
     resolve_live_room,
 )
+from atv_player.manga import is_manga_play_item
 from atv_player.playlist_sorting import format_size_bytes, parse_size_bytes
 from atv_player.models import (
     ExternalSubtitleOption,
@@ -1027,6 +1028,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     _DASH_DATA_URI_PREFIX = "data:application/dash+xml;base64,"
     closed_to_main = Signal()
     global_search_requested = Signal(str)
+    # 当前章节解析出的是漫画图片页(插件没声明、只在 playerContent 返回 pics://):
+    # 播放器接不了,请宿主把本会话移交给漫画阅读窗口。
+    manga_handoff_requested = Signal()
     _SEEK_SHORTCUT_SECONDS = 15
     _MODIFIED_SEEK_SHORTCUT_SECONDS = 60
     _CHAPTER_PREVIOUS_RESTART_SECONDS = 3
@@ -5435,6 +5439,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return True
         current_item = self.session.playlist[self.current_index]
         resolved_vod = self._resolve_current_play_item()
+        if is_manga_play_item(current_item):
+            # 已解析出图片页的章节(切回同一章):播放器不接。
+            self._request_manga_handoff()
+            return True
         if self.session.playback_loader is not None:
             if self.session.async_playback_loader:
                 if self._should_preload_ytdlp_passthrough(current_item):
@@ -5480,6 +5488,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self._apply_playback_loader_result(load_result)
                 self._render_poster()
                 current_item = self.session.playlist[self.current_index]
+                if is_manga_play_item(current_item):
+                    self._request_manga_handoff()
+                    return True
         if current_item.url:
             if resolved_vod is None and current_item.vod_id and self.session.detail_resolver is not None:
                 self._start_play_item_resolution(
@@ -7218,6 +7229,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                     self._configure_danmaku_for_current_item()
             return
         current_item = self.session.playlist[self.current_index]
+        if is_manga_play_item(current_item):
+            self._request_manga_handoff()
+            return
         if self._should_delay_ytdlp_metadata_hydration(current_item):
             self._schedule_ytdlp_metadata_hydration(
                 expected_item=current_item,
@@ -7253,6 +7267,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._append_log(f"播放失败: {exc}")
             return
         self._maybe_restore_cached_danmaku_for_current_item(allow_with_playback_loader=True)
+
+    def _request_manga_handoff(self) -> None:
+        """当前章节是漫画图片页:播放器播不了,交给漫画阅读窗口接管本会话。"""
+        if self.session is not None and 0 <= self.current_index < len(self.session.playlist):
+            title = playlist_item_display_title(self.session.playlist[self.current_index], "episode")
+            self._append_log(f"该章节是漫画内容,转到漫画阅读: {title}")
+        self._set_startup_state(self._startup_coordinator.idle())
+        self.manga_handoff_requested.emit()
 
     def _handle_playback_loader_failed(self, request_id: int, message: str) -> None:
         if request_id != self._playback_loader_request_id:

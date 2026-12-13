@@ -45,6 +45,7 @@ class LocalPlaybackHistoryRepository:
                     drive_dir_id TEXT NOT NULL DEFAULT '',
                     drive_share_key TEXT NOT NULL DEFAULT '',
                     drive_path TEXT NOT NULL DEFAULT '',
+                    no_sync INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (account_namespace, source_kind, source_key, vod_id)
                 )
@@ -76,6 +77,8 @@ class LocalPlaybackHistoryRepository:
                 )
             if "drive_path" not in columns:
                 conn.execute("ALTER TABLE media_playback_history ADD COLUMN drive_path TEXT NOT NULL DEFAULT ''")
+            if "no_sync" not in columns:
+                conn.execute("ALTER TABLE media_playback_history ADD COLUMN no_sync INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS playback_sync_state (
@@ -141,6 +144,7 @@ class LocalPlaybackHistoryRepository:
                 drive_dir_id TEXT NOT NULL DEFAULT '',
                 drive_share_key TEXT NOT NULL DEFAULT '',
                 drive_path TEXT NOT NULL DEFAULT '',
+                no_sync INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (account_namespace, source_kind, source_key, vod_id)
             )
@@ -152,12 +156,12 @@ class LocalPlaybackHistoryRepository:
                     source_kind, source_key, source_name, vod_id, vod_name, vod_pic, vod_remarks,
                     episode, episode_url, position, duration, opening, ending, speed, playlist_index,
                     source_group_index, source_index, source_subgroup_index, source_subgroup_name,
-                    drive_dir_id, drive_share_key, drive_path, updated_at
+                    drive_dir_id, drive_share_key, drive_path, no_sync, updated_at
                 )
                 SELECT source_kind, source_key, source_name, vod_id, vod_name, vod_pic, vod_remarks,
                        episode, episode_url, position, duration, opening, ending, speed, playlist_index,
                        source_group_index, source_index, source_subgroup_index, source_subgroup_name,
-                       drive_dir_id, drive_share_key, drive_path, updated_at
+                       drive_dir_id, drive_share_key, drive_path, no_sync, updated_at
                 FROM media_playback_history
                 """
             )
@@ -252,7 +256,7 @@ class LocalPlaybackHistoryRepository:
                 SELECT source_kind, source_key, source_name, vod_id, vod_name, vod_pic, vod_remarks,
                        episode, episode_url, position, duration, opening, ending, speed, playlist_index,
                        source_group_index, source_index, source_subgroup_index, source_subgroup_name,
-                       drive_dir_id, drive_share_key, drive_path, updated_at
+                       drive_dir_id, drive_share_key, drive_path, no_sync, updated_at
                 FROM media_playback_history
                 WHERE account_namespace = ? AND source_kind = ? AND source_key = ? AND vod_id = ?
                 """,
@@ -264,7 +268,7 @@ class LocalPlaybackHistoryRepository:
                     SELECT source_kind, source_key, source_name, vod_id, vod_name, vod_pic, vod_remarks,
                            episode, episode_url, position, duration, opening, ending, speed, playlist_index,
                            source_group_index, source_index, source_subgroup_index, source_subgroup_name,
-                           drive_dir_id, drive_share_key, drive_path, updated_at
+                           drive_dir_id, drive_share_key, drive_path, no_sync, updated_at
                     FROM media_playback_history
                     WHERE account_namespace = ? AND source_kind = ? AND source_key = '' AND vod_id = ?
                     """,
@@ -279,7 +283,7 @@ class LocalPlaybackHistoryRepository:
                     SELECT source_kind, source_key, source_name, vod_id, vod_name, vod_pic, vod_remarks,
                            episode, episode_url, position, duration, opening, ending, speed, playlist_index,
                            source_group_index, source_index, source_subgroup_index, source_subgroup_name,
-                           drive_dir_id, drive_share_key, drive_path, updated_at
+                           drive_dir_id, drive_share_key, drive_path, no_sync, updated_at
                     FROM media_playback_history
                     WHERE account_namespace = ? AND source_kind = ? AND source_key = ? AND vod_name = ?
                     ORDER BY updated_at DESC
@@ -318,12 +322,13 @@ class LocalPlaybackHistoryRepository:
             drive_dir_id=str(row[19]),
             drive_share_key=str(row[20]),
             drive_path=str(row[21]),
-            create_time=int(row[22]),
+            create_time=int(row[23]),
             source_kind=str(row[0]),
             source_key=str(row[1]),
             source_name=str(row[2]),
             source_plugin_id=int(row[1]) if str(row[0]) == "spider_plugin" and str(row[1]).isdigit() else 0,
             source_plugin_name=str(row[2]) if str(row[0]) == "spider_plugin" else "",
+            no_sync=bool(row[22]),
         )
 
     def save_history(
@@ -342,9 +347,9 @@ class LocalPlaybackHistoryRepository:
                     account_namespace, source_kind, source_key, source_name, vod_id, vod_name, vod_pic, vod_remarks,
                     episode, episode_url, position, duration, opening, ending, speed, playlist_index,
                     source_group_index, source_index, source_subgroup_index, source_subgroup_name,
-                    drive_dir_id, drive_share_key, drive_path, updated_at
+                    drive_dir_id, drive_share_key, drive_path, no_sync, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_namespace, source_kind, source_key, vod_id) DO UPDATE SET
                     source_name = excluded.source_name,
                     vod_name = excluded.vod_name,
@@ -365,6 +370,7 @@ class LocalPlaybackHistoryRepository:
                     drive_dir_id = excluded.drive_dir_id,
                     drive_share_key = excluded.drive_share_key,
                     drive_path = excluded.drive_path,
+                    no_sync = excluded.no_sync,
                     updated_at = excluded.updated_at
                 WHERE source_name <> excluded.source_name
                    OR vod_name <> excluded.vod_name
@@ -385,6 +391,7 @@ class LocalPlaybackHistoryRepository:
                    OR drive_dir_id <> excluded.drive_dir_id
                    OR drive_share_key <> excluded.drive_share_key
                    OR drive_path <> excluded.drive_path
+                   OR no_sync <> excluded.no_sync
                 """,
                 (
                     self._account_namespace,
@@ -410,6 +417,7 @@ class LocalPlaybackHistoryRepository:
                     str(payload.get("driveDirId", "")),
                     str(payload.get("driveShareKey", "")),
                     str(payload.get("drivePath", "")),
+                    1 if payload.get("noSync") else 0,
                     int(payload.get("createTime", 0)),
                 ),
             )
@@ -421,7 +429,7 @@ class LocalPlaybackHistoryRepository:
                 SELECT source_kind, source_key, source_name, vod_id, vod_name, vod_pic, vod_remarks,
                        episode, episode_url, position, duration, opening, ending, speed, playlist_index,
                        source_group_index, source_index, source_subgroup_index, source_subgroup_name,
-                       drive_dir_id, drive_share_key, drive_path, updated_at
+                       drive_dir_id, drive_share_key, drive_path, no_sync, updated_at
                 FROM media_playback_history
                 WHERE account_namespace = ?
                 """,
@@ -449,12 +457,13 @@ class LocalPlaybackHistoryRepository:
                 drive_dir_id=str(row[19]),
                 drive_share_key=str(row[20]),
                 drive_path=str(row[21]),
-                create_time=int(row[22]),
+                create_time=int(row[23]),
                 source_kind=str(row[0]),
                 source_key=str(row[1]),
                 source_name=str(row[2]),
                 source_plugin_id=int(row[1]) if str(row[0]) == "spider_plugin" and str(row[1]).isdigit() else 0,
                 source_plugin_name=str(row[2]) if str(row[0]) == "spider_plugin" else "",
+                no_sync=bool(row[22]),
             )
             for row in rows
         ]
@@ -467,7 +476,8 @@ class LocalPlaybackHistoryRepository:
             )
 
     def delete_site_history(self, source_kind: str, source_key: str, deleted_at: int) -> list[tuple[str, str, str]]:
-        clause = "account_namespace = ? AND source_kind = ? AND source_key = ?"
+        # 只由同步服务的远端 tombstone 调用:no_sync 记录从未上过服务端,不跟着远端删除走。
+        clause = "account_namespace = ? AND source_kind = ? AND source_key = ? AND no_sync = 0"
         args: list[object] = [self._account_namespace, source_kind, source_key]
         if deleted_at > 0:
             clause += " AND updated_at <= ?"
@@ -481,7 +491,8 @@ class LocalPlaybackHistoryRepository:
         return [(str(row[0]), str(row[1]), str(row[2])) for row in rows]
 
     def delete_all_histories(self, deleted_at: int) -> list[tuple[str, str, str]]:
-        clause = "account_namespace = ?"
+        # 只由同步服务的远端 scope=all tombstone 调用,同样不动 no_sync 本地记录。
+        clause = "account_namespace = ? AND no_sync = 0"
         args: list[object] = [self._account_namespace]
         if deleted_at > 0:
             clause += " AND updated_at <= ?"
