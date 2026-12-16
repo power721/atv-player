@@ -442,6 +442,14 @@ class HistoryPage(QWidget, AsyncGuardMixin):
             return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
         return f"{minutes:02d}:{seconds:02d}"
 
+    def _format_progress(self, record: HistoryRecord) -> str:
+        if record.no_sync:
+            # 漫画阅读进度:position/duration 借用毫秒字段,单位实际是页。
+            page = max(record.position // 1000, 0) + 1
+            total = record.duration // 1000
+            return f"{page}/{total} 页" if total > 0 else f"{page} 页"
+        return self._format_duration(record.position)
+
     def _format_timestamp(self, milliseconds: int) -> str:
         return datetime.fromtimestamp(milliseconds / 1000).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -546,7 +554,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
             self.table.setItem(row, 0, QTableWidgetItem(record.vod_name))
             self.table.setItem(row, 1, QTableWidgetItem(self._format_episode(record.episode)))
             self.table.setItem(row, 2, QTableWidgetItem(record.vod_remarks))
-            self.table.setItem(row, 3, QTableWidgetItem(self._format_duration(record.position)))
+            self.table.setItem(row, 3, QTableWidgetItem(self._format_progress(record)))
             self.table.setItem(row, 4, QTableWidgetItem(self._format_timestamp(record.create_time)))
             self.table.setItem(row, 5, QTableWidgetItem(self._source_label(record)))
         self._sync_action_state()

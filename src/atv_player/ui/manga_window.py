@@ -1,0 +1,1804 @@
+"""漫画阅读窗口:消费漫画会话(条目 ``vod_tag: "manga"``,或章节解析出 ``pics://`` 图片页)。
+
+章节就是播放列表里的一项,一章是一组图片页(``PlayItem.manga_pages``)。阅读进度只落
+本地历史、不进多端同步(``PlayerController.report_manga_progress``)。
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+from pathlib import Path
+from time import monotonic
+
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QImage,
+    QKeySequence,
+    QMouseEvent,
+    QPixmap,
+    QShortcut,
+    QWheelEvent,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSplitter,
+    QStackedWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from atv_player.controllers.player_controller import PlayerSession
+from atv_player.episode_titles import playlist_item_display_title
+from atv_player.ui.async_guard import AsyncGuardMixin
+from atv_player.ui.icon_cache import load_icon
+from atv_player.ui.manga_page_loader import MangaPageLoader
+from atv_player.ui.theme import (
+    build_combobox_popup_qss,
+    build_combobox_qss,
+    build_player_control_button_qss,
+    build_player_list_qss,
+    build_player_panel_qss,
+    build_player_text_panel_qss,
+    build_slider_qss,
+    configure_flat_combobox,
+    current_resolved_theme,
+    current_theme_manager,
+)
+from atv_player.ui.window_chrome import ThemedWidgetWindowBase
+
+logger = logging.getLogger(__name__)
+
+READER_BACKGROUND = "#101216"
+READER_TEXT = "#b0b8c7"
+READER_ERROR_TEXT = "#ff8a80"
+# 目标页没就绪时压在旧页底部的提示条底色。
+READER_NOTICE_BACKGROUND = "rgba(16, 18, 22, 0.86)"
+# 高宽比超过该值的图按"条漫"处理:适应宽度 + 纵向滚动,而不是整页塞进窗口。
+_STRIP_ASPECT_RATIO = 2.2
+# 缩放后的页按此高度纵向分块,避开窗口部件的高度上限(超长条漫一页可到几万像素)。
+_TILE_HEIGHT = 4096
+# 单页缩放后的像素总量上限(约 160MB 位图),超长条漫按此封顶缩放比例。
+_MAX_SCALED_PIXELS = 40_000_000
+_ZOOM_MIN = 0.25
+_ZOOM_MAX = 4.0
+_ZOOM_STEP = 1.25
+_SCROLL_STEP_PIXELS = 120
+# 条漫滚到头后继续滚动翻页:连发的小步滚动(触控板惯性、高速连滚)须在边缘停留满该时长
+# 且累计滚过一格,免得惯性滑动刚到底就误翻。
+_EDGE_TURN_DWELL_SECONDS = 0.4
+_EDGE_TURN_NOTCH = 120
+# 停顿之后单独滚来的一整格(鼠标滚轮)就是明确要翻页,立即翻,不必等上面的停留时间。
+_EDGE_NOTCH_GAP_SECONDS = 0.08
+# 整页可见时滚轮翻页的最小间隔(触控板一次滑动会连发很多小滚轮事件)。
+_WHEEL_TURN_INTERVAL_SECONDS = 0.2
+_TAP_DRAG_TOLERANCE = 6
+# _pending_page 的哨兵:章节图片页还没拿到时表示"落在末页"。
+_LAST_PAGE = -1
+# 临近章末(还剩这么多页)就在后台解析下一章并预取它的前几页:章末再往后翻的"下一张"属于下一章。
+_PREFETCH_CHAPTER_TAIL_PAGES = 2
+_PREFETCH_CHAPTER_PAGES = 2
+# 翻进正在预取的那一章时最多等预取这么久;超时(源站卡住)就自己再请求一次。
+_PREFETCH_JOIN_TIMEOUT_SECONDS = 10.0
+
+_MODE_AUTO = "auto"
+_MODE_FIT_WINDOW = "fit_window"
+_MODE_FIT_WIDTH = "fit_width"
+_LAYOUT_SINGLE = "single_page"
+_MODE_CONTINUOUS = "continuous"
+# 连读:视口上下各一屏以内提前渲染位图,远于两屏的释放位图、只留高度。
+_CONTINUOUS_RENDER_MARGIN = 1.0
+_CONTINUOUS_RELEASE_MARGIN = 2.0
+# 连读:当前页前 6 页到后 12 页都在加载窗口内。
+_CONTINUOUS_LOAD_BEHIND = 6
+_CONTINUOUS_LOAD_AHEAD = 12
+_CONTINUOUS_SCROLL_SETTLE_SECONDS = 0.6
+# 连读:图片解码前按这个高宽比预留高度(常见漫画页约 1.4),解码后换成真实高度。
+_UNKNOWN_PAGE_ASPECT = 1.45
+_FIT_WINDOW_MARGIN = 0.95
+
+
+def _reader_qss() -> str:
+    return f"""
+    QScrollArea, QWidget#mangaPageContent {{
+        background: {READER_BACKGROUND};
+        border: none;
+    }}
+    QScrollBar:vertical {{
+        background: transparent;
+        width: 10px;
+        margin: 4px 2px 4px 0;
+    }}
+    QScrollBar::handle:vertical {{
+        background: rgba(255, 255, 255, 0.22);
+        min-height: 32px;
+        border-radius: 5px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: rgba(255, 255, 255, 0.42);
+    }}
+    QScrollBar::handle:vertical:disabled {{
+        background: transparent;
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0px;
+    }}
+    QScrollBar:horizontal {{
+        background: transparent;
+        height: 10px;
+        margin: 0 4px 2px 4px;
+    }}
+    QScrollBar::handle:horizontal {{
+        background: rgba(255, 255, 255, 0.22);
+        min-width: 32px;
+        border-radius: 5px;
+    }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+        width: 0px;
+    }}
+    QLabel {{
+        background: transparent;
+    }}
+    """
+
+
+def _notice_qss(failed: bool) -> str:
+    color = READER_ERROR_TEXT if failed else READER_TEXT
+    return f"color: {color}; background: {READER_NOTICE_BACKGROUND}; border-radius: 8px; padding: 4px 12px;"
+
+
+def _capped_width(image_width: int, image_height: int, target_width: int) -> int:
+    """缩放后的页宽;超长条漫按像素总量封顶缩放比例(约 160MB 位图),封顶后比目标窄一些。"""
+    max_scale = math.sqrt(_MAX_SCALED_PIXELS / (max(1, image_width) * max(1, image_height)))
+    scale = min(target_width / max(1, image_width), max_scale)
+    return max(1, round(image_width * scale))
+
+
+def _scaled_tiles(image: QImage, target_width: int) -> list[QImage]:
+    """把一页缩放到目标宽度,再按高度切块(各块不超过 _TILE_HEIGHT,避开窗口部件的高度上限)。"""
+    scale = target_width / max(1, image.width())
+    source_height = image.height()
+    total_height = max(1, round(source_height * scale))
+    tile_count = max(1, math.ceil(total_height / _TILE_HEIGHT))
+    tiles: list[QImage] = []
+    top = 0
+    for tile_index in range(tile_count):
+        # 分块高度定在缩放后的坐标系里:各块严格不超过上限,合计恰为整页高度。
+        tile_height = min(_TILE_HEIGHT, total_height - tile_index * _TILE_HEIGHT)
+        bottom = source_height if tile_index == tile_count - 1 else min(source_height, round((tile_index + 1) * _TILE_HEIGHT / scale))
+        if tile_count == 1:
+            # 只有一块时直接缩放原图,省掉一次整页拷贝(大页解码后有二三十 MB)。
+            source = image
+        else:
+            source = image.copy(QRect(0, top, image.width(), bottom - top))
+        tiles.append(
+            source.scaled(target_width, tile_height, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+        top = bottom
+    return tiles
+
+
+def _tile_label(image: QImage) -> QLabel:
+    tile = QLabel()
+    tile.setPixmap(QPixmap.fromImage(image))
+    tile.setFixedSize(image.width(), image.height())
+    return tile
+
+
+class _ReaderSurface(QWidget):
+    """阅读区的公共外壳:滚动容器、居中的状态行、压在内容底部的提示条、点击分区、滚到头翻页、缩放。
+
+    内容怎么排由子类决定:单页阅读(MangaPageView)或连读(MangaContinuousView)。
+    """
+
+    page_turn_requested = Signal(int)  # -1 上一页,+1 下一页
+    chrome_toggle_requested = Signal()
+    retry_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._zoom = 1.0
+        self._failed = False
+        self._relayout_timer = QTimer(self)
+        self._relayout_timer.setSingleShot(True)
+        self._relayout_timer.setInterval(80)
+        self._relayout_timer.timeout.connect(self.relayout)
+        self._edge_state: tuple[float, int] | None = None  # (首次抵达边缘的时刻, 累计滚轮量)
+        self._last_wheel_turn_at = 0.0
+        self._last_wheel_at = 0.0
+        self._press_pos: QPoint | None = None
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # 竖滚动条常驻:视口宽度不随滚动条出现/消失而变,同一页不会"排好又重排"。
+        # 不能滚动的页把手透明,看起来和没有滚动条一样。
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self._scroll.setStyleSheet(_reader_qss())
+        self._scroll.verticalScrollBar().setSingleStep(_SCROLL_STEP_PIXELS)
+        self._content = QWidget()
+        self._content.setObjectName("mangaPageContent")
+        self._content_layout = QVBoxLayout(self._content)
+        self._content_layout.setContentsMargins(0, 0, 0, 0)
+        self._content_layout.setSpacing(0)
+        self._content_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        self._status_label = QLabel("")
+        self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._status_label.setStyleSheet(f"color: {READER_TEXT}; font-size: 15px;")
+        self._content_layout.addWidget(self._status_label)
+        self._scroll.setWidget(self._content)
+        self._viewport = self._scroll.viewport()
+        self._viewport.installEventFilter(self)
+        # 目标页还没就绪时旧页留在原位,只挂这条提示。它是视口的子控件,不随内容滚动。
+        self._notice = QLabel("")
+        self._notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._notice.setStyleSheet(_notice_qss(failed=False))
+        self._notice.setParent(self._viewport)
+        self._notice.hide()
+
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.addWidget(self._scroll)
+
+    def _has_content(self) -> bool:
+        """是否已有排好的内容。没有时提示居中显示(整页是状态),有则压在内容底部(旧内容不闪掉)。"""
+        raise NotImplementedError
+
+    @property
+    def zoom(self) -> float:
+        return self._zoom
+
+    def set_zoom(self, zoom: float) -> None:
+        value = min(max(float(zoom), _ZOOM_MIN), _ZOOM_MAX)
+        if math.isclose(value, self._zoom):
+            return
+        self._zoom = value
+        self.relayout()
+
+    def zoom_in(self) -> None:
+        self.set_zoom(self._zoom * _ZOOM_STEP)
+
+    def zoom_out(self) -> None:
+        self.set_zoom(self._zoom / _ZOOM_STEP)
+
+    def reset_zoom(self) -> None:
+        self.set_zoom(1.0)
+
+    def set_status(self, text: str, *, failed: bool = False) -> None:
+        """提示文字。没有可留的内容时居中显示;旧内容还留在原位时(目标页没就绪/加载失败)压在底部,不闪白。"""
+        self._failed = failed
+        if not self._has_content():
+            self._notice.hide()
+            self._status_label.setText(text)
+            self._status_label.show()
+            return
+        self._status_label.hide()
+        self._notice.setStyleSheet(_notice_qss(failed))
+        self._notice.setText(text)
+        self._notice.show()
+        self._notice.raise_()
+        self._place_notice()
+
+    def _place_notice(self) -> None:
+        if self._notice.isHidden():
+            return
+        self._notice.adjustSize()
+        x = max(0, (self._viewport.width() - self._notice.width()) // 2)
+        y = max(0, self._viewport.height() - self._notice.height() - 16)
+        self._notice.move(x, y)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt 虚函数命名
+        if watched is self._viewport:
+            event_type = event.type()
+            if event_type == QEvent.Type.Resize:
+                self._relayout_timer.start()
+                self._place_notice()
+            elif isinstance(event, QWheelEvent) and self._handle_edge_wheel(event):
+                return True
+            elif isinstance(event, QMouseEvent):
+                if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                    self._press_pos = event.position().toPoint()
+                elif (
+                    event.type() == QEvent.Type.MouseButtonRelease
+                    and event.button() == Qt.MouseButton.LeftButton
+                    and self._press_pos is not None
+                ):
+                    pressed = self._press_pos
+                    self._press_pos = None
+                    released = event.position().toPoint()
+                    if (released - pressed).manhattanLength() <= _TAP_DRAG_TOLERANCE:
+                        self._handle_tap(released)
+        return super().eventFilter(watched, event)
+
+    def _handle_edge_wheel(self, event: QWheelEvent) -> bool:
+        """滚轮翻页。返回 True 表示事件已消费。
+
+        Qt 5.9 起滚轮事件不再向父控件传播,所以整页可见(滚动条无处可去)时也必须在这里翻页,
+        不能指望父控件的 wheelEvent。
+        """
+        if not self._has_content():
+            return False
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return False
+        scrollbar = self._scroll.verticalScrollBar()
+        now = monotonic()
+        # 停顿之后单独滚来的一整格:不是连发滚动的一部分。
+        notch_arrived = now - self._last_wheel_at >= _EDGE_NOTCH_GAP_SECONDS and abs(delta) >= _EDGE_TURN_NOTCH
+        self._last_wheel_at = now
+        if scrollbar.maximum() <= 0:
+            # 整页可见:滚轮直接翻页;触控板一次滑动连发的小事件按节流窗口合并成一次。
+            if now - self._last_wheel_turn_at >= _WHEEL_TURN_INTERVAL_SECONDS:
+                self._last_wheel_turn_at = now
+                self.page_turn_requested.emit(1 if delta < 0 else -1)
+            return True
+        at_bottom = scrollbar.value() >= scrollbar.maximum()
+        at_top = scrollbar.value() <= scrollbar.minimum()
+        if not ((delta < 0 and at_bottom) or (delta > 0 and at_top)):
+            self._edge_state = None
+            return False
+        if notch_arrived:
+            # 鼠标滚轮到底后再滚一格就是要翻页:立即翻,不等下面的停留时间。
+            self._edge_state = None
+            self.page_turn_requested.emit(1 if delta < 0 else -1)
+            return True
+        since, accumulated = self._edge_state or (now, 0)
+        accumulated += abs(delta)
+        if now - since >= _EDGE_TURN_DWELL_SECONDS and accumulated >= _EDGE_TURN_NOTCH:
+            self._edge_state = None
+            self.page_turn_requested.emit(1 if delta < 0 else -1)
+        else:
+            self._edge_state = (since, accumulated)
+        return True
+
+    def _handle_tap(self, position: QPoint) -> None:
+        if self._failed:
+            # 目标页没加载出来(旧页还留在原位或整页是失败提示):点一下重试。
+            self.retry_requested.emit()
+            return
+        if not self._has_content():
+            return
+        x = position.x()
+        width = max(1, self._viewport.width())
+        if x < width / 3:
+            self.page_turn_requested.emit(-1)
+        elif x > width * 2 / 3:
+            self.page_turn_requested.emit(1)
+        else:
+            self.chrome_toggle_requested.emit()
+
+    def sizeHint(self) -> QSize:
+        return QSize(640, 900)
+
+
+class MangaPageView(_ReaderSurface):
+    """单页阅读:一次一张图,按阅读模式缩放后纵向分块显示。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._image: QImage | None = None
+        self._image_key = 0
+        self._tiles: list[QLabel] = []
+        self._tiles_key: tuple[int, int] | None = None  # (image_key, 目标宽度) → 现有分块可复用
+        self._mode = _MODE_AUTO
+
+    def _has_content(self) -> bool:
+        return self._image is not None
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str) -> None:
+        if mode == self._mode:
+            return
+        self._mode = mode
+        self.relayout()
+
+    def is_strip(self) -> bool:
+        return self._is_strip(self._image)
+
+    def set_image(self, image: QImage, *, bottom: bool = False) -> None:
+        self._image = image
+        self._image_key += 1
+        self._failed = False
+        self._edge_state = None
+        self._notice.hide()
+        self.relayout()
+        # 滚动范围要等布局更新后才稳定,留到下一轮事件循环再滚;期间已经换了页的话就不滚了。
+        image_key = self._image_key
+        if bottom:
+            # 往回翻:接在这一页的末尾,继续往上滚正好接着刚才读到的地方;横向仍从头开始。
+            self._scroll.horizontalScrollBar().setValue(0)
+            QTimer.singleShot(0, lambda: self._scroll_to(image_key, bottom=True))
+        else:
+            # 新页从头看:上一页可能停在滚动条底部,范围变化后 Qt 只做钳制不会归零。
+            self._scroll_to_top()
+            QTimer.singleShot(0, lambda: self._scroll_to(image_key, bottom=False))
+
+    def clear(self) -> None:
+        self._image = None
+        self._tiles_key = None
+        self._edge_state = None
+        self._clear_tiles()
+        self._notice.hide()
+        self._content.setMinimumSize(0, 0)
+        self._status_label.show()
+
+    def relayout(self) -> None:
+        self._relayout_timer.stop()
+        image = self._image
+        if image is None:
+            return
+        viewport = self._scroll.viewport().size()
+        if viewport.width() <= 0 or viewport.height() <= 0:
+            return  # 窗口还没显示出来,等首次 Resize 再排
+        # 竖滚动条常驻,视口宽度是稳定的,不必为"滚动条可能出现"预留。
+        available_width = viewport.width()
+        available_height = viewport.height()
+        if self._is_strip(image):
+            mode = _MODE_FIT_WIDTH if self._mode == _MODE_AUTO else self._mode
+        else:
+            mode = _MODE_FIT_WINDOW if self._mode == _MODE_AUTO else self._mode
+        source_width = max(1, image.width())
+        source_height = max(1, image.height())
+        if mode == _MODE_FIT_WIDTH:
+            scale = available_width / source_width
+        else:
+            scale = min(available_width / source_width, available_height / source_height) * _FIT_WINDOW_MARGIN
+        scale = min(max(scale, 0.01), 8.0) * self._zoom
+        target_width = _capped_width(source_width, source_height, max(1, round(source_width * scale)))
+        if self._tiles_key != (self._image_key, target_width):
+            self._tiles_key = (self._image_key, target_width)
+            self._build_tiles(image, target_width)
+        total_height = sum(tile.height() for tile in self._tiles)
+        self._status_label.hide()
+        self._content.setMinimumSize(target_width, total_height)
+
+    def _is_strip(self, image: QImage | None) -> bool:
+        if image is None or image.width() <= 0:
+            return False
+        return image.height() >= image.width() * _STRIP_ASPECT_RATIO
+
+    def _build_tiles(self, image: QImage, target_width: int) -> None:
+        self._clear_tiles()
+        for scaled in _scaled_tiles(image, target_width):
+            tile = _tile_label(scaled)
+            self._content_layout.addWidget(tile)
+            self._tiles.append(tile)
+
+    def _clear_tiles(self) -> None:
+        for tile in self._tiles:
+            self._content_layout.removeWidget(tile)
+            tile.deleteLater()
+        self._tiles = []
+
+    def _scroll_to_top(self) -> None:
+        self._scroll.verticalScrollBar().setValue(0)
+        self._scroll.horizontalScrollBar().setValue(0)
+
+    def _scroll_to(self, image_key: int, *, bottom: bool) -> None:
+        if image_key != self._image_key:
+            return
+        if bottom:
+            self._scroll.verticalScrollBar().setValue(self._scroll.verticalScrollBar().maximum())
+        else:
+            self._scroll_to_top()
+
+
+class MangaContinuousView(_ReaderSurface):
+    """连读:本章所有页首尾相接排成一列,靠滚动连续阅读。
+
+    图片被切成多张时(两张连起来才是完整的内容)不会被翻页打断。整章只保留每页的高度,
+    位图只渲染视口上下各一屏以内的页,长章节不会把整章位图都放在内存里。
+    """
+
+    current_page_changed = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None, *, page_loader=None) -> None:
+        super().__init__(parent)
+        # 基类默认将单页内容垂直居中;整章连读必须从内容坐标 y=0 开始向下排,
+        # 否则 Qt 会把短于滚动区 minimumSize 的整列整体居中,顶部产生大块黑屏。
+        self._content_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self._loader = page_loader
+        self._urls: list[str] = []
+        self._headers: dict[str, str] = {}
+        self._index_of: dict[str, int] = {}
+        # 每页原图的像素尺寸;None = 还没解码,高度按常见页的高宽比预留。
+        self._sizes: list[tuple[int, int] | None] = []
+        self._states: list[str] = []  # idle 未请求 / loading 在途 / ready 已解码 / failed 失败
+        self._heights: list[int] = []
+        self._slots: list[QWidget] = []
+        self._slot_layouts: list[QVBoxLayout] = []
+        self._tiled: dict[int, list[QLabel]] = {}  # 已渲染位图的页
+        self._width = 0  # 列宽(视口宽 × 缩放)
+        self._mode = _MODE_AUTO
+        self._current = 0
+        # 排好版之后要落在哪一页的哪一头:阅读区还没显示出来时视口宽为 0,要等首次排版再落位。
+        self._landing: tuple[int, bool] = (0, False)
+        self._pending_shift = 0  # 视口上方内容的高度变了,布局更新后要补的滚动量
+        self._pin: int | None = None  # 布局更新后要落到的滚动位置(超出范围则落到末尾)
+        self._programmatic_scroll = False
+        self._relayouting = False
+        self._last_user_scroll_at = 0.0
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(0)
+        self._render_timer.timeout.connect(self._render_pass)
+        scrollbar = self._scroll.verticalScrollBar()
+        scrollbar.valueChanged.connect(self._on_scrolled)
+        scrollbar.rangeChanged.connect(self._flush_scroll_adjustment)
+
+    def _has_content(self) -> bool:
+        return bool(self._urls)
+
+    @property
+    def current_page(self) -> int:
+        return self._current
+
+    def set_mode(self, mode: str) -> None:
+        if mode == self._mode:
+            return
+        self._mode = mode
+        # 适应窗口可能逐页改变目标宽度,旧位图不能只靠更新槽位高度继续复用。
+        for index in list(self._tiled):
+            self._release(index)
+        self.relayout()
+
+    # ── 整章内容 ──────────────────────────────────────────────────────────
+
+    def set_pages(self, urls, headers=None, *, start: int = 0, at_end: bool = False) -> None:
+        """排一章。``start`` 是落点页;``at_end`` 落在该页末尾(往回跨章时接着上一章结尾读)。"""
+        self.clear()
+        self._urls = list(urls)
+        self._headers = dict(headers or {})
+        count = len(self._urls)
+        self._index_of = {}
+        for index, url in enumerate(self._urls):
+            self._index_of.setdefault(url, index)
+        self._sizes = [None] * count
+        self._states = ["idle"] * count
+        self._heights = [0] * count
+        self._current = max(0, min(int(start), max(0, count - 1)))
+        for _url in self._urls:
+            slot = QWidget()
+            slot.setObjectName("mangaContinuousSlot")
+            layout = QVBoxLayout(slot)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+            layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+            self._content_layout.addWidget(slot)
+            self._slots.append(slot)
+            self._slot_layouts.append(layout)
+        self._landing = (self._current, at_end)
+        self.relayout()
+        self.scroll_to_page(self._current, bottom=at_end)
+
+    def clear(self) -> None:
+        self._render_timer.stop()
+        for index in list(self._tiled):
+            self._release(index)
+        for slot in self._slots:
+            self._content_layout.removeWidget(slot)
+            slot.deleteLater()
+        self._slots = []
+        self._slot_layouts = []
+        self._urls = []
+        self._headers = {}
+        self._index_of = {}
+        self._sizes = []
+        self._states = []
+        self._heights = []
+        self._width = 0
+        self._current = 0
+        self._landing = (0, False)
+        self._pending_shift = 0
+        self._pin = None
+        self._programmatic_scroll = False
+        self._relayouting = False
+        self._edge_state = None
+        self._notice.hide()
+        self._content.setMinimumSize(0, 0)
+        self._status_label.show()
+
+    def page_loaded(self, url: str, image: QImage | None) -> None:
+        """加载器送回一页(不一定是当前页):换成真实高度,视口附近的顺手渲染出来。"""
+        index = self._index_of.get(url)
+        if index is None:
+            return
+        if image is None or image.isNull():
+            self._states[index] = "failed"
+        else:
+            self._mark_ready(index, image)
+            if self._width > 0:
+                self._set_slot_height(index, self._height_for(index))
+        self._render_pass()
+        self._sync_notice()
+
+    def retry(self, index: int) -> None:
+        if 0 <= index < len(self._urls):
+            self._states[index] = "idle"
+            self.scroll_to_page(index)
+
+    # ── 翻页与定位 ────────────────────────────────────────────────────────
+
+    def scroll_to_page(self, index: int, *, bottom: bool = False) -> None:
+        if not self._urls:
+            return
+        index = max(0, min(int(index), len(self._urls) - 1))
+        previous = self._current
+        self._current = index
+        if index != previous:
+            # 若整章比视口短,滚动条没有位置变化事件;显式翻页仍须同步进度和页码。
+            self.current_page_changed.emit(index)
+        self._landing = (index, bottom)
+        self._pin = None
+        self._pending_shift = 0
+        scrollbar = self._scroll.verticalScrollBar()
+        target = self._landing_target()
+        self._set_scroll_value(target)
+        if target > scrollbar.maximum():
+            # 列还没排完(滚动范围没跟上):等布局更新后再落位。
+            self._pin = target
+            QTimer.singleShot(0, self._flush_scroll_adjustment)
+        self._render_pass()
+        self._sync_notice()
+
+    def _landing_target(self) -> int:
+        """落点的滚动位置:落在页首,或落在页尾(比视口高的页露出最后一屏,矮的页整页露出)。"""
+        index, bottom = self._landing
+        top = self._top(index)
+        if bottom:
+            return max(top, top + self._heights[index] - self._viewport.height())
+        return top
+
+    def step_page(self, direction: int) -> bool:
+        """翻到本章上一页的末尾 / 下一页的开头。已在章首或章末返回 False,由宿主跨章。"""
+        if not self._urls:
+            return False
+        if direction > 0:
+            if self._current + 1 >= len(self._urls):
+                return False
+            self.scroll_to_page(self._current + 1)
+        else:
+            if self._current <= 0:
+                return False
+            self.scroll_to_page(self._current - 1, bottom=True)
+        return True
+
+    # ── 排版 ──────────────────────────────────────────────────────────────
+
+    def relayout(self) -> None:
+        self._relayout_timer.stop()
+        if not self._urls:
+            return
+        viewport = self._scroll.viewport().size()
+        if viewport.width() <= 0 or viewport.height() <= 0:
+            return  # 窗口还没显示出来,等首次 Resize 再排
+        scrollbar = self._scroll.verticalScrollBar()
+        # 连读列宽跟随视口与缩放倍率,具体图片宽度由 _page_width 按所选缩放模式决定。
+        width = max(1, round(viewport.width() * self._zoom))
+        ratio = width / self._width if self._width else None
+        anchor_index = self._page_at(scrollbar.value()) if self._heights else 0
+        old_page_top = self._top(anchor_index) if self._heights else 0
+        old_page_height = self._heights[anchor_index] if self._heights else 1
+        anchor_fraction = min(1.0, max(0.0, (scrollbar.value() - old_page_top) / max(1, old_page_height)))
+        self._relayouting = True
+        try:
+            self._width = width
+            self._absorb_cached()
+            for index in range(len(self._urls)):
+                self._set_slot_height(index, self._height_for(index))
+            # 适应窗口还受视口高度影响;窗口仅改变高度时列宽不变,也必须重画宽度已过期的页。
+            for index, tiles in list(self._tiled.items()):
+                size = self._sizes[index]
+                expected_width = _capped_width(size[0], size[1], self._page_width(index)) if size else self._width
+                if tiles and tiles[0].width() != expected_width:
+                    self._release(index)
+            self._status_label.hide()
+            self._content.setMinimumSize(width, sum(self._heights))
+            # 分页高度可能整体收缩或扩张,把中间的 range/valueChanged 事件屏蔽后,
+            # 在新范围上按原页内位置恢复,不让临时滚动范围把当前页误写成首张/末张。
+            self._pending_shift = 0
+            if ratio is None:
+                self._pin = self._landing_target()
+            elif self._landing[1]:
+                self._pin = self._landing_target()
+            else:
+                self._pin = self._top(anchor_index) + round(self._heights[anchor_index] * anchor_fraction)
+            if not math.isclose(ratio or 1.0, 1.0):
+                for index in list(self._tiled):
+                    self._release(index)
+        finally:
+            self._relayouting = False
+        QTimer.singleShot(0, self._flush_scroll_adjustment)
+        self._render_pass()
+
+    def _top(self, index: int) -> int:
+        return sum(self._heights[:index])
+
+    def _height_for(self, index: int) -> int:
+        size = self._sizes[index]
+        if size is None:
+            return max(1, round(self._width * _UNKNOWN_PAGE_ASPECT))
+        page_width = _capped_width(size[0], size[1], self._page_width(index))
+        return max(1, round(size[1] * page_width / max(1, size[0])))
+
+    def _page_width(self, index: int) -> int:
+        target = self._width
+        size = self._sizes[index]
+        if self._mode == _MODE_FIT_WINDOW and size is not None:
+            # 连读页首尾相接,按窗口高度缩放时不留单页模式用的 5% 余白。
+            fit_height_width = round(self._viewport.height() * self._zoom * size[0] / max(1, size[1]))
+            target = min(target, max(1, fit_height_width))
+        return target
+
+    def _set_slot_height(self, index: int, height: int) -> None:
+        old = self._heights[index]
+        if old == height:
+            return
+        scrollbar = self._scroll.verticalScrollBar()
+        at_bottom = scrollbar.maximum() > 0 and scrollbar.value() >= scrollbar.maximum()
+        self._heights[index] = height
+        self._slots[index].setFixedHeight(height)
+        # 异步图片解码可能让占位高度大幅缩小;滚动区的内容下界必须同步更新,
+        # 否则 Qt 仍保留旧的超长滚动范围,用户会滚进图片列以外的黑色空白。
+        self._content.setMinimumSize(self._width, sum(self._heights))
+        if at_bottom and self._landing[1]:
+            # 正停在章末:内容再变也贴着末尾(往回跨章时落在上一章结尾,后面的页陆续解码)。
+            self._pin = self._heights[-1] + self._top(len(self._heights) - 1)
+        elif self._top(index) < scrollbar.value() and scrollbar.maximum() > 0:
+            # 用户正在连续滚动时,迟到图片收缩上方页不能反向抵消滚轮位移。
+            # 停下来后再补偿,让当前内容稳定在原处。
+            if monotonic() - self._last_user_scroll_at >= _CONTINUOUS_SCROLL_SETTLE_SECONDS:
+                self._pending_shift += height - old
+
+    def _flush_scroll_adjustment(self, *_args) -> None:
+        """滚动范围更新后落实补偿:先看是否要落到指定位置,再补视口上方的高度变化。"""
+        if self._relayouting:
+            return
+        scrollbar = self._scroll.verticalScrollBar()
+        if self._pin is not None:
+            pin, self._pin, self._pending_shift = self._pin, None, 0
+            self._set_scroll_value(pin)
+        elif self._pending_shift:
+            shift, self._pending_shift = self._pending_shift, 0
+            self._set_scroll_value(scrollbar.value() + shift)
+        self._sync_current()
+
+    def _set_scroll_value(self, value: int) -> None:
+        scrollbar = self._scroll.verticalScrollBar()
+        self._programmatic_scroll = True
+        try:
+            scrollbar.setValue(value)
+        finally:
+            self._programmatic_scroll = False
+
+    # ── 加载与渲染 ────────────────────────────────────────────────────────
+
+    def _mark_ready(self, index: int, image: QImage) -> None:
+        self._sizes[index] = (max(1, image.width()), max(1, image.height()))
+        self._states[index] = "ready"
+
+    def _absorb_cached(self) -> None:
+        """加载器内存里已经有的页(比如单页模式读过的)直接采用,少一次高度修正。"""
+        if self._loader is None:
+            return
+        for index, url in enumerate(self._urls):
+            if self._sizes[index] is None and self._states[index] != "failed":
+                image = self._loader.cached_image(url)
+                if image is not None and not image.isNull():
+                    self._mark_ready(index, image)
+
+    def _ensure_loaded(self) -> None:
+        """当前页前 6 页到后 12 页都在加载窗口内;视口里的页按前台请求,其余作为预取。"""
+        if self._loader is None or not self._urls:
+            return
+        top = self._scroll.verticalScrollBar().value()
+        bottom = top + self._viewport.height()
+        first = max(0, self._current - _CONTINUOUS_LOAD_BEHIND)
+        last = min(len(self._urls), self._current + _CONTINUOUS_LOAD_AHEAD + 1)
+        for index in range(first, last):
+            url = self._urls[index]
+            state = self._states[index]
+            if state == "failed":
+                continue
+            if state == "ready":
+                if self._loader.cached_image(url) is not None:
+                    continue
+                state = "idle"  # 已解码但被内存上限淘汰了,要用时重新取
+            if self._loader.is_pending(url):
+                self._states[index] = "loading"
+                continue
+            visible = self._top(index) < bottom and self._top(index) + self._heights[index] > top
+            self._states[index] = "loading"
+            self._loader.request(0, url, self._headers, prefetch=not visible)
+
+    def _on_scrolled(self) -> None:
+        if self._relayouting:
+            return
+        if not self._programmatic_scroll:
+            # 用户已经主动滚动,取消之前为异步图片尺寸变化排队的补偿和强制落点。
+            self._last_user_scroll_at = monotonic()
+            self._pin = None
+            self._pending_shift = 0
+            if self._landing[1]:
+                self._landing = (self._current, False)
+        self._render_timer.start(0)
+        self._sync_current()
+
+    def _render_pass(self) -> None:
+        """视口上下各一屏以内的页渲染出位图;远于两屏的释放位图,只留高度。"""
+        self._render_timer.stop()
+        if not self._urls or self._width <= 0:
+            return
+        top = self._scroll.verticalScrollBar().value()
+        height = max(1, self._viewport.height())
+        for index in range(len(self._urls)):
+            page_top = self._top(index)
+            page_bottom = page_top + self._heights[index]
+            if index in self._tiled:
+                if page_bottom < top - height * _CONTINUOUS_RELEASE_MARGIN or page_top > top + height * (1 + _CONTINUOUS_RELEASE_MARGIN):
+                    self._release(index)
+                continue
+            if page_bottom >= top - height * _CONTINUOUS_RENDER_MARGIN and page_top <= top + height * (1 + _CONTINUOUS_RENDER_MARGIN):
+                self._render(index)
+        self._ensure_loaded()
+        # 连续变更槽位高度后要求滚动视口完整重绘,避免 Qt 滚动区域复用旧的黑色 backing-store 区域。
+        self._content.update()
+        self._viewport.update()
+
+    def _render(self, index: int) -> None:
+        if self._loader is None:
+            return
+        image = self._loader.cached_image(self._urls[index])
+        if image is None or image.isNull():
+            if self._states[index] == "ready":
+                self._states[index] = "idle"  # 被内存上限淘汰了,交给加载窗口重新取
+            return
+        size = self._sizes[index]
+        page_width = _capped_width(size[0], size[1], self._page_width(index)) if size else self._width
+        tiles = [_tile_label(scaled) for scaled in _scaled_tiles(image, page_width)]
+        for tile in tiles:
+            self._slot_layouts[index].addWidget(tile)
+        self._tiled[index] = tiles
+        self._set_slot_height(index, sum(tile.height() for tile in tiles))
+
+    def _release(self, index: int) -> None:
+        for tile in self._tiled.pop(index, []):
+            self._slot_layouts[index].removeWidget(tile)
+            tile.deleteLater()
+
+    def _sync_notice(self) -> None:
+        """视口里有页没出来就挂提示:有失败的提示重试,否则提示加载中。"""
+        if not self._urls:
+            return
+        top = self._scroll.verticalScrollBar().value()
+        bottom = top + self._viewport.height()
+        failed = loading = False
+        for index in range(len(self._urls)):
+            page_top = self._top(index)
+            if page_top >= bottom:
+                break
+            if page_top + self._heights[index] <= top:
+                continue
+            if self._states[index] == "failed":
+                failed = True
+            if index not in self._tiled:
+                loading = True
+        if failed:
+            self.set_status("图片加载失败,点击重试", failed=True)
+        elif loading:
+            self.set_status("加载中…")
+        else:
+            self._failed = False
+            self._notice.hide()
+
+    def _sync_current(self) -> None:
+        """当前页 = 视口顶那一页;滚到章末时是最后一页。"""
+        if not self._urls:
+            return
+        scrollbar = self._scroll.verticalScrollBar()
+        if scrollbar.maximum() <= 0:
+            # 整章内容完整落在视口内时没有可推导页码的滚动位置,保留显式翻页指定的页。
+            current = self._current
+        elif scrollbar.value() >= scrollbar.maximum():
+            current = len(self._urls) - 1
+        else:
+            current = self._page_at(scrollbar.value())
+        if current != self._current:
+            self._current = current
+            self.current_page_changed.emit(current)
+
+    def _page_at(self, y: int) -> int:
+        top = 0
+        for index, height in enumerate(self._heights):
+            top += height
+            if y < top:
+                return index
+        return len(self._heights) - 1
+class _MangaWindowSignals(QObject):
+    chapter_loaded = Signal(int, int, str)  # 加载令牌, 章节下标, 错误信息(空=成功)
+    chapter_prefetched = Signal(int, int, str)  # 发起时的章节令牌, 被预取的章节下标, 错误信息(空=成功)
+
+
+class _ChapterPrefetch:
+    """一次"预取下一章"的后台解析;翻进这一章时可等它完成再复用结果,不必重复请求源站。"""
+
+    __slots__ = ("token", "done", "error")
+
+    def __init__(self, token: int) -> None:
+        self.token = token
+        self.done = threading.Event()
+        self.error = ""
+
+
+class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
+    """漫画阅读窗口。与播放窗口同款生命周期:回主界面只是隐藏并保留会话,再次进入直接续读。"""
+
+    closed_to_main = Signal()
+
+    def __init__(
+        self,
+        controller,
+        config=None,
+        save_config=None,
+        *,
+        page_loader: MangaPageLoader | None = None,
+    ) -> None:
+        super().__init__(title="alist-tvbox 漫画", allow_minimize=True, allow_maximize=True, resizable=True)
+        self._init_async_guard()
+        self.controller = controller
+        self.config = config
+        self._save_config = save_config or (lambda: None)
+        self._quit_requested = False
+        self.session: PlayerSession | None = None
+        self.current_index = 0
+        self._page_index = 0
+        self._page_count = 0
+        self._pages: list[str] = []
+        self._page_headers: dict[str, str] = {}
+        self._pending_page = 0
+        self._chapter_token = 0
+        self._anchor_bottom = False
+        # 在途/刚完成的"下一章预取",按章节下标:翻进同一章时等它,不重复请求源站。
+        self._chapter_prefetches: dict[int, _ChapterPrefetch] = {}
+        # 本章内预取失败过的章节:不在每次翻页时反复重试,换章后清空。
+        self._prefetch_skipped: set[int] = set()
+        self._chrome_visible = True
+        self._updating_volume_combo = False
+        # 进全屏之前是不是最大化:退出全屏时回到原样,而不是掉回默认尺寸。
+        self._maximized_before_fullscreen = False
+        self._signals = _MangaWindowSignals()
+        self._connect_async_signal(self._signals.chapter_loaded, self._handle_chapter_loaded)
+        self._connect_async_signal(self._signals.chapter_prefetched, self._handle_chapter_prefetched)
+        self._page_loader = page_loader or MangaPageLoader()
+        self._connect_async_signal(self._page_loader.loaded, self._handle_page_loaded)
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(600)
+        self._progress_timer.setSingleShot(True)
+        self._progress_timer.timeout.connect(self._report_progress)
+        self._build_ui()
+        self._restore_reading_preferences()
+        self._install_shortcuts()
+        self.resize(1240, 860)
+        # 阅读窗口一打开就最大化:漫画页在默认尺寸下看不清。状态在显示之前就置好,
+        # 首帧即最大化,不会先弹出小窗再跳大;用户手动还原后,本次阅读期间不再强制。
+        self.setWindowState(Qt.WindowState.WindowMaximized)
+
+    # ── UI 搭建 ───────────────────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        # 右上角"返回主窗口":打开阅读时主窗口是隐藏的,这是最直接的回去入口。
+        self._icons_dir = Path(__file__).resolve().parent.parent / "icons"
+        self.title_bar_return_button = QPushButton("", self.title_bar())
+        self.title_bar_return_button.setObjectName("customTitleBarReturnButton")
+        self.title_bar_return_button.setIcon(load_icon(self._icons_dir / "home.svg"))
+        self.title_bar_return_button.setIconSize(QSize(16, 16))
+        self.title_bar_return_button.setToolTip("返回主窗口 (Esc)")
+        self.title_bar_return_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.title_bar_return_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.title_bar_return_button.clicked.connect(self._return_to_main)
+        self.title_bar().set_extra_action_buttons([self.title_bar_return_button])
+
+        # 两种阅读区叠在一起:单页阅读与连读,由"阅读模式"决定显示哪一个。
+        self.page_view = MangaPageView()
+        self.continuous_view = MangaContinuousView(page_loader=self._page_loader)
+        for view in (self.page_view, self.continuous_view):
+            view.page_turn_requested.connect(self._turn_page)
+            view.chrome_toggle_requested.connect(self.toggle_chrome)
+            view.retry_requested.connect(self._retry_current_page)
+        self.continuous_view.current_page_changed.connect(self._handle_continuous_page_changed)
+        self.view_stack = QStackedWidget()
+        self.view_stack.addWidget(self.page_view)
+        self.view_stack.addWidget(self.continuous_view)
+
+        self.bottom_bar = QWidget()
+        self.bottom_bar.setObjectName("mangaBottomBar")
+        self.prev_chapter_button = QPushButton("上一章")
+        self.prev_page_button = QPushButton("上一页")
+        self.prev_chapter_button.setToolTip("上一章 (Ctrl+←)")
+        self.prev_page_button.setToolTip("上一页 (← / PageUp / Backspace)")
+        self.page_slider = QSlider(Qt.Orientation.Horizontal)
+        self.page_slider.setPageStep(1)
+        self.page_slider.setToolTip("拖动定位到本章页面")
+        self.page_label = QLabel("— / —")
+        self.next_page_button = QPushButton("下一页")
+        self.next_chapter_button = QPushButton("下一章")
+        self.next_page_button.setToolTip("下一页 (→ / PageDown / Space)")
+        self.next_chapter_button.setToolTip("下一章 (Ctrl+→)")
+        self.layout_combo = QComboBox()
+        self.layout_combo.setToolTip("阅读布局:单页翻页或整章连读")
+        self.layout_combo.setMaximumWidth(86)
+        self.layout_combo.addItem("单页", _LAYOUT_SINGLE)
+        self.layout_combo.addItem("连读", _MODE_CONTINUOUS)
+        self.layout_label = QLabel("布局")
+        self.layout_label.setToolTip("选择单页翻页或整章连读")
+        self.scale_combo = QComboBox()
+        self.scale_combo.setToolTip("图片缩放:自动、适应窗口或适应宽度")
+        self.scale_combo.setMaximumWidth(116)
+        self.scale_combo.addItem("自动缩放", _MODE_AUTO)
+        self.scale_combo.addItem("适应窗口", _MODE_FIT_WINDOW)
+        self.scale_combo.addItem("适应宽度", _MODE_FIT_WIDTH)
+        self.scale_label = QLabel("缩放")
+        self.scale_label.setToolTip("选择图片如何适应阅读区")
+        self.zoom_out_button = QPushButton("−")
+        self.zoom_out_button.setToolTip("缩小 (-)")
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setToolTip("缩放倍率 = 适应模式基准 × 此倍率；适应宽度下 100% 铺满阅读区，按 0 恢复")
+        self.zoom_in_button = QPushButton("+")
+        self.zoom_in_button.setToolTip("放大 (+)")
+        for button in (
+            self.prev_chapter_button,
+            self.prev_page_button,
+            self.next_page_button,
+            self.next_chapter_button,
+            self.zoom_out_button,
+            self.zoom_in_button,
+        ):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            # 快捷键归窗口(空格/方向键翻页),按钮不抢键盘焦点。
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.page_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.layout_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.scale_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.prev_chapter_button.clicked.connect(lambda: self._turn_chapter(-1))
+        self.prev_page_button.clicked.connect(lambda: self._turn_page(-1))
+        self.next_page_button.clicked.connect(lambda: self._turn_page(1))
+        self.next_chapter_button.clicked.connect(lambda: self._turn_chapter(1))
+        self.page_slider.valueChanged.connect(self._on_page_slider_changed)
+        self.layout_combo.currentIndexChanged.connect(lambda _index: self._apply_reading_layout())
+        self.scale_combo.currentIndexChanged.connect(lambda _index: self._apply_scale_mode())
+        self.zoom_out_button.clicked.connect(self._change_zoom(self.page_view.zoom_out))
+        self.zoom_in_button.clicked.connect(self._change_zoom(self.page_view.zoom_in))
+        bar_layout = QHBoxLayout(self.bottom_bar)
+        bar_layout.setContentsMargins(12, 8, 12, 8)
+        bar_layout.setSpacing(8)
+        for widget in (self.prev_chapter_button, self.prev_page_button):
+            bar_layout.addWidget(widget)
+        bar_layout.addWidget(self.page_slider, 1)
+        bar_layout.addWidget(self.page_label)
+        for widget in (self.next_page_button, self.next_chapter_button):
+            bar_layout.addWidget(widget)
+        for label, combo in ((self.layout_label, self.layout_combo), (self.scale_label, self.scale_combo)):
+            bar_layout.addWidget(label)
+            bar_layout.addWidget(combo)
+        bar_layout.addWidget(self.zoom_out_button)
+        bar_layout.addWidget(self.zoom_label)
+        bar_layout.addWidget(self.zoom_in_button)
+
+        reading_area = QWidget()
+        reading_layout = QVBoxLayout(reading_area)
+        reading_layout.setContentsMargins(0, 0, 0, 0)
+        reading_layout.setSpacing(0)
+        reading_layout.addWidget(self.view_stack, 1)
+        reading_layout.addWidget(self.bottom_bar)
+
+        self.sidebar = QFrame()
+        self.sidebar.setObjectName("mangaSidebar")
+        self.sidebar.setMinimumWidth(220)
+        self.sidebar.setMaximumWidth(440)
+        self.title_label = QLabel("")
+        self.title_label.setWordWrap(True)
+        self.volume_combo = QComboBox()
+        self.volume_combo.setVisible(False)
+        self.volume_combo.currentIndexChanged.connect(self._on_volume_changed)
+        self.chapter_list = QListWidget()
+        self.chapter_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.chapter_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.chapter_list.setUniformItemSizes(True)
+        self.chapter_list.itemClicked.connect(self._on_chapter_clicked)
+        self.synopsis_panel = QWidget()
+        synopsis_layout = QVBoxLayout(self.synopsis_panel)
+        synopsis_layout.setContentsMargins(0, 0, 0, 0)
+        synopsis_layout.setSpacing(6)
+        self.synopsis_heading = QLabel("作品详情")
+        self.synopsis_heading.setObjectName("mangaDetailsHeading")
+        self.synopsis_view = QTextBrowser()
+        self.synopsis_view.setObjectName("mangaDetailsView")
+        self.synopsis_view.setOpenLinks(False)
+        self.synopsis_view.setOpenExternalLinks(False)
+        self.synopsis_view.setMaximumHeight(220)
+        self.synopsis_view.setMinimumHeight(72)
+        self.synopsis_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        synopsis_layout.addWidget(self.synopsis_heading)
+        synopsis_layout.addWidget(self.synopsis_view)
+        self.synopsis_panel.hide()
+        sidebar_layout = QVBoxLayout(self.sidebar)
+        sidebar_layout.setContentsMargins(12, 12, 12, 12)
+        sidebar_layout.setSpacing(8)
+        sidebar_layout.addWidget(self.title_label)
+        sidebar_layout.addWidget(self.volume_combo)
+        sidebar_layout.addWidget(self.chapter_list, 1)
+        sidebar_layout.addWidget(self.synopsis_panel)
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(reading_area)
+        self.splitter.addWidget(self.sidebar)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setSizes([920, 320])
+
+        layout = self.content_layout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.splitter, 1)
+        self._apply_theme()
+
+    def _restore_reading_preferences(self) -> None:
+        layout = str(getattr(self.config, "manga_reading_layout", _MODE_CONTINUOUS) or _MODE_CONTINUOUS)
+        if layout not in {_LAYOUT_SINGLE, _MODE_CONTINUOUS}:
+            layout = _MODE_CONTINUOUS
+        scale_mode = str(getattr(self.config, "manga_scale_mode", _MODE_AUTO) or _MODE_AUTO)
+        if scale_mode not in {_MODE_AUTO, _MODE_FIT_WINDOW, _MODE_FIT_WIDTH}:
+            scale_mode = _MODE_AUTO
+        try:
+            zoom = float(getattr(self.config, "manga_zoom", 1.0))
+        except (TypeError, ValueError):
+            zoom = 1.0
+        if not math.isfinite(zoom):
+            zoom = 1.0
+        zoom = min(_ZOOM_MAX, max(_ZOOM_MIN, zoom))
+
+        layout_signals = self.layout_combo.blockSignals(True)
+        scale_signals = self.scale_combo.blockSignals(True)
+        self.layout_combo.setCurrentIndex(self.layout_combo.findData(layout))
+        self.scale_combo.setCurrentIndex(self.scale_combo.findData(scale_mode))
+        self.layout_combo.blockSignals(layout_signals)
+        self.scale_combo.blockSignals(scale_signals)
+        self.page_view.set_mode(scale_mode)
+        self.continuous_view.set_mode(scale_mode)
+        self.page_view.set_zoom(zoom)
+        self.continuous_view.set_zoom(zoom)
+        self.zoom_label.setText(f"{round(zoom * 100)}%")
+        if layout == _MODE_CONTINUOUS:
+            self.view_stack.setCurrentWidget(self.continuous_view)
+
+    def _install_shortcuts(self) -> None:
+        # 窗口级快捷键优先于控件:按钮/滑块已设 NoFocus,方向键与空格恒为翻页。
+        bindings = (
+            ("Left", lambda: self._turn_page(-1)),
+            ("PageUp", lambda: self._turn_page(-1)),
+            ("Backspace", lambda: self._turn_page(-1)),
+            ("Right", lambda: self._turn_page(1)),
+            ("PageDown", lambda: self._turn_page(1)),
+            ("Space", lambda: self._turn_page(1)),
+            ("Home", lambda: self._turn_page_to(0)),
+            ("End", lambda: self._turn_page_to(self._page_count - 1)),
+            ("Ctrl+Left", lambda: self._turn_chapter(-1)),
+            ("Ctrl+Right", lambda: self._turn_chapter(1)),
+            ("+", self._change_zoom(self.page_view.zoom_in)),
+            ("=", self._change_zoom(self.page_view.zoom_in)),
+            ("-", self._change_zoom(self.page_view.zoom_out)),
+            ("_", self._change_zoom(self.page_view.zoom_out)),
+            ("0", self._change_zoom(self.page_view.reset_zoom)),
+            ("F11", self.toggle_fullscreen),
+            ("Esc", self._handle_escape),
+        )
+        for sequence, handler in bindings:
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(handler)
+
+    def _apply_theme(self) -> None:
+        manager = current_theme_manager()
+        theme = current_resolved_theme()
+        tokens = manager.tokens_for(theme)
+        player_tokens = manager.player_tokens_for(theme)
+        self.refresh_window_chrome()
+        self.sidebar.setStyleSheet(build_player_panel_qss(tokens))
+        self.chapter_list.setStyleSheet(build_player_list_qss(tokens))
+        self.synopsis_heading.setStyleSheet(f"color: {tokens.text_secondary}; font-weight: 600; background: transparent;")
+        self.synopsis_view.setStyleSheet(build_player_text_panel_qss(tokens, padding="8px 10px"))
+        sidebar_combo_qss = build_combobox_qss(tokens)
+        sidebar_popup_qss = build_combobox_popup_qss(
+            background=tokens.menu_bg,
+            text_color=tokens.text_primary,
+            border_color=tokens.input_border,
+            hover_bg=tokens.menu_hover_bg,
+            selected_bg=tokens.menu_selected_bg,
+        )
+        self.volume_combo.setStyleSheet(sidebar_combo_qss)
+        self.volume_combo.view().setStyleSheet(sidebar_popup_qss)
+        configure_flat_combobox(
+            self.volume_combo,
+            text_color=tokens.text_primary,
+            disabled_text_color=tokens.text_secondary,
+            arrow_color=tokens.text_secondary,
+            border_color="transparent",
+            field_bg=tokens.input_bg,
+            hover_field_bg=tokens.input_bg,
+            hover_border_color=tokens.input_hover_border,
+            focus_border_color=tokens.input_focus_ring,
+            height=34,
+        )
+        # 底栏贴着深色阅读区,沿用播放器控制栏的沉浸配色。
+        control_qss = build_player_control_button_qss(player_tokens)
+        self.bottom_bar.setStyleSheet(
+            f"QWidget#mangaBottomBar {{ background: {player_tokens.player_controls_bg}; }}\n"
+            f"QLabel {{ color: {player_tokens.player_text_on_dark}; background: transparent; }}\n"
+            f"QComboBox {{ color: {player_tokens.player_text_on_dark}; background: transparent; }}\n"
+            f"{control_qss}\n"
+            f"{build_slider_qss(player_tokens)}"
+        )
+        control_combo_qss = build_combobox_qss(
+            tokens,
+            border_radius=12,
+            min_height=28,
+            horizontal_padding=4,
+            indicator_padding=18,
+            drop_down_width=16,
+            field_bg="transparent",
+            drop_down_bg="transparent",
+            text_color=player_tokens.player_text_on_dark,
+            hover_field_bg=player_tokens.player_button_bg,
+            hover_drop_down_bg=player_tokens.player_button_bg,
+            disabled_field_bg=player_tokens.player_button_pressed_bg,
+            disabled_drop_down_bg=player_tokens.player_button_pressed_bg,
+            disabled_text_color=player_tokens.player_button_border,
+            border_color="transparent",
+            hover_border_color="transparent",
+            focus_border_color=tokens.accent,
+        )
+        control_popup_qss = build_combobox_popup_qss(
+            background=player_tokens.player_button_bg,
+            text_color=player_tokens.player_text_on_dark,
+            border_color=player_tokens.player_button_border,
+            hover_bg=player_tokens.player_button_hover_bg,
+            selected_bg=player_tokens.player_button_hover_bg,
+        )
+        for combo in (self.layout_combo, self.scale_combo):
+            combo.setStyleSheet(control_combo_qss)
+            combo.view().setStyleSheet(control_popup_qss)
+            configure_flat_combobox(
+                combo,
+                text_color=player_tokens.player_text_on_dark,
+                disabled_text_color=player_tokens.player_button_border,
+                arrow_color=tokens.text_secondary,
+                disabled_arrow_color=player_tokens.player_button_border,
+                border_color=player_tokens.player_button_border,
+                field_bg="transparent",
+                hover_field_bg=player_tokens.player_button_bg,
+                disabled_field_bg=player_tokens.player_button_pressed_bg,
+                hover_border_color="transparent",
+                focus_border_color=tokens.accent,
+                disabled_border_color="transparent",
+                border_radius=12,
+                left_padding=4,
+                indicator_padding=18,
+                drop_down_width=16,
+                height=28,
+            )
+
+    # ── 会话 ──────────────────────────────────────────────────────────────
+
+    def open_session(self, session: PlayerSession) -> None:
+        self._flush_progress()
+        self._chapter_token += 1
+        self.session = session
+        self.current_index = 0
+        self._pages = []
+        self._page_count = 0
+        self._page_index = 0
+        self._pending_page = 0
+        # 换了会话:旧会话的在途预取结果按令牌丢弃,这里只需清掉登记。
+        self._chapter_prefetches.clear()
+        self._prefetch_skipped.clear()
+        self._progress_timer.stop()
+        title = str(getattr(getattr(session, "vod", None), "vod_name", "") or "").strip()
+        self.title_label.setText(title or str(getattr(session, "initial_vod_name", "") or ""))
+        self._set_details(getattr(session, "vod", None))
+        self._render_volumes()
+        self._render_chapters()
+        if session.is_placeholder or not session.playlist:
+            self._show_chapter_status(str(getattr(session, "initial_log_message", "") or "正在加载详情…"))
+            self._update_controls()
+            return
+        start_index = min(max(0, int(session.start_index)), len(session.playlist) - 1)
+        # start_position_seconds 在漫画会话里就是续读页下标(PlayerController.report_manga_progress)。
+        self._load_chapter(start_index, max(0, int(session.start_position_seconds)))
+
+    def _set_details(self, vod) -> None:
+        rows = (
+            ("作者", getattr(vod, "vod_director", "")),
+            ("更新状态", getattr(vod, "vod_remarks", "")),
+            ("更新时间", getattr(vod, "vod_time", "")),
+            ("类别", getattr(vod, "type_name", "")),
+            ("年份", getattr(vod, "vod_year", "")),
+            ("地区", getattr(vod, "vod_area", "")),
+        )
+        lines = [f"{label}：{text}" for label, value in rows if (text := str(value or "").strip())]
+        synopsis = str(getattr(vod, "vod_content", "") or "").strip()
+        if synopsis:
+            if lines:
+                lines.append("")
+            lines.extend(("简介", synopsis))
+        self.synopsis_view.setPlainText("\n".join(lines))
+        self.synopsis_panel.setVisible(bool(lines))
+
+    def _render_volumes(self) -> None:
+        session = self.session
+        playlists = list(getattr(session, "playlists", None) or []) if session is not None else []
+        combo = self.volume_combo
+        self._updating_volume_combo = True
+        try:
+            combo.clear()
+            for playlist_index, playlist in enumerate(playlists):
+                first = playlist[0] if playlist else None
+                label = str(getattr(first, "play_source", "") or "").strip() or f"卷 {playlist_index + 1}"
+                combo.addItem(label, playlist_index)
+            combo.setVisible(len(playlists) > 1)
+            combo.setCurrentIndex(max(0, int(getattr(session, "playlist_index", 0) or 0)))
+        finally:
+            self._updating_volume_combo = False
+
+    def _render_chapters(self) -> None:
+        session = self.session
+        self.chapter_list.clear()
+        for item in session.playlist if session is not None else []:
+            self.chapter_list.addItem(QListWidgetItem(playlist_item_display_title(item, "original") or "—"))
+        self._highlight_chapter()
+
+    def _highlight_chapter(self) -> None:
+        self.chapter_list.setCurrentRow(self.current_index)
+        if 0 <= self.current_index < self.chapter_list.count():
+            self.chapter_list.scrollToItem(self.chapter_list.item(self.current_index))
+
+    def _on_chapter_clicked(self, item: QListWidgetItem) -> None:
+        row = self.chapter_list.row(item)
+        if row >= 0 and (row != self.current_index or not self._pages):
+            self._load_chapter(row, 0)
+
+    def _on_volume_changed(self, index: int) -> None:
+        session = self.session
+        if self._updating_volume_combo or session is None:
+            return
+        if not (0 <= index < len(session.playlists)):
+            return
+        session.playlist_index = index
+        session.playlist = session.playlists[index]
+        # 同步分组坐标,续读才能回到同一卷(与播放窗口切线路的坐标口径一致)。
+        _, _, flat_to_pair = self.controller._flatten_source_groups(session.source_groups)
+        source_group_index, source_index = flat_to_pair.get(index, (0, 0))
+        session.source_group_index = source_group_index
+        session.source_index = source_index
+        self._render_chapters()
+        self._load_chapter(0, 0)
+
+    def _load_chapter(self, index: int, page: int = 0) -> None:
+        session = self.session
+        if session is None or not (0 <= index < len(session.playlist)):
+            return
+        self._flush_progress()
+        item = session.playlist[index]
+        self.current_index = index
+        self._pending_page = int(page)
+        # 章末预取可能正在后台解析这一章:认领它(取走登记),稍后复用结果,不重复请求源站。
+        # 只认当前阅读上下文发起的预取,所以要在下面自增章节令牌之前比较。
+        pending = self._chapter_prefetches.pop(index, None)
+        if pending is not None and pending.token != self._chapter_token:
+            pending = None  # 是更早的阅读上下文留下的,不拿来当这一章的结果
+        self._chapter_token += 1
+        self._pages = []
+        self._page_count = 0
+        self._page_index = 0
+        self._prefetch_skipped.clear()
+        self._highlight_chapter()
+        if item.manga_pages:
+            self._show_pages(item)
+            return
+        token = self._chapter_token
+        self._show_chapter_status("正在加载章节…")
+        self._update_controls()
+
+        def run() -> None:
+            error = ""
+            try:
+                if pending is not None and pending.done.wait(_PREFETCH_JOIN_TIMEOUT_SECONDS):
+                    error = pending.error
+                elif session.playback_loader is not None:
+                    # 没有预取,或预取卡住太久(源站无响应):自己请求。
+                    session.playback_loader(item)
+            except Exception as exc:  # noqa: BLE001 - 失败原因原样带回界面
+                error = str(exc) or exc.__class__.__name__
+            if self._can_deliver_async_result():
+                self._signals.chapter_loaded.emit(token, index, error)
+
+        threading.Thread(target=run, daemon=True, name="manga-chapter-load").start()
+
+    def _handle_chapter_loaded(self, token: int, index: int, error: str) -> None:
+        if token != self._chapter_token:
+            return
+        session = self.session
+        if session is None or not (0 <= index < len(session.playlist)):
+            return
+        item = session.playlist[index]
+        if error:
+            logger.info("Manga chapter load failed plugin=%s vod_id=%s error=%s", session.source_key, item.vod_id, error)
+            self._active_view().set_status(f"章节加载失败: {error}", failed=True)
+            return
+        if not item.manga_pages:
+            self._active_view().set_status("该章节没有返回漫画图片", failed=True)
+            return
+        self._show_pages(item)
+
+    def _show_pages(self, item) -> None:
+        self._pages = list(item.manga_pages)
+        self._page_headers = dict(item.headers or {})
+        self._page_count = len(self._pages)
+        # _LAST_PAGE = 接在末页(往回翻越过章首);续读页越界(章节更新后页数变少)也落在末页。
+        page = self._page_count - 1 if self._pending_page < 0 else min(self._pending_page, self._page_count - 1)
+        at_end = self._pending_page < 0
+        if self._continuous():
+            self.continuous_view.set_pages(self._pages, self._page_headers, start=page, at_end=at_end)
+        self._set_page(page, report=False, bottom=at_end)
+        self._report_progress()
+
+    # ── 翻页 ──────────────────────────────────────────────────────────────
+
+    def _turn_page(self, direction: int) -> None:
+        if not self._pages:
+            return
+        if self._continuous() and self.continuous_view.step_page(direction):
+            return  # 连读:本章内滚到上一页的末尾 / 下一页的开头
+        target = self._page_index + (1 if direction > 0 else -1)
+        if 0 <= target < self._page_count:
+            self._set_page(target, bottom=direction < 0)
+        elif direction > 0:
+            self._turn_chapter(1)
+        elif self.current_index > 0:
+            # 往回翻越过章首:接在上一章的末页,而不是把读者丢回上一章开头。
+            self._load_chapter(self.current_index - 1, _LAST_PAGE)
+
+    def _turn_page_to(self, index: int) -> None:
+        if self._pages:
+            self._set_page(index)
+
+    def _turn_chapter(self, direction: int) -> None:
+        session = self.session
+        if session is None:
+            return
+        target = self.current_index + (1 if direction > 0 else -1)
+        if 0 <= target < len(session.playlist):
+            self._load_chapter(target, 0)
+
+    def _on_page_slider_changed(self, value: int) -> None:
+        if self._pages and value != self._page_index:
+            self._set_page(value)
+
+    def _set_page(self, index: int, *, report: bool = True, bottom: bool = False) -> None:
+        if not self._pages:
+            return
+        index = min(max(0, int(index)), self._page_count - 1)
+        self._page_index = index
+        # 这一页显示时停在哪头(往回翻落在末尾);图还没到时记着,等图到了再按它落位。
+        self._anchor_bottom = bottom
+        if self._continuous():
+            # 连读:整章是一列,翻页只是滚到这一页,图片由连读阅读区按视口位置自己加载。
+            self.continuous_view.scroll_to_page(index, bottom=bottom)
+        else:
+            # 先作废还没开始的旧预取:读者已经翻走了,那些页不用再下,也别让它们占着下载线程。
+            self._page_loader.discard_prefetches()
+            self._request_page(index)
+            image = self._page_loader.cached_image(self._pages[index])
+            if image is None:
+                # 目标页还没解码好:旧页留在原位,只挂一条提示;图片到了原位换上,不闪白。
+                self.page_view.set_status("加载中…")
+            else:
+                self.page_view.set_image(image, bottom=bottom)
+            # 相邻页后台预取(下一页排最前),翻到时直接命中。
+            for offset in (1, -1, 2, 3):
+                if 0 <= index + offset < self._page_count:
+                    self._request_page(index + offset, prefetch=True)
+        self._prefetch_next_chapter()
+        self._update_controls()
+        if report:
+            self._schedule_progress()
+
+    def _request_page(self, index: int, *, prefetch: bool = False) -> None:
+        url = self._pages[index]
+        # 已排上队/在途的等它的结果;已解码的在加载器内存里,翻到时直接命中。
+        # 加载失败或被内存淘汰的页不算"请求过":再翻到时会重新请求,不会一直停在加载中。
+        if self._page_loader.is_pending(url) or self._page_loader.cached_image(url) is not None:
+            return
+        self._page_loader.request(0, url, self._page_headers, prefetch=prefetch)
+
+    def _handle_page_loaded(self, _token: int, url: str, image: QImage | None) -> None:
+        if self._continuous():
+            # 连读:整章的页都排在同一列里,任何一页到了都要更新高度和位图。
+            self.continuous_view.page_loaded(url, image)
+            return
+        if not self._pages or self._pages[self._page_index] != url:
+            return  # 预取或已翻走的页;预取到的图已在加载器内存里,翻到时直接命中
+        if image is None:
+            self.page_view.set_status("图片加载失败,点击重试", failed=True)
+            return
+        self.page_view.set_image(image, bottom=self._anchor_bottom)
+
+    def _retry_current_page(self) -> None:
+        if self._pages:
+            if self._continuous():
+                self.continuous_view.retry(self._page_index)
+            self._set_page(self._page_index, report=False)
+
+    def _continuous(self) -> bool:
+        return str(self.layout_combo.currentData()) == _MODE_CONTINUOUS
+
+    def _active_view(self):
+        """当前显示的阅读区:章节状态、错误提示都写到它上面。"""
+        return self.continuous_view if self._continuous() else self.page_view
+
+    def _show_chapter_status(self, text: str, *, failed: bool = False) -> None:
+        """整页显示一条状态(章节加载中/失败):两个阅读区都清空,切模式时不会露出上一章的旧内容。"""
+        for view in (self.page_view, self.continuous_view):
+            view.clear()
+        self._active_view().set_status(text, failed=failed)
+
+    def _apply_reading_layout(self) -> None:
+        if self._continuous():
+            self.view_stack.setCurrentWidget(self.continuous_view)
+            if self._pages:
+                self.continuous_view.set_pages(self._pages, self._page_headers, start=self._page_index)
+        else:
+            self.view_stack.setCurrentWidget(self.page_view)
+            if self._pages:
+                self._set_page(self._page_index, report=False)
+        self._save_reading_preferences()
+
+    def _apply_scale_mode(self) -> None:
+        mode = str(self.scale_combo.currentData())
+        self.page_view.set_mode(mode)
+        self.continuous_view.set_mode(mode)
+        self._save_reading_preferences()
+
+    def _save_reading_preferences(self) -> None:
+        if self.config is None:
+            return
+        self.config.manga_reading_layout = str(self.layout_combo.currentData() or _MODE_CONTINUOUS)
+        self.config.manga_scale_mode = str(self.scale_combo.currentData() or _MODE_AUTO)
+        self.config.manga_zoom = self.page_view.zoom
+        self._save_config()
+
+    def _handle_continuous_page_changed(self, index: int) -> None:
+        # 连读靠滚动阅读:视口顶到了哪一页,那一页就是当前页(进度、滑块、章末预取都跟着它走)。
+        self._page_index = index
+        self._prefetch_next_chapter()
+        self._update_controls()
+        self._schedule_progress()
+
+    def _prefetch_next_chapter(self) -> None:
+        """临近章末时提前备好"下一张图片"——它属于下一章:先在后台解析下一章的图片列表,再预取它的前几页。"""
+        session = self.session
+        if session is None or not self._pages:
+            return
+        target = self.current_index + 1
+        if not (0 <= target < len(session.playlist)):
+            return
+        if self._page_index + _PREFETCH_CHAPTER_TAIL_PAGES < self._page_count:
+            return  # 离章末还远
+        item = session.playlist[target]
+        if item.manga_pages:
+            self._prefetch_pages(item)
+            return
+        if target in self._chapter_prefetches or target in self._prefetch_skipped or session.playback_loader is None:
+            return
+        pending = _ChapterPrefetch(self._chapter_token)
+        self._chapter_prefetches[target] = pending
+
+        def run() -> None:
+            try:
+                session.playback_loader(item)
+            except Exception as exc:  # noqa: BLE001 - 预取失败不打扰阅读,真翻到那一章时会重新请求
+                pending.error = str(exc) or exc.__class__.__name__
+            pending.done.set()
+            if self._can_deliver_async_result():
+                self._signals.chapter_prefetched.emit(pending.token, target, pending.error)
+
+        threading.Thread(target=run, daemon=True, name="manga-chapter-prefetch").start()
+
+    def _handle_chapter_prefetched(self, token: int, index: int, error: str) -> None:
+        pending = self._chapter_prefetches.get(index)
+        if pending is None or pending.token != token:
+            return  # 已被 _load_chapter 认领,或登记的已不是这一次
+        del self._chapter_prefetches[index]
+        session = self.session
+        if error:
+            logger.info(
+                "Manga chapter prefetch failed plugin=%s vod_id=%s error=%s",
+                getattr(session, "source_key", ""),
+                session.playlist[index].vod_id if session is not None and 0 <= index < len(session.playlist) else "",
+                error,
+            )
+            self._prefetch_skipped.add(index)  # 本章内不再反复重试;翻过去时按普通加载重新请求
+            return
+        if session is None or index != self.current_index + 1:
+            return  # 读者已经离开章末:图片列表已解析好,页等真正翻过去再取
+        self._prefetch_pages(session.playlist[index])
+
+    def _prefetch_pages(self, item) -> None:
+        headers = dict(item.headers or {})
+        for url in list(item.manga_pages)[:_PREFETCH_CHAPTER_PAGES]:
+            if not self._page_loader.is_pending(url) and self._page_loader.cached_image(url) is None:
+                self._page_loader.request(0, url, headers, prefetch=True)
+
+    def _update_controls(self) -> None:
+        session = self.session
+        chapter_count = len(session.playlist) if session is not None else 0
+        has_pages = self._page_count > 0
+        self.page_label.setText(f"{self._page_index + 1} / {self._page_count}" if has_pages else "— / —")
+        self.page_slider.blockSignals(True)
+        try:
+            self.page_slider.setRange(0, max(0, self._page_count - 1))
+            self.page_slider.setValue(self._page_index)
+            self.page_slider.setEnabled(has_pages)
+        finally:
+            self.page_slider.blockSignals(False)
+        self.prev_page_button.setEnabled(has_pages and (self._page_index > 0 or self.current_index > 0))
+        self.next_page_button.setEnabled(
+            has_pages and (self._page_index + 1 < self._page_count or self.current_index + 1 < chapter_count)
+        )
+        self.prev_chapter_button.setEnabled(self.current_index > 0)
+        self.next_chapter_button.setEnabled(self.current_index + 1 < chapter_count)
+        self.zoom_label.setText(f"{round(self.page_view.zoom * 100)}%")
+        self.setWindowTitle(self._window_title())
+
+    def _window_title(self) -> str:
+        session = self.session
+        if session is None:
+            return "alist-tvbox 漫画"
+        parts = [str(getattr(getattr(session, "vod", None), "vod_name", "") or "").strip()]
+        if 0 <= self.current_index < len(session.playlist):
+            parts.append(playlist_item_display_title(session.playlist[self.current_index], "original"))
+        if self._page_count:
+            parts.append(f"{self._page_index + 1}/{self._page_count}")
+        parts.append("alist-tvbox 漫画")
+        return " · ".join(part for part in parts if part)
+
+    def _change_zoom(self, handler):
+        def run() -> None:
+            handler()
+            self.continuous_view.set_zoom(self.page_view.zoom)  # 两个阅读区的缩放保持一致
+            self.zoom_label.setText(f"{round(self.page_view.zoom * 100)}%")
+            self._save_reading_preferences()
+
+        return run
+
+    # ── 界面显隐 ──────────────────────────────────────────────────────────
+
+    def toggle_chrome(self) -> None:
+        self._set_chrome_visible(not self._chrome_visible)
+
+    def _set_chrome_visible(self, visible: bool) -> None:
+        self._chrome_visible = visible
+        self.sidebar.setVisible(visible)
+        self.bottom_bar.setVisible(visible)
+        self.set_title_bar_visible(visible)
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self._exit_fullscreen()
+            return
+        self._maximized_before_fullscreen = self.isMaximized()
+        self.showFullScreen()
+        self._set_chrome_visible(False)
+
+    def _exit_fullscreen(self) -> None:
+        # 回到进全屏之前的样子:窗口默认是最大化的,退出全屏不能掉回默认尺寸。
+        if self._maximized_before_fullscreen:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self._set_chrome_visible(True)
+
+    def _handle_escape(self) -> None:
+        if self.isFullScreen():
+            self._exit_fullscreen()
+            return
+        if not self._chrome_visible:
+            self._set_chrome_visible(True)
+            return
+        self._return_to_main()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 虚函数命名
+        super().showEvent(event)
+        # 每次显示重刷主题:窗口可能是在设置里切换深浅色之后才再次进入的。
+        self._apply_theme()
+        QTimer.singleShot(0, self.page_view.relayout)
+        QTimer.singleShot(0, self.continuous_view.relayout)
+
+    # ── 进度(只落本地,不同步) ────────────────────────────────────────────
+
+    def _schedule_progress(self) -> None:
+        self._progress_timer.start()
+
+    def _flush_progress(self) -> None:
+        self._progress_timer.stop()
+        self._report_progress()
+
+    def _report_progress(self) -> None:
+        self._progress_timer.stop()
+        session = self.session
+        if session is None or not self._pages or not (0 <= self.current_index < len(session.playlist)):
+            return
+        try:
+            self.controller.report_manga_progress(session, self.current_index, self._page_index, self._page_count)
+        except Exception:  # noqa: BLE001 - 记录续读位置失败不该影响阅读
+            logger.exception("Manga progress report failed vod_id=%s", getattr(getattr(session, "vod", None), "vod_id", ""))
+
+    def show_error(self, message: str) -> None:
+        """宿主把"详情加载失败/会话打开失败"送进阅读窗口(主窗口此时是隐藏的)。"""
+        self._active_view().set_status(str(message or ""), failed=True)
+
+    # ── 关闭/返回 ─────────────────────────────────────────────────────────
+
+    def _return_to_main(self) -> None:
+        self._flush_progress()
+        # 作废在途的章节请求,迟到的章节结果不再落到界面上。
+        self._chapter_token += 1
+        if self.config is not None:
+            self.config.last_active_window = "main"
+        self.hide()
+        self.closed_to_main.emit()
+
+    def _shutdown(self) -> None:
+        self._chapter_token += 1
+        self._progress_timer.stop()
+        shutdown = getattr(self._page_loader, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
+
+    def close(self) -> bool:
+        # 返回主界面时窗口与阅读位置都保留;只有真正关闭才通知宿主清掉引用。
+        if not self._quit_requested and self.session is None:
+            on_window_closed = getattr(self, "_on_window_closed", None)
+            if callable(on_window_closed):
+                on_window_closed()
+        return super().close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 虚函数命名
+        if not self._quit_requested and self.session is not None:
+            event.ignore()
+            self._return_to_main()
+            return
+        self._deactivate_async_guard()
+        self._flush_progress()
+        self._shutdown()
+        if self.config is not None:
+            self.config.last_active_window = "main"
+            self._save_config()
+            self.closed_to_main.emit()
+        super().closeEvent(event)

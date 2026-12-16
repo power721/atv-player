@@ -669,8 +669,41 @@ class PlayerController:
             position_ms,
             paused,
         )
+        payload = self._history_payload(
+            session,
+            current_item,
+            history_episode,
+            position_ms=position_ms,
+            speed=speed,
+            opening_seconds=opening_seconds,
+            ending_seconds=ending_seconds,
+            duration_ms=duration_seconds * 1000,
+        )
+        if session.playback_history_saver is not None:
+            session.playback_history_saver(payload)
+        if (
+            not paused
+            and duration_seconds > 15 * 60
+            and (duration_seconds - position_seconds) < 150
+        ):
+            self._schedule_next_episode_danmaku_prefetch(session, current_index)
+        # 后端已下线 /api/history(POST 持久化)。本地 playback_history_saver 已写入
+        # media_playback_history,多端上报改由 PlaybackHistorySyncService PUSH 负责。
+
+    def _history_payload(
+        self,
+        session: PlayerSession,
+        current_item: PlayItem,
+        history_episode: int,
+        *,
+        position_ms: int,
+        speed: float,
+        opening_seconds: int,
+        ending_seconds: int,
+        duration_ms: int,
+    ) -> dict[str, object]:
         drive_share_key, drive_path = self._history_drive_ref(session, current_item)
-        payload = {
+        return {
             "cid": 0,
             "key": session.vod.vod_id,
             "vodName": self._history_vod_name(session, current_item),
@@ -679,7 +712,7 @@ class PlayerController:
             "episode": history_episode,
             "episodeUrl": self._history_episode_url(current_item, session),
             "position": position_ms,
-            "duration": duration_seconds * 1000,
+            "duration": duration_ms,
             "opening": opening_seconds * 1000,
             "ending": ending_seconds * 1000,
             "speed": speed,
@@ -693,16 +726,47 @@ class PlayerController:
             "drivePath": drive_path,
             "createTime": int(time() * 1000),
         }
+
+    MANGA_POSITION_UNIT_MS = 1000
+
+    def report_manga_progress(
+        self,
+        session: PlayerSession,
+        current_index: int,
+        page_index: int,
+        page_count: int,
+    ) -> None:
+        """漫画阅读进度:只落本地历史,不进多端同步,也不上报追剧进度。
+
+        position/duration 沿用历史记录的毫秒字段,但单位换成页(``页下标 * 1000``),
+        续读时 ``start_position_seconds`` 即页下标,记录页的进度条也直接可用。
+        """
+        if not (0 <= current_index < len(session.playlist)):
+            return
+        current_item = session.playlist[current_index]
+        page_index = max(0, int(page_index))
+        history_episode = self._history_episode_index(session, current_index)
+        logger.info(
+            "Report manga progress vod_id=%s index=%s history_episode=%s page=%s/%s",
+            session.vod.vod_id,
+            current_index,
+            history_episode,
+            page_index,
+            page_count,
+        )
+        payload = self._history_payload(
+            session,
+            current_item,
+            history_episode,
+            position_ms=page_index * self.MANGA_POSITION_UNIT_MS,
+            speed=1.0,
+            opening_seconds=0,
+            ending_seconds=0,
+            duration_ms=max(0, int(page_count)) * self.MANGA_POSITION_UNIT_MS,
+        )
+        payload["noSync"] = True
         if session.playback_history_saver is not None:
             session.playback_history_saver(payload)
-        if (
-            not paused
-            and duration_seconds > 15 * 60
-            and (duration_seconds - position_seconds) < 150
-        ):
-            self._schedule_next_episode_danmaku_prefetch(session, current_index)
-        # 后端已下线 /api/history(POST 持久化)。本地 playback_history_saver 已写入
-        # media_playback_history,多端上报改由 PlaybackHistorySyncService PUSH 负责。
 
     @staticmethod
     def _history_drive_subgroup(session: PlayerSession) -> PlaybackSourceGroup | None:

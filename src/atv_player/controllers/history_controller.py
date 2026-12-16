@@ -72,6 +72,9 @@ class HistoryController:
 
     def _record_pending_deletion(self, record: HistoryRecord) -> None:
         # 记下显式删除,供 PlaybackHistorySyncService 下次 PUSH 转成 tombstone 多端同步。
+        if record.no_sync:
+            # 从未上过服务端的本地记录(漫画阅读进度),没有远端副本可删。
+            return
         recorder = getattr(self._playback_history_repository, "record_pending_deletion", None)
         if callable(recorder):
             recorder(record.source_kind, record.source_key, record.key, record.create_time)

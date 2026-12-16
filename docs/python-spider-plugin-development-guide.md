@@ -43,6 +43,8 @@
 - `actions`
 - `ext`
 
+其中 `url` 除了媒体地址，也可以是漫画章节的图片列表 `pics://图1&&图2&&...`（见 §5.6）。
+
 ### 兼容接口和宿主特定字段里，当前 `atv-player` 直加载模式不会读取或不会产生效果的部分
 
 - `jx`
@@ -282,6 +284,7 @@ searchContent(key, quick, pg)
 - `#` 分隔同一分组下的多个播放项
 - 每个播放项格式是 `标题$id`
 - `playerContent(flag, id, vipFlags)` 里的 `flag` 对应当前分组名，`id` 对应这里的播放项值
+- 漫画源的列表条目和详情条目都带上 `"vod_tag": "manga"`：宿主点开前就知道这是漫画，直接进阅读窗口，不会先闪一下播放窗口（见 §5.6）
 
 ## 5. 播放解析：`playerContent(...)` 应该怎么写
 
@@ -377,6 +380,31 @@ raise ValueError("播放地址解析失败")
 ```
 
 宿主会记录错误日志，并在播放器里显示失败信息。
+
+### 5.6 漫画章节：`url` 返回 `pics://` 图片列表
+
+漫画不需要新接口。章节列表照常放进 `vod_play_from` / `vod_play_url`（一个分组是一卷或一条线路，每个播放项是一章），只是 `playerContent(...)` 的 `url` 返回这一章的图片地址，按页序用 `&&` 连接：
+
+```python
+def playerContent(self, flag, id, vipFlags):
+    pages = self._chapter_images(id)  # ["https://img.example/001.jpg", "https://img.example/002.jpg", ...]
+    return {
+        "parse": 0,
+        "url": "pics://" + "&&".join(pages),
+        "header": {"User-Agent": self.ua},
+    }
+```
+
+规则：
+
+- 前缀 `pics://` 不区分大小写；拆不出任何图片地址时宿主按解析失败处理
+- `header` 会随每一页图片请求一起发送，图床校验 `Referer` / `User-Agent` 时必须给
+- 宿主逐页下载并缓存（先内存、后磁盘），不会把图片交给播放器
+- 阅读进度只存本地（按"章 + 页"记录），不参与播放进度同步，也不会生成同步删除记录
+
+如果条目没有声明 `vod_tag: "manga"`，只要 `playerContent` 返回了 `pics://`，宿主仍能识别：播放窗口解析到图片页后会移交给阅读窗口。但移交前会短暂出现播放窗口，所以漫画源应当在 `categoryContent` / `searchContent` / `detailContent` 的条目里都写上 `vod_tag`。
+
+反过来，把单张图片的 `https://` 地址直接放进 `url` 是不行的：它能通过地址校验，但会被当成媒体送进播放器，而不是按漫画阅读。
 
 ## 6. 网盘链接、磁力链接和下载类链接
 

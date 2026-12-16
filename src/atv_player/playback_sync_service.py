@@ -242,7 +242,10 @@ class PlaybackHistorySyncService(QObject):
                 for record in self._repo.list_histories()
                 # 仅本地创建、但尚未实际播放的记录(position=0)不应写入服务端。
                 # 保留在本地后，首次产生进度时会因 updated_at 变化正常被 PUSH。
-                if record.source_kind in SYNC_SOURCE_KINDS and int(record.position or 0) > 0
+                # no_sync(漫画阅读进度)只留本地,单位是页,推上去只会变成别端的垃圾时间。
+                if record.source_kind in SYNC_SOURCE_KINDS
+                and int(record.position or 0) > 0
+                and not record.no_sync
             ],
             key=lambda record: int(record.create_time or 0),
             reverse=True,

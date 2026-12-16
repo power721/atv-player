@@ -2426,6 +2426,7 @@ class AppCoordinator(QObject):
                 payload,
                 source_name="B站",
             ),
+            probe_interactive_video=True,
         )
         show_youtube_tab = bool(self._yt_dlp_service is not None and self._yt_dlp_service.is_available())
         youtube_controller = None
@@ -2714,7 +2715,7 @@ class AppCoordinator(QObject):
         if self.login_window is not None:
             self.login_window.close()
             self.login_window = None
-        if config.last_active_window == "player":
+        if config.last_active_window in {"player", "manga"}:
             start_restore_last_player = getattr(self.main_window, "_start_restore_last_player", None)
             if callable(start_restore_last_player):
                 start_restore_last_player()

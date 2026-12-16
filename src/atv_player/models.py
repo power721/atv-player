@@ -86,6 +86,9 @@ class AppConfig:
     disabled_metadata_provider_ids: list[str] = field(default_factory=list)
     last_path: str = "/"
     last_active_window: str = "main"
+    manga_reading_layout: str = "continuous"
+    manga_scale_mode: str = "auto"
+    manga_zoom: float = 1.0
     last_playback_source: str = "browse"
     last_playback_source_key: str = ""
     last_playback_mode: str = ""
@@ -297,6 +300,14 @@ class PlayItem:
     # TMDB 季级弹幕偏好 key(`tmdb:tv:{id}:s{n}`),由播放窗口从刮削绑定盖章;
     # 空=身份不可信,不参与弹幕两层记忆的跨源复用。
     danmaku_tmdb_season_key: str = ""
+    # 漫画章节:playerContent 的 url 返回 `pics://图1&&图2...` 时拆出的图片地址(按页序)。
+    # 非空即漫画章节,由漫画阅读窗口消费,不进播放器。
+    manga_pages: list[str] = field(default_factory=list)
+    # B站互动视频:非空即本条目所属视频是互动视频,值为网页观看地址。
+    # 播放器只播得起始片段,播放窗口据此出提示;节点数仅供文案。标记落在被播的条目上
+    # 而非会话 vod:树里切到相关视频时不能沿用上一部的提示。
+    interactive_video_url: str = ""
+    interactive_node_count: int = 0
 
 
 @dataclass(slots=True)
@@ -407,6 +418,9 @@ class VodItem:
     vod_related: list[VodRelatedEntry] = field(default_factory=list)
     vod_related_label: str = ""
     items: list[PlayItem] = field(default_factory=list)
+    # B站互动视频(同 PlayItem 同名字段):详情侧的来源,建播放列表时据此标记本视频条目。
+    interactive_video_url: str = ""
+    interactive_node_count: int = 0
 
 
 @dataclass(slots=True)
@@ -484,6 +498,9 @@ class HistoryRecord:
     source_plugin_name: str = ""
     source_key: str = ""
     source_name: str = ""
+    # 仅本地保存、不参与多端播放进度同步(漫画阅读进度:position 单位是页而非毫秒,
+    # 推到服务端只会变成其他端的垃圾时间)。
+    no_sync: bool = False
 
 
 @dataclass(slots=True)

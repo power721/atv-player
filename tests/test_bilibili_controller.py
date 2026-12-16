@@ -1,3 +1,5 @@
+import json
+
 from atv_player.controllers.bilibili_controller import BilibiliController
 from atv_player.models import (
     CategoryFilter,
@@ -779,3 +781,183 @@ def test_map_detail_actions_parses_icon_field() -> None:
     assert actions[0].icon == "like"
     assert actions[1].icon == "123"
     assert actions[2].icon == ""
+
+
+class RecordingViewApi:
+    """假的 B站 view 接口(客户端直连):记录请求,按序返回预置响应。"""
+
+    def __init__(self, *responses: str | Exception) -> None:
+        self.responses = list(responses)
+        self.urls: list[str] = []
+
+    def __call__(self, url: str, headers=None, timeout=None, follow_redirects=False):
+        self.urls.append(url)
+        response = self.responses.pop(0) if self.responses else "{}"
+        if isinstance(response, Exception):
+            raise response
+        return TextResponse(response)
+
+
+_BVID = "BV134411f7c1"
+_WEB_URL = f"https://www.bilibili.com/video/{_BVID}"
+_VIEW_API = "https://api.bilibili.com/x/web-interface/view"
+
+
+def _view_payload(bvid: str, is_stein_gate: int = 1, videos: int = 68) -> str:
+    return json.dumps(
+        {
+            "code": 0,
+            "data": {"bvid": bvid, "videos": videos, "rights": {"is_stein_gate": is_stein_gate}},
+        }
+    )
+
+
+def _probing_controller(
+    api: FakeApiClient, *responses: str | Exception
+) -> tuple[BilibiliController, RecordingViewApi]:
+    """探测开启的控制器 + 假 view 接口(未预置响应时返回 `{}`)。"""
+    view_api = RecordingViewApi(*responses)
+    controller = BilibiliController(api, http_get=view_api, probe_interactive_video=True)
+    return controller, view_api
+
+
+def _detail_payload(vod_id: str = _BVID) -> dict:
+    return {
+        "list": [
+            {
+                "vod_id": vod_id,
+                "vod_name": "[互动视频]【杨超越传】完整版",
+                "vod_play_from": "BiliBili$$$相关视频",
+                "vod_play_url": f"视频(01:24:51)${vod_id}$$$相关(05:00)$47690872-83537309",
+                "ext": {"tags": ["杨超越", "互动"]},
+            }
+        ]
+    }
+
+
+def _interactive_field(node_count: int = 68) -> PlaybackDetailField:
+    value_parts: list[PlaybackDetailValuePart] = []
+    if node_count > 0:
+        value_parts.append(
+            PlaybackDetailValuePart(label=f"{node_count} 个节点")
+        )
+    value_parts.append(
+        PlaybackDetailValuePart(
+            label="网页观看",
+            action=PlaybackDetailFieldAction(type="link", value=_WEB_URL, target="bilibili"),
+        )
+    )
+    return PlaybackDetailField(label="互动视频", value_parts=value_parts)
+
+
+def test_build_request_marks_interactive_video_and_links_to_web_player() -> None:
+    """互动视频(rights.is_stein_gate):详情出「互动视频」行,只标记本视频条目。"""
+    api = FakeApiClient()
+    api.detail_payload = _detail_payload()
+    controller, view_api = _probing_controller(api, _view_payload(_BVID))
+
+    request = controller.build_request(_BVID)
+
+    assert view_api.urls == [f"{_VIEW_API}?bvid={_BVID}"]
+    # BVID 行之后、标签行之前:标签动辄十来个,排在其后等于看不见
+    labels = [field.label for field in request.vod.detail_fields]
+    assert labels == ["BVID", "互动视频", "标签"]
+    assert request.vod.detail_fields[1] == _interactive_field()
+    assert (request.vod.interactive_video_url, request.vod.interactive_node_count) == (_WEB_URL, 68)
+    # 同会话的相关视频各有各的判定,不跟着本视频一起标记
+    video_item, related_item = request.playlist[0], request.playlists[1][0]
+    assert (video_item.interactive_video_url, video_item.interactive_node_count) == (_WEB_URL, 68)
+    assert (related_item.interactive_video_url, related_item.interactive_node_count) == ("", 0)
+
+
+def test_build_request_treats_regular_video_as_non_interactive() -> None:
+    api = FakeApiClient()
+    api.detail_payload = _detail_payload()
+    controller, _view_api = _probing_controller(api, _view_payload(_BVID, is_stein_gate=0))
+
+    request = controller.build_request(_BVID)
+
+    assert [field.label for field in request.vod.detail_fields] == ["BVID", "标签"]
+    assert request.vod.interactive_video_url == ""
+    assert request.playlist[0].interactive_video_url == ""
+
+
+def test_build_request_without_probe_flag_never_calls_view_api() -> None:
+    api = FakeApiClient()
+    api.detail_payload = _detail_payload()
+    view_api = RecordingViewApi(_view_payload(_BVID))
+    controller = BilibiliController(api, http_get=view_api)
+
+    request = controller.build_request(_BVID)
+
+    assert view_api.urls == []
+    assert request.playlist[0].interactive_video_url == ""
+
+
+def test_build_request_survives_view_api_failure() -> None:
+    """探测只是提示用途:接口挂了/超时/返回垃圾都不影响详情与播放列表。"""
+    failures = (OSError("timeout"), "not json", json.dumps({"code": -404, "data": None}), "")
+    for failure in failures:
+        api = FakeApiClient()
+        api.detail_payload = _detail_payload()
+        controller, _view_api = _probing_controller(api, failure)
+
+        request = controller.build_request(_BVID)
+
+        assert request.vod.vod_name == "[互动视频]【杨超越传】完整版"
+        assert request.playlist[0].vod_id == _BVID
+        assert request.playlist[0].interactive_video_url == ""
+        assert "互动视频" not in {field.label for field in request.vod.detail_fields}
+
+
+def test_build_request_probes_aid_cid_by_aid() -> None:
+    api = FakeApiClient()
+    api.detail_payload = _detail_payload()
+    controller, view_api = _probing_controller(api, _view_payload(_BVID))
+
+    request = controller.build_request("64142497-111372370")
+
+    assert view_api.urls == [f"{_VIEW_API}?aid=64142497"]
+    assert request.vod.detail_fields[1] == _interactive_field()
+    assert request.playlist[0].interactive_video_url == _WEB_URL
+
+
+def test_build_request_skips_view_api_for_non_video_ids() -> None:
+    api = FakeApiClient()
+    api.detail_payload = {
+        "list": [{"vod_id": "ss142986", "vod_name": "番剧详情", "vod_play_url": "正片$ss142986"}]
+    }
+    controller, view_api = _probing_controller(api, _view_payload(_BVID))
+
+    request = controller.build_request("ss142986")
+
+    assert view_api.urls == []
+    assert request.vod.interactive_video_url == ""
+
+
+def test_build_request_ignores_probe_of_a_different_video() -> None:
+    """探测结果与详情对不上时宁可不提示。"""
+    api = FakeApiClient()
+    api.detail_payload = _detail_payload()
+    controller, _view_api = _probing_controller(api, _view_payload("BV1other"))
+
+    request = controller.build_request(_BVID)
+
+    assert request.vod.interactive_video_url == ""
+    assert request.playlist[0].interactive_video_url == ""
+
+
+def test_resolve_playlist_item_marks_interactive_tree_item() -> None:
+    """树里切到的相关视频是 aid-cid 条目:解析详情时顺带标记,播放窗口据此出提示。"""
+    api = FakeApiClient()
+    api.detail_payload = _detail_payload()
+    controller, view_api = _probing_controller(api, _view_payload(_BVID, videos=0))
+    item = PlayItem(title="相关(01:24:51)", url="", vod_id="64142497-111372370")
+
+    resolved = controller.resolve_playlist_item(item)
+
+    assert view_api.urls == [f"{_VIEW_API}?aid=64142497"]
+    assert resolved is not None
+    # 节点数未知时只剩「网页观看」链接
+    assert resolved.detail_fields[1] == _interactive_field(node_count=0)
+    assert (item.interactive_video_url, item.interactive_node_count) == (_WEB_URL, 0)

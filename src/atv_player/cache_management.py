@@ -44,6 +44,7 @@ class CacheCleanupResult:
 CACHE_CATEGORIES: tuple[CacheCategory, ...] = (
     CacheCategory("plugins", "插件缓存", ("plugins",), "插件源码和插件运行缓存"),
     CacheCategory("posters", "海报缓存", ("posters",), "远程海报图片缓存"),
+    CacheCategory("manga", "漫画页缓存", ("manga",), "漫画阅读时缓存的页图片"),
     CacheCategory("metadata", "元数据缓存", ("metadata",), "影视元数据搜索和详情缓存"),
     CacheCategory(
         "danmaku",
