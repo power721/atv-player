@@ -303,6 +303,11 @@ class PlayItem:
     # 漫画章节:playerContent 的 url 返回 `pics://图1&&图2...` 时拆出的图片地址(按页序)。
     # 非空即漫画章节,由漫画阅读窗口消费,不进播放器。
     manga_pages: list[str] = field(default_factory=list)
+    # B站互动视频:非空即本条目所属视频是互动视频,值为网页观看地址。
+    # 播放器只播得起始片段,播放窗口据此出提示;节点数仅供文案。标记落在被播的条目上
+    # 而非会话 vod:树里切到相关视频时不能沿用上一部的提示。
+    interactive_video_url: str = ""
+    interactive_node_count: int = 0
 
 
 @dataclass(slots=True)
@@ -413,6 +418,9 @@ class VodItem:
     vod_related: list[VodRelatedEntry] = field(default_factory=list)
     vod_related_label: str = ""
     items: list[PlayItem] = field(default_factory=list)
+    # B站互动视频(同 PlayItem 同名字段):详情侧的来源,建播放列表时据此标记本视频条目。
+    interactive_video_url: str = ""
+    interactive_node_count: int = 0
 
 
 @dataclass(slots=True)

@@ -28524,3 +28524,225 @@ def test_player_window_bilibili_ss_session_hides_comments_button(qtbot) -> None:
     window.open_session(session)
     # ss 番剧无评论入口(与详情字段行为一致),按钮隐藏
     assert window.metadata_comments_button.isHidden() is True
+
+
+def _make_interactive_video_session(*, marked: bool = True) -> PlayerSession:
+    """B站互动视频会话:首条是起始片段条目(marked=已带互动视频标记),次条是相关视频。"""
+    start_item = PlayItem(
+        title="视频(01:24:51)",
+        url="http://bili/start.m4s",
+        vod_id="BV134411f7c1",
+        play_source="BiliBili",
+    )
+    if marked:
+        start_item.interactive_video_url = "https://www.bilibili.com/video/BV134411f7c1"
+        start_item.interactive_node_count = 68
+    return PlayerSession(
+        vod=VodItem(
+            vod_id="BV134411f7c1",
+            vod_name="[互动视频]【杨超越传】完整版",
+            detail_style="bilibili",
+            detail_fields=[
+                PlaybackDetailField(
+                    label="互动视频",
+                    value_parts=[
+                        PlaybackDetailValuePart(label="68 个节点"),
+                        PlaybackDetailValuePart(
+                            label="网页观看",
+                            action=PlaybackDetailFieldAction(
+                                type="link",
+                                value="https://www.bilibili.com/video/BV134411f7c1",
+                                target="bilibili",
+                            ),
+                        ),
+                    ],
+                )
+            ],
+        ),
+        playlist=[
+            start_item,
+            PlayItem(title="相关1", url="http://bili/r1.mp4", vod_id="111-222", play_source="相关视频"),
+        ],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        source_kind="bilibili",
+    )
+
+
+def test_player_window_shows_interactive_video_notice_for_start_fragment(qtbot) -> None:
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+
+    window.open_session(_make_interactive_video_session())
+
+    assert window.current_index == 0
+    assert window.interactive_notice.isHidden() is False
+    assert (
+        window.interactive_notice_label.text()
+        == "互动视频（共 68 个节点）：播放器只能播放起始片段，完整剧情请在网页观看"
+    )
+    assert window.interactive_notice_button.text() == "打开网页"
+    assert window._interactive_notice_timer.isActive() is True
+    assert window._interactive_notice_timer.interval() == 15_000
+
+
+def test_player_window_interactive_notice_auto_hides_when_timer_fires(qtbot) -> None:
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.open_session(_make_interactive_video_session())
+    assert window.interactive_notice.isHidden() is False
+
+    window._interactive_notice_timer.timeout.emit()
+
+    assert window.interactive_notice.isHidden() is True
+    assert window._interactive_notice_timer.isActive() is False
+
+
+def test_player_window_interactive_notice_button_opens_web_page(qtbot, monkeypatch) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(
+        player_window_module.QDesktopServices,
+        "openUrl",
+        lambda url: opened.append(url.toString()) or True,
+    )
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.open_session(_make_interactive_video_session())
+
+    window.interactive_notice_button.click()
+
+    assert opened == ["https://www.bilibili.com/video/BV134411f7c1"]
+    assert window.interactive_notice.isHidden() is True
+
+
+def test_player_window_interactive_notice_stays_when_browser_cannot_open(qtbot, monkeypatch) -> None:
+    monkeypatch.setattr(player_window_module.QDesktopServices, "openUrl", lambda url: False)
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.open_session(_make_interactive_video_session())
+
+    window.interactive_notice_button.click()
+
+    assert window.interactive_notice.isHidden() is False
+
+
+def test_player_window_interactive_notice_hidden_for_regular_video(qtbot) -> None:
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+
+    window.open_session(make_player_session(start_index=0))
+
+    assert window.interactive_notice.isHidden() is True
+    assert window._interactive_notice_timer.isActive() is False
+
+
+def test_player_window_interactive_notice_appears_once_tree_item_detail_resolves(qtbot) -> None:
+    """树里切到的视频起播时还没打标记(详情在并发解析):解析完成后再出提示。"""
+    session = _make_interactive_video_session(marked=False)
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.open_session(session)
+    assert window.interactive_notice.isHidden() is True
+
+    session.playlist[0].interactive_video_url = "https://www.bilibili.com/video/BV134411f7c1"
+    session.playlist[0].interactive_node_count = 174
+    window._handle_play_item_resolve_succeeded(window._play_item_request_id, None)
+
+    assert window.interactive_notice.isHidden() is False
+    assert window.interactive_notice_label.text().startswith("互动视频（共 174 个节点）")
+
+
+def test_player_window_interactive_notice_shown_once_per_item_and_hidden_on_switch(qtbot) -> None:
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.open_session(_make_interactive_video_session())
+    video = RecordingVideo()
+    window.video = video
+
+    # 同一条目重新起播(切画质/切线路)不重复弹
+    window._hide_interactive_video_notice()
+    window._start_current_item_playback()
+    assert window.interactive_notice.isHidden() is True
+
+    # 切到相关视频:提示条随条目收起,不给别的视频张冠李戴
+    window._sync_interactive_video_notice()
+    assert window.interactive_notice.isHidden() is True
+    window.play_next()
+
+    assert window.current_index == 1
+    assert window.interactive_notice.isHidden() is True
+
+
+def test_player_window_interactive_notice_shows_again_for_a_new_session(qtbot) -> None:
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.open_session(_make_interactive_video_session())
+    window._hide_interactive_video_notice()
+
+    window.open_session(_make_interactive_video_session())
+
+    assert window.interactive_notice.isHidden() is False
+
+
+def test_player_window_interactive_notice_wraps_inside_narrow_video_area(qtbot) -> None:
+    """竖屏手动适配后视频区很窄:提示条折行收窄,不把按钮挤出视频区。"""
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.open_session(_make_interactive_video_session())
+    wide_hint = window.interactive_notice.sizeHint().width()
+
+    window.video_stack.setGeometry(0, 0, 320, 640)
+    window._position_interactive_video_notice()
+
+    geometry = window.interactive_notice.geometry()
+    assert 200 <= geometry.width() <= 320
+    assert geometry.width() < wide_hint
+    assert geometry.height() > 30
+    assert geometry.x() >= 0
+    assert geometry.right() < 320
+
+
+def test_player_window_renders_interactive_video_detail_field_with_web_link(qtbot) -> None:
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+
+    window.open_session(_make_interactive_video_session())
+
+    html = window.metadata_view.toHtml()
+    assert "https://www.bilibili.com/video/BV134411f7c1" in html
+    assert "68 个节点" in html
+    assert "网页观看" in html
+
+
+def test_player_window_interactive_notice_is_positioned_before_it_is_shown(qtbot) -> None:
+    """窗口先显示、后起播时视频区尺寸早已定,之后不会再有 Resize 事件:
+    提示条必须在显示之前就量好位置("隐藏时不定位"会让它缩在左上角等于看不见)。"""
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.video_stack.setGeometry(0, 0, 900, 600)
+
+    window.open_session(_make_interactive_video_session())
+
+    geometry = window.interactive_notice.geometry()
+    assert window.interactive_notice.isHidden() is False
+    assert geometry.width() > 300
+    assert abs(geometry.center().x() - 450) <= 1
+    assert geometry.y() == 40
+
+
+def test_player_window_interactive_notice_button_never_takes_focus(qtbot, monkeypatch) -> None:
+    """提示条按钮只响应鼠标:Tab 不会落上去,点完也不抢焦点,空格等快捷键始终归播放器。"""
+    monkeypatch.setattr(player_window_module.QDesktopServices, "openUrl", lambda url: True)
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    window.show()
+    window.open_session(_make_interactive_video_session())
+
+    assert window.interactive_notice_button.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+    qtbot.mouseClick(window.interactive_notice_button, Qt.MouseButton.LeftButton)
+
+    # 点击已生效(跳网页并收起提示条),焦点却没落到按钮上
+    assert window.interactive_notice.isHidden() is True
+    assert window.focusWidget() is not window.interactive_notice_button

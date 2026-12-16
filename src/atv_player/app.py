@@ -2426,6 +2426,7 @@ class AppCoordinator(QObject):
                 payload,
                 source_name="B站",
             ),
+            probe_interactive_video=True,
         )
         show_youtube_tab = bool(self._yt_dlp_service is not None and self._yt_dlp_service.is_available())
         youtube_controller = None

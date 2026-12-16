@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import httpx
 
@@ -24,12 +26,20 @@ from atv_player.models import (
     PlaybackDetailValuePart,
     VodItem,
 )
+from atv_player.request_headers import BROWSER_USER_AGENT
 
 _JAVA_MAP_HEADER_ENTRY_RE = re.compile(r"(?:^|,\s*)([A-Za-z0-9-]+)=(.*?)(?=,\s*[A-Za-z0-9-]+=|$)")
 _BILIBILI_DANMAKU_URL_RE = re.compile(r"^https?://comment\.bilibili\.com/\d+\.xml(?:\?.*)?$", re.IGNORECASE)
 _BILIBILI_BVID_RE = re.compile(r"^BV[0-9A-Za-z]+$")
 _BILIBILI_SS_ID_RE = re.compile(r"^ss(\d+)$", re.IGNORECASE)
 _BILIBILI_SEASON_ID_RE = re.compile(r"^season\$(\d+)$", re.IGNORECASE)
+# view 接口认得的单视频 id:BV / 纯 aid / aid-cid(相关视频、UP主线路条目)。
+_BILIBILI_VIDEO_ID_RE = re.compile(r"^(?:BV[0-9A-Za-z]+|\d+(?:-\d+)?)$")
+_BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view"
+_BILIBILI_INTERACTIVE_PROBE_TIMEOUT_SECONDS = 3.0
+# 探测与详情请求并行,详情回来后至多再等这么久:接口正常时(~100ms)早已返回,
+# 客户端连不上 B站时也不拖慢打开。
+_BILIBILI_INTERACTIVE_PROBE_GRACE_SECONDS = 1.0
 _BILIBILI_DETAIL_FIELD_SPECS = (
     ("coin", "投币"),
     ("like", "点赞"),
@@ -191,6 +201,48 @@ def _bilibili_link_field(label: str, display_value: str, action_value: str) -> P
     )
 
 
+@dataclass(frozen=True)
+class BilibiliInteractiveVideo:
+    """互动视频探测结果:url 为网页观看地址,node_count 为剧情节点数(上游 videos)。"""
+
+    url: str
+    node_count: int
+    bvid: str
+
+
+def _map_bilibili_interactive_field(
+    interactive: BilibiliInteractiveVideo,
+) -> PlaybackDetailField:
+    value_parts: list[PlaybackDetailValuePart] = []
+    if interactive.node_count > 0:
+        value_parts.append(
+            PlaybackDetailValuePart(label=f"{interactive.node_count} 个节点")
+        )
+    value_parts.append(
+        PlaybackDetailValuePart(
+            label="网页观看",
+            action=PlaybackDetailFieldAction(
+                type="link", value=interactive.url, target="bilibili"
+            ),
+        )
+    )
+    return PlaybackDetailField(label="互动视频", value_parts=value_parts)
+
+
+def _bilibili_item_belongs_to_vod(item_vod_id: str, vod_id: str) -> bool:
+    """条目 id 是否就是该视频:BV 本身,或多 P 条目形态 `BV-cid`。"""
+    if not vod_id:
+        return False
+    return item_vod_id == vod_id or item_vod_id.startswith(f"{vod_id}-")
+
+
+def _bilibili_view_query(vod_id: str) -> str:
+    """view 接口查询串:BV 走 bvid,纯 aid / aid-cid 取首段走 aid。"""
+    if vod_id.startswith("BV"):
+        return f"bvid={vod_id}"
+    return f"aid={vod_id.split('-', 1)[0]}"
+
+
 def _map_bilibili_web_id_fields(vod_id: object, ext_payload: object) -> list[PlaybackDetailField]:
     fields: list[PlaybackDetailField] = []
     normalized_vod_id = str(vod_id or "").strip()
@@ -247,11 +299,14 @@ class BilibiliController:
         playback_history_loader: Callable[[str], HistoryRecord | None] | None = None,
         playback_history_saver: Callable[[str, dict[str, object]], None] | None = None,
         http_get: Callable[..., object] = httpx.get,
+        probe_interactive_video: bool = False,
     ) -> None:
         self._api_client = api_client
         self._playback_history_loader = playback_history_loader
         self._playback_history_saver = playback_history_saver
         self._http_get = http_get
+        # 互动视频探测要直连 B站 view 接口:单测默认关(免真实网络),生产在 app 接线处开启
+        self._probe_interactive_video = probe_interactive_video
 
     def _is_bilibili_danmaku_url(self, value: object) -> bool:
         return isinstance(value, str) and _BILIBILI_DANMAKU_URL_RE.match(value.strip()) is not None
@@ -384,11 +439,20 @@ class BilibiliController:
     def _map_bilibili_items(self, payload: dict) -> list[VodItem]:
         return [self._decorate_card_subtitle(_map_item(item)) for item in payload.get("list", [])]
 
-    def _map_bilibili_detail(self, payload: dict[str, object]) -> VodItem:
+    def _map_bilibili_detail(
+        self,
+        payload: dict[str, object],
+        interactive: BilibiliInteractiveVideo | None = None,
+    ) -> VodItem:
         detail = _map_vod_item(payload)
         ext_payload = payload.get("ext")
         detail.detail_fields = _map_bilibili_web_id_fields(payload.get("vod_id"), ext_payload)
         detail.detail_fields.extend(_map_bilibili_detail_fields(ext_payload, payload.get("vod_id")))
+        if interactive is not None:
+            # 置于标签行之前:标签动辄十来个,排在其后等于看不见
+            detail.detail_fields.append(_map_bilibili_interactive_field(interactive))
+            detail.interactive_video_url = interactive.url
+            detail.interactive_node_count = interactive.node_count
         tags_field = _map_bilibili_tags_field(ext_payload)
         if tags_field is not None:
             detail.detail_fields.append(tags_field)
@@ -418,14 +482,98 @@ class BilibiliController:
         page_count = page_count_from_payload(payload, fallback_total=len(items), page_size=self._PAGE_SIZE)
         return items, page_count
 
+    def _fetch_interactive_video(self, vod_id: str) -> BilibiliInteractiveVideo | None:
+        """匿名查 view 接口判断是否互动视频(rights.is_stein_gate)。
+
+        纯提示用途,失败/超时/非互动一律返回 None,不影响详情与播放。
+        """
+        try:
+            response = self._http_get(
+                f"{_BILIBILI_VIEW_API}?{_bilibili_view_query(vod_id)}",
+                headers={
+                    "User-Agent": BROWSER_USER_AGENT,
+                    "Referer": "https://www.bilibili.com/",
+                },
+                timeout=_BILIBILI_INTERACTIVE_PROBE_TIMEOUT_SECONDS,
+                follow_redirects=True,
+            )
+            payload = json.loads(str(getattr(response, "text", "") or ""))
+        except Exception as exc:
+            logger.debug(
+                "Bilibili interactive probe failed vod_id=%s error=%s", vod_id, exc
+            )
+            return None
+        if not isinstance(payload, dict) or payload.get("code") != 0:
+            return None
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return None
+        rights = data.get("rights")
+        bvid = str(data.get("bvid") or "").strip()
+        if not isinstance(rights, dict) or not rights.get("is_stein_gate") or not bvid:
+            return None
+        try:
+            node_count = max(0, int(data.get("videos") or 0))
+        except (TypeError, ValueError):
+            node_count = 0
+        return BilibiliInteractiveVideo(
+            url=f"https://www.bilibili.com/video/{bvid}",
+            node_count=node_count,
+            bvid=bvid,
+        )
+
+    def _start_interactive_video_probe(
+        self, vod_id: str
+    ) -> Callable[[], BilibiliInteractiveVideo | None] | None:
+        """后台线程发起探测,返回"取结果"的回调;id 不是单视频或探测未开启时返回 None。"""
+        if not self._probe_interactive_video:
+            return None
+        if _BILIBILI_VIDEO_ID_RE.match(vod_id) is None:
+            return None
+        results: list[BilibiliInteractiveVideo | None] = []
+        thread = threading.Thread(
+            target=lambda: results.append(self._fetch_interactive_video(vod_id)),
+            daemon=True,
+            name="bilibili-interactive-probe",
+        )
+        thread.start()
+
+        def finish() -> BilibiliInteractiveVideo | None:
+            thread.join(timeout=_BILIBILI_INTERACTIVE_PROBE_GRACE_SECONDS)
+            return results[0] if results else None
+
+        return finish
+
+    def _load_video_detail(
+        self, vod_id: str
+    ) -> tuple[VodItem, BilibiliInteractiveVideo | None]:
+        """详情请求(走后端)与互动视频探测(直连 B站)并行,返回详情与探测结果。"""
+        take_probe = self._start_interactive_video_probe(vod_id)
+        payload = self._api_client.get_bilibili_detail(vod_id)
+        item_payload = payload["list"][0]
+        interactive = take_probe() if take_probe is not None else None
+        detail_vod_id = str(item_payload.get("vod_id") or "")
+        if interactive is not None and detail_vod_id != interactive.bvid:
+            # 探测的视频与详情对不上(不应发生):宁可不提示
+            interactive = None
+        return self._map_bilibili_detail(item_payload, interactive), interactive
+
+    @staticmethod
+    def _mark_interactive_item(item: PlayItem, url: str, node_count: int) -> None:
+        item.interactive_video_url = url
+        item.interactive_node_count = node_count
+
     def resolve_playlist_item(self, item: PlayItem) -> VodItem | None:
         if not item.vod_id:
             return None
         try:
-            payload = self._api_client.get_bilibili_detail(item.vod_id)
-            return self._map_bilibili_detail(payload["list"][0])
+            detail, interactive = self._load_video_detail(item.vod_id)
         except (KeyError, IndexError):
             return None
+        if interactive is not None:
+            # 详情就是按本条目 id 取的,探测结果即本条目所属视频
+            self._mark_interactive_item(item, interactive.url, interactive.node_count)
+        return detail
 
     def load_playback_item(self, item: PlayItem) -> None:
         if not item.vod_id:
@@ -457,6 +605,19 @@ class BilibiliController:
         route = route.strip()
         return route or f"线路 {group_index + 1}"
 
+    def _mark_interactive_items(self, detail: VodItem, items: list[PlayItem]) -> None:
+        """把详情上的互动视频判定落到属于本视频的条目上。
+
+        同会话的相关视频/UP主视频各有各的判定,不能跟着本视频一起标记。
+        """
+        if not detail.interactive_video_url:
+            return
+        for item in items:
+            if _bilibili_item_belongs_to_vod(item.vod_id, detail.vod_id):
+                self._mark_interactive_item(
+                    item, detail.interactive_video_url, detail.interactive_node_count
+                )
+
     def _build_playlists(self, detail: VodItem) -> list[list[PlayItem]]:
         routes = [item.strip() for item in (detail.vod_play_from or "").split("$$$")]
         groups = (detail.vod_play_url or "").split("$$$")
@@ -471,23 +632,23 @@ class BilibiliController:
             if len(playlist) == 1 and not playlist[0].vod_id:
                 playlist[0].title = detail.vod_name or playlist[0].title
                 playlist[0].vod_id = group.strip() or detail.vod_id
+            self._mark_interactive_items(detail, playlist)
             if playlist:
                 playlists.append(playlist)
         if not playlists and detail.vod_play_url:
-            playlists = [[
-                PlayItem(
-                    title=detail.vod_name or detail.vod_play_url,
-                    url="",
-                    vod_id=detail.vod_play_url.strip() or detail.vod_id,
-                    play_source=self._route_name(routes, 0),
-                    media_title=detail.vod_name,
-                )
-            ]]
+            fallback_item = PlayItem(
+                title=detail.vod_name or detail.vod_play_url,
+                url="",
+                vod_id=detail.vod_play_url.strip() or detail.vod_id,
+                play_source=self._route_name(routes, 0),
+                media_title=detail.vod_name,
+            )
+            self._mark_interactive_items(detail, [fallback_item])
+            playlists = [[fallback_item]]
         return playlists
 
     def build_request(self, vod_id: str) -> OpenPlayerRequest:
-        payload = self._api_client.get_bilibili_detail(vod_id)
-        detail = self._map_bilibili_detail(payload["list"][0])
+        detail, _interactive = self._load_video_detail(vod_id)
         playlists = self._build_playlists(detail)
         if not playlists and detail.items:
             playlists = [list(detail.items)]

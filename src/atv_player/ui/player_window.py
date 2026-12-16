@@ -1102,6 +1102,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     # 跳过片段确认横幅:片尾跳过前倒计时确认;片头直跳后可返回原进度。
     _SKIP_COUNTDOWN_SECONDS = 5.0
     _INTRO_RESTORE_BANNER_SECONDS = 8.0
+    # 互动视频提示条停留时长:起始片段常只有几十秒,停留过短等于没提示
+    _INTERACTIVE_NOTICE_SECONDS = 15.0
     _SKIP_BANNER_TICK_MS = 200
     # 相关推荐条目超过该数量且用户未固定展开偏好时,区块默认收起
     _RELATED_COLLAPSE_THRESHOLD = 8
@@ -1306,6 +1308,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._pending_intro_skip: tuple[PlayItem, int, int] | None = None
         self._intro_restore_position: int | None = None
         self._intro_skip_skipped_seconds = 0
+        # 互动视频提示条:正在提示的网址,以及本会话已提示过的条目(同一部只提示一次)。
+        self._interactive_notice_url = ""
+        self._interactive_notice_shown_items: list[PlayItem] = []
         self._observed_media_duration_seconds = 0
         self._current_chapters: list[Chapter] = []
         # 章节片尾已触发过跳章(非末章跳彩蛋场景)的章节键,防用户拖回后再被弹走。
@@ -1783,6 +1788,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._skip_banner_timer = QTimer(self)
         self._skip_banner_timer.setInterval(self._SKIP_BANNER_TICK_MS)
         self._skip_banner_timer.timeout.connect(self._tick_skip_banner)
+        self._interactive_notice_timer = QTimer(self)
+        self._interactive_notice_timer.setSingleShot(True)
+        self._interactive_notice_timer.setInterval(
+            int(self._INTERACTIVE_NOTICE_SECONDS * 1000)
+        )
+        self._interactive_notice_timer.timeout.connect(
+            self._hide_interactive_video_notice
+        )
         self._cursor_hide_timer = QTimer(self)
         self._cursor_hide_timer.setInterval(100)
         self._cursor_hide_timer.timeout.connect(self._poll_cursor_idle_state)
@@ -1876,6 +1889,28 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         skip_banner_layout.addWidget(self.skip_banner_label)
         skip_banner_layout.addWidget(self.skip_banner_button)
         self.skip_banner.hide()
+        # 互动视频提示条:悬浮在视频区顶部中央。只提示 + 跳网页,不参与播放控制;
+        # 置顶是为了避开底部常客(跳过横幅/弹幕输入条/相关推荐浮层)。
+        self.interactive_notice = QWidget(self.video_stack)
+        self.interactive_notice.setObjectName("interactiveVideoNotice")
+        self.interactive_notice.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground, True
+        )
+        interactive_notice_layout = QHBoxLayout(self.interactive_notice)
+        interactive_notice_layout.setContentsMargins(18, 10, 12, 10)
+        interactive_notice_layout.setSpacing(12)
+        self.interactive_notice_label = QLabel("")
+        self.interactive_notice_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.interactive_notice_button = QPushButton("打开网页")
+        self.interactive_notice_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        # 只响应鼠标:不进 Tab 链、点击后也不抢焦点,空格等快捷键始终归播放器
+        self.interactive_notice_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.interactive_notice_button.clicked.connect(
+            self._open_interactive_video_web_page
+        )
+        interactive_notice_layout.addWidget(self.interactive_notice_label)
+        interactive_notice_layout.addWidget(self.interactive_notice_button)
+        self.interactive_notice.hide()
         # 播完相关推荐浮层:整个播放列表播完后铺满视频区的媒体卡片推荐位。
         self.related_overlay = QWidget(self.video_stack)
         self.related_overlay.setObjectName("relatedRecommendationOverlay")
@@ -2230,30 +2265,34 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             )
         self.opening_spin.setStyleSheet(skip_spinbox_qss)
         self.ending_spin.setStyleSheet(skip_spinbox_qss)
-        self.skip_banner.setStyleSheet(
-            f"""
-            QWidget#skipConfirmBanner {{
+        # 跳过横幅与互动视频提示条同一套外观;样式表只级联到各自子控件,两处都要设。
+        overlay_banner_qss = f"""
+            QWidget#skipConfirmBanner, QWidget#interactiveVideoNotice {{
                 background-color: {player_tokens.player_overlay_bg};
                 border: 1px solid {player_tokens.player_button_border};
                 border-radius: 16px;
             }}
-            QWidget#skipConfirmBanner QLabel {{
+            QWidget#skipConfirmBanner QLabel, QWidget#interactiveVideoNotice QLabel {{
                 background-color: transparent;
                 color: {player_tokens.player_text_on_dark};
                 font-size: 14px;
             }}
             """
-        )
+        self.skip_banner.setStyleSheet(overlay_banner_qss)
+        self.interactive_notice.setStyleSheet(overlay_banner_qss)
         skip_banner_button_qss = build_player_control_button_qss(
             player_tokens,
             border_radius=12,
         )
         # 构建 QSS 的 padding:0 会让文字贴边,这里补水平内边距(后置规则覆盖)。
-        self.skip_banner_button.setStyleSheet(
+        banner_button_qss = (
             skip_banner_button_qss
             + "\nQPushButton { padding-left: 16px; padding-right: 16px; }"
         )
+        self.skip_banner_button.setStyleSheet(banner_button_qss)
+        self.interactive_notice_button.setStyleSheet(banner_button_qss)
         self.skip_banner_button.setFixedHeight(30)
+        self.interactive_notice_button.setFixedHeight(30)
         # 播完相关推荐浮层:底色必须不透明(同 skipConfirmBanner,5214b540 教训)。
         self.related_overlay.setStyleSheet(
             f"""
@@ -4752,6 +4791,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._pending_intro_skip = None
         self._hide_skip_banner()
         self._hide_related_overlay()
+        self._hide_interactive_video_notice()
+        self._interactive_notice_shown_items.clear()
         if session.source_groups:
             session.playlists, mapping = self._flatten_source_groups(session.source_groups)
             if not session.playlists:
@@ -5620,6 +5661,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._hide_skip_banner()
         self._hide_related_overlay()
         self._configure_video_surface_widgets()
+        self._sync_interactive_video_notice()
         if defer_post_load_configuration:
             self._reset_subtitle_combo()
             self._reset_audio_combo()
@@ -5761,6 +5803,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._clear_manual_subtitle_switch_refresh()
         self._auto_spider_subtitle_suppressed = False
         self._auto_spider_subtitle_attempted_key = None
+        self._hide_interactive_video_notice()
         self._clear_external_subtitle_tracks(
             preserve_primary_selection=preserve_primary_external_subtitle_selection,
         )
@@ -7134,6 +7177,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._apply_resolved_vod(resolved_vod)
         elif resolved_vod is not None:
             self._update_original_metadata_snapshot(resolved_vod)
+        # 树里切到的互动视频此刻才打上标记:详情到了就要出提示,不必等起播
+        self._sync_interactive_video_notice()
         if pending_load is None or not pending_load.wait_for_load:
             return
         if self.session is None or self.current_index != pending_load.index:
@@ -13516,6 +13561,80 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         self.telemetry_label.setGeometry(0, 0, badge_size.width(), badge_size.height())
 
+    # ── 互动视频提示条 ────────────────────────────────────────────────
+
+    def _sync_interactive_video_notice(self) -> None:
+        """按当前条目同步提示条:条目带互动视频标记且本会话未提示过则展示,否则收起。
+
+        标记由 B站控制器打在条目上;树里切到的视频要等详情解析完才有标记,所以
+        播放开始与详情解析完成两处都会调用,重复调用无副作用。
+        """
+        item = self._current_play_item()
+        url = ""
+        if item is not None:
+            url = str(getattr(item, "interactive_video_url", "") or "").strip()
+        if not url:
+            self._hide_interactive_video_notice()
+            return
+        if any(shown is item for shown in self._interactive_notice_shown_items):
+            # 同一条目重载(切画质/切线路)不再重复弹,只保证没被压到视频下面
+            self.interactive_notice.raise_()
+            return
+        node_count = int(getattr(item, "interactive_node_count", 0) or 0)
+        nodes_text = f"（共 {node_count} 个节点）" if node_count > 0 else ""
+        self._interactive_notice_url = url
+        self._interactive_notice_shown_items.append(item)
+        self.interactive_notice_label.setText(
+            f"互动视频{nodes_text}：播放器只能播放起始片段，完整剧情请在网页观看"
+        )
+        self._position_interactive_video_notice()
+        self.interactive_notice.show()
+        self.interactive_notice.raise_()
+        self._interactive_notice_timer.start()
+        self._append_log(
+            f"互动视频{nodes_text}: 播放器只能播放起始片段, "
+            f"完整剧情请在网页观看 {url}"
+        )
+
+    def _hide_interactive_video_notice(self) -> None:
+        self._interactive_notice_timer.stop()
+        self._interactive_notice_url = ""
+        self.interactive_notice.hide()
+
+    def _position_interactive_video_notice(self) -> None:
+        parent_rect = self.video_stack.rect()
+        if parent_rect.width() <= 0 or parent_rect.height() <= 0:
+            return
+        # 先按不折行量单行宽度;放不下再开折行(折行后 sizeHint 的宽高都不可靠,
+        # 高度必须按实际宽度用 heightForWidth 现算)。
+        self.interactive_notice.ensurePolished()
+        self.interactive_notice_label.setWordWrap(False)
+        hint = self.interactive_notice.sizeHint()
+        width = min(hint.width(), max(200, parent_rect.width() - 24))
+        height = hint.height()
+        if width < hint.width():
+            # 窄窗(竖屏手动适配后)一行放不下:文字折行,按钮不被挤出视频区
+            self.interactive_notice_label.setWordWrap(True)
+            wrapped_height = self.interactive_notice.heightForWidth(width)
+            if wrapped_height > 0:
+                height = wrapped_height
+        self.interactive_notice.setGeometry(
+            max(0, (parent_rect.width() - width) // 2),
+            max(12, parent_rect.height() // 15),
+            width,
+            height,
+        )
+
+    def _open_interactive_video_web_page(self) -> None:
+        if not self._interactive_notice_url:
+            return
+        if not QDesktopServices.openUrl(QUrl(self._interactive_notice_url)):
+            self._append_log(
+                f"打开网页失败[interactive]: {self._interactive_notice_url}"
+            )
+            return
+        self._hide_interactive_video_notice()
+
     # ── B站发送弹幕(快捷键 B 唤出悬浮输入条) ──────────────────────────
 
     def _set_player_shortcuts_enabled(self, enabled: bool) -> None:
@@ -14917,6 +15036,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._position_skip_banner()
             self._position_telemetry_badge()
             self._position_danmaku_input()
+            if not self.interactive_notice.isHidden():
+                self._position_interactive_video_notice()
             self._sync_live_danmaku_canvas()
             if not self.related_overlay.isHidden():
                 self._position_related_overlay()
