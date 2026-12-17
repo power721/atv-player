@@ -83,8 +83,21 @@ def _parse_manifest_source_url(value: str) -> str:
     url = value.strip()
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("请输入 GitHub 仓库地址或 spiders_v2.json URL")
+        raise ValueError("请输入 GitHub 仓库地址或 spiders_v3.json / spiders_v2.json URL")
     return url
+
+
+# 仓库清单候选: v3 结构性信封(含漫画源与分类元数据)优先, v2 顶层数组兜底(第三方仓库)
+REPO_MANIFEST_FILENAMES = ("spiders_v3.json", "spiders_v2.json")
+
+
+def _manifest_entries(manifest: object) -> list | None:
+    """v3 信封 {version, generated_at, entries: [...]} 或 v2 顶层数组, 其他形状无效。"""
+    if isinstance(manifest, list):
+        return manifest
+    if isinstance(manifest, dict) and isinstance(manifest.get("entries"), list):
+        return manifest["entries"]
+    return None
 
 
 def _parse_manifest_plugin_version(entry: object) -> int | None:
@@ -715,12 +728,13 @@ class SpiderPluginManager:
             self._emit_import_progress(progress_callback, stage="resolve_repo", message="正在解析仓库信息")
             self._raise_if_import_cancelled(cancel_callback, result)
             default_branch = self._load_github_default_branch(owner, repo)
-            manifest_url = _raw_github_url(owner, repo, default_branch, "spiders_v2.json")
+            manifest_url, manifest = self._fetch_repo_manifest(owner, repo, default_branch)
             return self._import_manifest(
                 manifest_url,
                 result,
                 progress_callback=progress_callback,
                 cancel_callback=cancel_callback,
+                manifest=manifest,
             )
         manifest_url = _parse_manifest_source_url(source_url)
         return self._import_manifest(
@@ -730,6 +744,17 @@ class SpiderPluginManager:
             cancel_callback=cancel_callback,
         )
 
+    def _fetch_repo_manifest(self, owner: str, repo: str, branch: str) -> tuple[str, object]:
+        """仓库清单候选按序探测: v3 结构性信封(含漫画源/分类元数据)优先, v2 兜底(第三方仓库)。"""
+        errors: list[Exception] = []
+        for filename in REPO_MANIFEST_FILENAMES:
+            url = _raw_github_url(owner, repo, branch, filename)
+            try:
+                return url, self._fetch_json(url)
+            except Exception as exc:
+                errors.append(exc)
+        raise ValueError("仓库清单文件不可访问") from (errors[-1] if errors else None)
+
     def _import_manifest(
         self,
         manifest_url: str,
@@ -737,14 +762,17 @@ class SpiderPluginManager:
         *,
         progress_callback: Callable[[SpiderPluginImportProgress], None] | None = None,
         cancel_callback: Callable[[], bool] | None = None,
+        manifest: object | None = None,
     ) -> SpiderPluginImportResult:
-        self._emit_import_progress(progress_callback, stage="fetch_manifest", message="正在读取 spiders_v2.json")
+        self._emit_import_progress(progress_callback, stage="fetch_manifest", message="正在读取 spiders 清单")
         self._raise_if_import_cancelled(cancel_callback, result)
-        manifest = self._fetch_json(manifest_url)
-        if not isinstance(manifest, list):
-            raise ValueError("spiders_v2.json 格式无效")
+        if manifest is None:
+            manifest = self._fetch_json(manifest_url)
+        entries = _manifest_entries(manifest)
+        if entries is None:
+            raise ValueError("spiders 清单格式无效")
 
-        valid_entries = [entry for entry in manifest if isinstance(entry, dict) and str(entry.get("file") or "").strip()]
+        valid_entries = [entry for entry in entries if isinstance(entry, dict) and str(entry.get("file") or "").strip()]
         total = len(valid_entries)
         for index, entry in enumerate(valid_entries, start=1):
             self._raise_if_import_cancelled(cancel_callback, result)

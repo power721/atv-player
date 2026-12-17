@@ -911,7 +911,7 @@ CCTV-2财经,https://live.example/cctv2.m3u8
 “批量导入”支持两种入口：
 
 - 输入 GitHub 仓库 URL
-- 输入 `spiders_v2.json` 清单 URL
+- 输入 `spiders_v3.json` / `spiders_v2.json` 清单 URL（v3 信封清单含漫画源与分类元数据，仓库导入自动优先 v3、缺失时回退 v2）
 - 应用会显示进度对话框
 - 完成后会展示新增 / 更新 / 跳过数量
 

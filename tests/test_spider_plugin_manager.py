@@ -21,6 +21,14 @@ from atv_player.plugins import SpiderPluginManager
 from atv_player.plugins.loader import LoadedSpiderPlugin
 from atv_player.plugins.repository import SpiderPluginRepository
 
+GITHUB_REPO_V3_MANIFEST_URL = "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v3.json"
+GITHUB_REPO_V2_MANIFEST_URL = "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json"
+
+
+def _manifest_missing_response(url: str = GITHUB_REPO_V3_MANIFEST_URL) -> httpx.Response:
+    """仓库无 v3 清单时的 404 响应(触发回退 v2)。"""
+    return httpx.Response(404, request=httpx.Request("GET", url))
+
 
 class FakeLoader:
     def load(
@@ -507,6 +515,7 @@ def test_manager_import_github_repository_imports_manifest_plugins_and_disables_
             200,
             json={"default_branch": "master"},
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json": httpx.Response(
             200,
             json=[
@@ -558,7 +567,7 @@ def test_manager_import_github_repository_imports_manifest_plugins_and_disables_
     assert [plugin.enabled for plugin in plugins] == [True, False, True]
     assert progress_events == [
         ("resolve_repo", 0, 0, "正在解析仓库信息"),
-        ("fetch_manifest", 0, 0, "正在读取 spiders_v2.json"),
+        ("fetch_manifest", 0, 0, "正在读取 spiders 清单"),
         ("import_plugin", 1, 3, "正在导入 py/潮流APP.txt"),
         ("import_plugin", 2, 3, "正在导入 py/双星.txt"),
         ("import_plugin", 3, 3, "正在导入 py/无版本.txt"),
@@ -580,6 +589,7 @@ def test_manager_import_github_repository_falls_back_to_repo_page_when_api_is_fo
             200,
             text='<html><head><meta name="octolytics-dimension-repository_default_branch" content="master"></head></html>',
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         manifest_url: httpx.Response(
             200,
             json=[
@@ -612,6 +622,7 @@ def test_manager_import_github_repository_falls_back_to_repo_page_when_api_is_fo
     assert requested_urls == [
         api_url,
         repo_url,
+        GITHUB_REPO_V3_MANIFEST_URL,
         manifest_url,
         plugin_url,
     ]
@@ -623,6 +634,7 @@ def test_manager_import_github_repository_skips_same_version_and_updates_existin
             200,
             json={"default_branch": "master"},
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json": httpx.Response(
             200,
             json=[
@@ -698,6 +710,7 @@ def test_manager_import_github_repository_overwrites_existing_plugin_with_same_m
             200,
             json={"default_branch": "master"},
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json": httpx.Response(
             200,
             json=[
@@ -745,6 +758,7 @@ def test_manager_import_github_repository_skips_same_id_version_valid_state(
             200,
             json={"default_branch": "master"},
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json": httpx.Response(
             200,
             json=[
@@ -795,6 +809,7 @@ def test_manager_import_github_repository_skips_same_id_version_valid_state(
     assert plugins[0].plugin_version == 6
     assert requested_urls == [
         "https://api.github.com/repos/har01d5/tvbox",
+        GITHUB_REPO_V3_MANIFEST_URL,
         "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json",
     ]
 
@@ -805,6 +820,7 @@ def test_manager_import_github_repository_skips_entries_with_invalid_manifest_ve
             200,
             json={"default_branch": "master"},
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json": httpx.Response(
             200,
             json=[
@@ -838,6 +854,7 @@ def test_manager_import_github_repository_stops_after_cancellation_and_preserves
             200,
             json={"default_branch": "master"},
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json": httpx.Response(
             200,
             json=[
@@ -929,7 +946,7 @@ def test_manager_import_plugins_accepts_direct_manifest_url_with_relative_files(
     ]
     assert [plugin.enabled for plugin in plugins] == [True, False]
     assert progress_events == [
-        ("fetch_manifest", 0, 0, "正在读取 spiders_v2.json"),
+        ("fetch_manifest", 0, 0, "正在读取 spiders 清单"),
         ("import_plugin", 1, 2, "正在导入 py/红果.txt"),
         ("import_plugin", 2, 2, "正在导入 nested/双星.txt"),
     ]
@@ -999,6 +1016,7 @@ def test_manager_import_plugins_skips_same_ids_versions_across_sources(
             200,
             json={"default_branch": "master"},
         ),
+        GITHUB_REPO_V3_MANIFEST_URL: _manifest_missing_response(),
         github_manifest_url: httpx.Response(
             200,
             json=[
@@ -1103,8 +1121,97 @@ def test_manager_import_plugins_rejects_invalid_source_url(tmp_path: Path) -> No
     repository = SpiderPluginRepository(tmp_path / "app.db")
     manager = SpiderPluginManager(repository, FakeLoader())
 
-    with pytest.raises(ValueError, match="请输入 GitHub 仓库地址或 spiders_v2.json URL"):
+    with pytest.raises(ValueError, match="请输入 GitHub 仓库地址或 spiders_v3.json / spiders_v2.json URL"):
         manager.import_plugins("not-a-url")
+
+
+def test_manager_import_github_repository_prefers_v3_envelope_and_keeps_comic_entries(tmp_path: Path) -> None:
+    video_url = "https://raw.githubusercontent.com/har01d5/tvbox/master/py/%E5%8F%8C%E6%98%9F.txt"
+    comic_url = "https://raw.githubusercontent.com/har01d5/tvbox/master/py/%E6%8B%B7%E8%B4%9D%E6%BC%AB%E7%94%BB.txt"
+    responses = {
+        "https://api.github.com/repos/har01d5/tvbox": httpx.Response(
+            200,
+            json={"default_branch": "master"},
+        ),
+        GITHUB_REPO_V3_MANIFEST_URL: httpx.Response(
+            200,
+            json={
+                "version": 3,
+                "generated_at": "2026-12-16T12:00:00+08:00",
+                "entries": [
+                    {"id": "id-video", "file": "py/双星.txt", "name": "双星", "version": 3, "tags": ["影视"], "valid": True},
+                    {"id": "id-comic", "file": "py/拷贝漫画.txt", "name": "拷贝漫画", "version": 1, "tags": ["漫画"], "valid": True},
+                ],
+            },
+        ),
+        video_url: httpx.Response(
+            200,
+            text="//@version:3\nprint('video')\n",
+        ),
+        comic_url: httpx.Response(
+            200,
+            text="//@version:1\nprint('comic')\n",
+        ),
+    }
+    requested_urls: list[str] = []
+
+    def fake_get(url: str, timeout: float = 15.0, follow_redirects: bool = False) -> httpx.Response:
+        requested_urls.append(url)
+        response = responses.get(url)
+        if response is None:
+            raise AssertionError(f"Unexpected URL: {url}")
+        return response
+
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    manager = SpiderPluginManager(repository, FakeLoader(), get=fake_get)
+
+    result = manager.import_plugins("https://github.com/har01d5/tvbox")
+
+    plugins = repository.list_plugins()
+
+    # atv-player 导入 v3 全收: 漫画源也导入启用(渲染走 manga 窗口)
+    assert result == SpiderPluginImportResult(imported_count=2, updated_count=0, skipped_count=0)
+    assert [plugin.source_value for plugin in plugins] == [video_url, comic_url]
+    assert all(plugin.enabled for plugin in plugins)
+    # v3 命中后不再请求 v2
+    assert GITHUB_REPO_V2_MANIFEST_URL not in requested_urls
+
+
+def test_manager_import_plugins_accepts_direct_v3_envelope_url(tmp_path: Path) -> None:
+    plugin_url = "https://d.har01d.cn/py/%E7%BA%A2%E6%9E%9C.txt"
+    responses = {
+        "https://d.har01d.cn/spiders_v3.json": httpx.Response(
+            200,
+            json={
+                "version": 3,
+                "generated_at": "2026-12-16T12:00:00+08:00",
+                "entries": [
+                    {"id": "hongguo", "file": "py/红果.txt", "name": "红果", "version": 8, "tags": ["影视"], "valid": True},
+                ],
+            },
+        ),
+        plugin_url: httpx.Response(
+            200,
+            text="//@version:8\nprint('hongguo')\n",
+        ),
+    }
+
+    def fake_get(url: str, timeout: float = 15.0, follow_redirects: bool = False) -> httpx.Response:
+        response = responses.get(url)
+        if response is None:
+            raise AssertionError(f"Unexpected URL: {url}")
+        return response
+
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    manager = SpiderPluginManager(repository, FakeLoader(), get=fake_get)
+
+    result = manager.import_plugins("https://d.har01d.cn/spiders_v3.json")
+
+    plugins = repository.list_plugins()
+
+    assert result == SpiderPluginImportResult(imported_count=1, updated_count=0, skipped_count=0)
+    assert [plugin.source_value for plugin in plugins] == [plugin_url]
+    assert plugins[0].plugin_version == 8
 
 
 def test_manager_iter_enabled_plugins_prioritizes_requested_plugin_ids(tmp_path: Path) -> None:

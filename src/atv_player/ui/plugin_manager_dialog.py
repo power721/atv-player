@@ -944,7 +944,7 @@ class PluginManagerDialog(ThemedDialogBase, AsyncGuardMixin):
         return value.strip() if accepted else ""
 
     def _prompt_import_source_url(self) -> str:
-        value, accepted = QInputDialog.getText(self, "批量导入", "GitHub 仓库 URL 或 spiders_v2.json URL")
+        value, accepted = QInputDialog.getText(self, "批量导入", "GitHub 仓库 URL 或 spiders_v3.json / spiders_v2.json URL")
         return value.strip() if accepted else ""
 
     def _add_local_plugin(self) -> None:
