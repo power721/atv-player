@@ -84,6 +84,13 @@ def test_build_poster_request_headers_uses_tencent_referer_for_tencent_cdn() -> 
     assert headers["User-Agent"] == poster_loader_module.POSTER_USER_AGENT
 
 
+def test_build_poster_request_headers_omits_referer_for_guazi_cdn() -> None:
+    headers = build_poster_request_headers("https://img.guazicdn.com/th/comics/cover/26/260501/cover.webp")
+
+    assert headers["Referer"] == ""
+    assert headers["User-Agent"] == poster_loader_module.POSTER_USER_AGENT
+
+
 def test_load_remote_poster_image_scales_downloaded_image() -> None:
     def fake_get(
         url: str,

@@ -88,6 +88,8 @@ def build_poster_request_headers(image_url: str) -> dict[str, str]:
         referer = "https://www.iqiyi.com/"
     elif "tutu.pm" in image_url:
         referer = ""
+    elif "guazicdn.com" in image_url:
+        referer = ""
     elif "netease.com" in image_url or "163.com" in image_url:
         referer = "https://cc.163.com/"
     elif "javbus.com" in image_url:
