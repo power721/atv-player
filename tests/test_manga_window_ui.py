@@ -89,10 +89,11 @@ class RecordingController:
 
 
 class GatedPlaybackLoader:
-    """可控的 playback_loader:每个章节卡在各自的闸门上,由测试放行。"""
+    """可控的 playback_loader:每个章节卡在各自的闸门上,由测试放行。``page_counts`` 指定各章解析出几页(默认 2)。"""
 
-    def __init__(self, fail_ids: tuple[str, ...] = ()) -> None:
+    def __init__(self, fail_ids: tuple[str, ...] = (), page_counts: dict[str, int] | None = None) -> None:
         self.fail_ids = fail_ids
+        self.page_counts = page_counts or {}
         self.gates: dict[str, threading.Event] = {}
         self.lock = threading.Lock()
         self.calls: list[str] = []
@@ -108,7 +109,7 @@ class GatedPlaybackLoader:
         assert self.gate(target.vod_id).wait(timeout=5), f"chapter {target.vod_id} was never released"
         if target.vod_id in self.fail_ids:
             raise ValueError("上游 404")
-        target.manga_pages = pages_of(target.vod_id)
+        target.manga_pages = pages_of(target.vod_id, self.page_counts.get(target.vod_id, 2))
         return None
 
 
@@ -410,41 +411,124 @@ def test_manga_window_turning_back_opens_previous_page_at_its_end(qtbot) -> None
     qtbot.waitUntil(lambda: scrollbar.value() == 0, timeout=3000)
 
 
-# ── 章末预取下一章 ────────────────────────────────────────────────────────
+# ── 向前预取 12 张(本章不够从下一章补齐) ──────────────────────────────────
 
 
-def test_manga_window_prefetches_next_chapter_near_chapter_end(qtbot) -> None:
+def test_manga_window_prefetches_twelve_pages_ahead_within_the_chapter(qtbot) -> None:
     gated = GatedPlaybackLoader()
-    session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1",), pages=5, playback_loader=gated)
+    session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1",), pages=20, playback_loader=gated)
     window, loader, _controller = open_window(qtbot, session)
 
+    ahead = pages_of("c1", 13)
+    assert loader.requests == ahead  # 当前页前台请求,之后 12 张作为预取
+    assert loader.prefetch_requests == ahead[1:]
     qtbot.wait(200)
-    assert gated.calls == []  # 还在章首,离章末远,不去请求下一章
-    window._turn_page_to(2)
-    qtbot.wait(200)
-    assert gated.calls == []  # 还剩 3 页
-    window._turn_page_to(3)  # 还剩 2 页:后台解析下一章
-    qtbot.waitUntil(lambda: gated.calls == ["c2"], timeout=3000)
+    assert gated.calls == []  # 本章还剩 19 张,用不着下一章
 
+    window._turn_page_to(7)  # 之后正好还有 12 张:仍然只用本章的页
+    assert loader.requests == pages_of("c1", 20)
+    assert gated.calls == []
+
+    window._turn_page_to(8)  # 本章只剩 11 张:差的 1 张从下一章补
+    qtbot.waitUntil(lambda: gated.calls == ["c2"], timeout=3000)
+    gated.gate("c2").set()
+    qtbot.waitUntil(lambda: pages_of("c2")[0] in loader.prefetch_requests, timeout=3000)
+    qtbot.wait(200)
+    assert loader.requests.count(pages_of("c2")[1]) == 0  # 只差 1 张,就只预取 1 张
+
+
+def test_manga_window_tops_up_the_lookahead_from_the_next_chapter_only(qtbot) -> None:
+    gated = GatedPlaybackLoader(page_counts={"c2": 2})
+    chapters = (("c1", "第1话"), ("c2", "第2话"), ("c3", "第3话"))
+    session = make_session(chapters=chapters, resolved=("c1",), pages=5, playback_loader=gated)
+    window, loader, _controller = open_window(qtbot, session)
+
+    qtbot.waitUntil(lambda: gated.calls == ["c2"], timeout=3000)  # 本章只剩 4 张:一开章就在后台解析下一章
     gated.gate("c2").set()
     qtbot.waitUntil(lambda: set(pages_of("c2")) <= set(loader.prefetch_requests), timeout=3000)
-    first, second = pages_of("c2")
-    loader.deliver(first, make_image(44, 66))
-    loader.deliver(second, make_image(44, 66))
+    qtbot.wait(300)
+    assert gated.calls == ["c2"]  # 下一章只有 2 张、补不满 12 张:也不去解析下下章
 
-    window._turn_page_to(4)
+    window._turn_page_to(4)  # 末页:之后的 12 张只有下一章的 2 张
+    qtbot.wait(300)
+    assert gated.calls == ["c2"]
+
+    for url in pages_of("c2"):
+        loader.deliver(url, make_image(44, 66))
     window._turn_page(1)  # 章末再往后:下一章首页已经在内存里,直接显示
     assert (window.current_index, window._page_index) == (1, 0)
     assert window.page_view._image.size().width() == 44
     assert window.page_view._notice.isHidden() is True
-    assert gated.calls == ["c2"]  # 章节只解析了一次
+    qtbot.waitUntil(lambda: gated.calls == ["c2", "c3"], timeout=3000)  # 进了这一章才解析它的下一章:每章只多解析一次
+    gated.gate("c3").set()  # 放走在途的解析线程
+
+
+def test_continuous_reading_tops_up_the_lookahead_from_the_next_chapter(qtbot) -> None:
+    gated = GatedPlaybackLoader()
+    session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1",), pages=20, playback_loader=gated)
+    window, loader, _controller = open_window(qtbot, session)
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    view = window.continuous_view
+    qtbot.waitUntil(lambda: view._width > 0, timeout=3000)
+    qtbot.wait(200)
+    assert gated.calls == []  # 本章的页由连读阅读区自己往前预取 12 张,后面几章暂时用不上
+
+    view.scroll_to_page(8)  # 视口顶到第 9 页:本章只剩 11 张
+    qtbot.waitUntil(lambda: gated.calls == ["c2"], timeout=3000)
+    gated.gate("c2").set()
+    qtbot.waitUntil(lambda: pages_of("c2")[0] in loader.prefetch_requests, timeout=3000)
+    qtbot.wait(200)
+    assert loader.requests.count(pages_of("c2")[1]) == 0  # 只差 1 张
+    assert set(pages_of("c1", 20)) <= set(loader.requests)
+
+
+def test_manga_window_does_not_resolve_chapters_beyond_the_last_one(qtbot) -> None:
+    gated = GatedPlaybackLoader()
+    session = make_session(resolved=("c1", "c2", "c3"), start_index=2, playback_loader=gated)
+    window, _loader, _controller = open_window(qtbot, session)
+
+    window._turn_page(1)
+    qtbot.wait(200)
+    assert gated.calls == []
+
+
+def test_manga_window_does_not_loop_on_a_chapter_that_resolves_without_pages(qtbot) -> None:
+    gated = GatedPlaybackLoader(page_counts={"c2": 0})
+    session = make_session(resolved=("c1",), playback_loader=gated)
+    window, _loader, _controller = open_window(qtbot, session)
+    qtbot.waitUntil(lambda: gated.calls == ["c2"], timeout=3000)
+    gated.gate("c2").set()
+    qtbot.waitUntil(lambda: 1 in window._prefetch_skipped, timeout=3000)
+    qtbot.wait(300)
+
+    assert gated.calls == ["c2"]  # 不反复解析这一章,也不越过它去解析下下章
+    assert status_text(window) == "加载中…"  # 预取的事不惊动当前章
+
+
+def test_manga_window_does_not_retry_a_failed_prefetch_on_every_page_turn(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1", "c2"))
+    window, loader, _controller = open_window(qtbot, session)
+    first, second = pages_of("c2")
+    assert loader.prefetch_requests == [pages_of("c1")[1], first, second]  # 本章只剩 1 张:下一章的两页都预取
+    loader.deliver(first, None)  # 预取失败(图床挂了)
+
+    window._turn_page(1)
+    assert loader.requests.count(first) == 1  # 预取失败过的页不再每次翻页都去撞一遍
+    assert loader.requests.count(second) == 1  # 还在途的不重复请求
+
+    window._turn_page(1)  # 真翻到这一页:按前台请求重新加载
+    assert loader.requests.count(first) == 2
+    assert loader.prefetch_requests.count(first) == 1
+    assert status_text(window) == "加载中…"
+    loader.deliver(first, make_image(44, 66))
+    assert window.page_view._image.size().width() == 44
 
 
 def test_manga_window_reuses_in_flight_chapter_prefetch_when_crossing_into_that_chapter(qtbot) -> None:
     gated = GatedPlaybackLoader()
     session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1",), playback_loader=gated)
     window, _loader, _controller = open_window(qtbot, session)
-    qtbot.waitUntil(lambda: gated.calls == ["c2"], timeout=3000)  # 只剩一页:立刻开始预取下一章(闸门未开)
+    qtbot.waitUntil(lambda: gated.calls == ["c2"], timeout=3000)  # 本章凑不够 12 张:一开章就解析下一章(闸门未开)
 
     window._turn_chapter(1)  # 预取还在路上就翻进了这一章
     assert status_text(window) == "正在加载章节…"
@@ -467,7 +551,7 @@ def test_manga_window_does_not_prefetch_pages_of_a_chapter_the_reader_moved_away
     qtbot.waitUntil(lambda: window._page_count == 2, timeout=3000)
     gated.gate("c2").set()
     qtbot.waitUntil(lambda: bool(session.playlist[1].manga_pages), timeout=3000)
-    qtbot.wait(200)
+    qtbot.wait(300)
 
     assert loader.prefetch_requests.count(pages_of("c2")[0]) == 0  # 只留下图片列表,页不下载
 
@@ -1327,6 +1411,35 @@ def test_manga_window_recovers_when_the_loader_dropped_a_queued_prefetch(qtbot, 
     qtbot.waitUntil(lambda: window.page_view._image is not None, timeout=3000)
     assert window.page_view._image is loader.cached_image(fourth)
     assert get.calls[:2] == [first, fourth]  # 中间排队的预取没有插到当前页前面
+
+
+def test_manga_window_lookahead_crosses_chapters_without_duplicate_downloads(qtbot, tmp_path) -> None:
+    """阅读窗口 + 真实加载器:翻页时"作废排队中的预取再重排"与跨章补齐叠加,每张图仍只下载一次。"""
+    release = threading.Event()
+    first, second, third = pages_of("c1", 3)
+    get = BlockingGet(first, release)
+    loader = MangaPageLoader(cache_dir=tmp_path / "manga", get=get, proxy_decider=None, max_workers=1)
+    window = MangaWindow(
+        RecordingController(),
+        AppConfig(manga_reading_layout=manga_window_module._LAYOUT_SINGLE),
+        None,
+        page_loader=loader,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.open_session(make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1", "c2"), pages=3))
+    following = pages_of("c2", 3)
+    # 第 1 页占住线程;本章第 2、3 页与下一章的 3 页(补齐 12 张,下一章不够也只有这些)在排队
+    assert loader.is_pending(second) and loader.is_pending(third)
+    assert loader.is_pending(following[0])
+
+    window._turn_page(1)  # 排队中的预取被作废后按新位置重排:第 2 页改前台,其余各请求一次
+    release.set()
+
+    qtbot.waitUntil(lambda: get.calls == [first, second, third, *following], timeout=3000)
+    qtbot.wait(200)
+    assert get.calls == [first, second, third, *following]
+    qtbot.waitUntil(lambda: window.page_view._image is loader.cached_image(second), timeout=3000)
 
 
 def test_prune_manga_page_cache_removes_least_recently_used_first(tmp_path) -> None:

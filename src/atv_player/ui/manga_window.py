@@ -87,9 +87,9 @@ _WHEEL_TURN_INTERVAL_SECONDS = 0.2
 _TAP_DRAG_TOLERANCE = 6
 # _pending_page 的哨兵:章节图片页还没拿到时表示"落在末页"。
 _LAST_PAGE = -1
-# 临近章末(还剩这么多页)就在后台解析下一章并预取它的前几页:章末再往后翻的"下一张"属于下一章。
-_PREFETCH_CHAPTER_TAIL_PAGES = 2
-_PREFETCH_CHAPTER_PAGES = 2
+# 向前预取的页数:当前页之后的 12 张图都提前备好,翻过去时直接命中。
+# 本章剩下的不够 12 张时,差的部分从下一章的开头补齐,只到下一章为止(MangaWindow._prefetch_ahead)。
+_PRELOAD_PAGE_COUNT = 12
 # 翻进正在预取的那一章时最多等预取这么久;超时(源站卡住)就自己再请求一次。
 _PREFETCH_JOIN_TIMEOUT_SECONDS = 10.0
 
@@ -101,9 +101,8 @@ _MODE_CONTINUOUS = "continuous"
 # 连读:视口上下各一屏以内提前渲染位图,远于两屏的释放位图、只留高度。
 _CONTINUOUS_RENDER_MARGIN = 1.0
 _CONTINUOUS_RELEASE_MARGIN = 2.0
-# 连读:当前页前 6 页到后 12 页都在加载窗口内。
+# 连读:当前页前 6 页到后 12 页(即向前预取的页数)都在加载窗口内。
 _CONTINUOUS_LOAD_BEHIND = 6
-_CONTINUOUS_LOAD_AHEAD = 12
 _CONTINUOUS_SCROLL_SETTLE_SECONDS = 0.6
 # 连读:图片解码前按这个高宽比预留高度(常见漫画页约 1.4),解码后换成真实高度。
 _UNKNOWN_PAGE_ASPECT = 1.45
@@ -810,7 +809,7 @@ class MangaContinuousView(_ReaderSurface):
         top = self._scroll.verticalScrollBar().value()
         bottom = top + self._viewport.height()
         first = max(0, self._current - _CONTINUOUS_LOAD_BEHIND)
-        last = min(len(self._urls), self._current + _CONTINUOUS_LOAD_AHEAD + 1)
+        last = min(len(self._urls), self._current + _PRELOAD_PAGE_COUNT + 1)
         for index in range(first, last):
             url = self._urls[index]
             state = self._states[index]
@@ -936,7 +935,7 @@ class _MangaWindowSignals(QObject):
 
 
 class _ChapterPrefetch:
-    """一次"预取下一章"的后台解析;翻进这一章时可等它完成再复用结果,不必重复请求源站。"""
+    """后台解析下一章的图片列表(为了提前预取它开头的页);翻进这一章时可等它完成再复用结果。"""
 
     __slots__ = ("token", "done", "error")
 
@@ -976,8 +975,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._anchor_bottom = False
         # 在途/刚完成的"下一章预取",按章节下标:翻进同一章时等它,不重复请求源站。
         self._chapter_prefetches: dict[int, _ChapterPrefetch] = {}
-        # 本章内预取失败过的章节:不在每次翻页时反复重试,换章后清空。
+        # 本章内解析失败过(或解析出来没有图片)的章节:不在每次翻页时反复重试,换章后清空。
         self._prefetch_skipped: set[int] = set()
+        # 本章内加载失败过的图片:不再作为预取自动重试,换章后清空。
+        self._failed_pages: set[str] = set()
         self._chrome_visible = True
         self._updating_volume_combo = False
         # 进全屏之前是不是最大化:退出全屏时回到原样,而不是掉回默认尺寸。
@@ -1318,6 +1319,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 换了会话:旧会话的在途预取结果按令牌丢弃,这里只需清掉登记。
         self._chapter_prefetches.clear()
         self._prefetch_skipped.clear()
+        self._failed_pages.clear()
         self._progress_timer.stop()
         title = str(getattr(getattr(session, "vod", None), "vod_name", "") or "").strip()
         self.title_label.setText(title or str(getattr(session, "initial_vod_name", "") or ""))
@@ -1417,6 +1419,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_count = 0
         self._page_index = 0
         self._prefetch_skipped.clear()
+        self._failed_pages.clear()
         self._highlight_chapter()
         if item.manga_pages:
             self._show_pages(item)
@@ -1520,24 +1523,31 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self.page_view.set_status("加载中…")
             else:
                 self.page_view.set_image(image, bottom=bottom)
-            # 相邻页后台预取(下一页排最前),翻到时直接命中。
-            for offset in (1, -1, 2, 3):
+            # 相邻页后台预取:当前页之后 12 张(下一页排最前),翻到时直接命中;上一页也备着,往回翻同样不等。
+            for offset in (1, -1, *range(2, _PRELOAD_PAGE_COUNT + 1)):
                 if 0 <= index + offset < self._page_count:
                     self._request_page(index + offset, prefetch=True)
-        self._prefetch_next_chapter()
+        self._prefetch_ahead()
         self._update_controls()
         if report:
             self._schedule_progress()
 
     def _request_page(self, index: int, *, prefetch: bool = False) -> None:
-        url = self._pages[index]
+        self._request_image(self._pages[index], self._page_headers, prefetch=prefetch)
+
+    def _request_image(self, url: str, headers, *, prefetch: bool = False) -> None:
         # 已排上队/在途的等它的结果;已解码的在加载器内存里,翻到时直接命中。
         # 加载失败或被内存淘汰的页不算"请求过":再翻到时会重新请求,不会一直停在加载中。
+        # 唯独预取失败过的页不再自动重试(图床挂了时免得每次翻页都去撞一遍),真正翻到它时按前台请求重新加载。
         if self._page_loader.is_pending(url) or self._page_loader.cached_image(url) is not None:
             return
-        self._page_loader.request(0, url, self._page_headers, prefetch=prefetch)
+        if prefetch and url in self._failed_pages:
+            return
+        self._page_loader.request(0, url, headers, prefetch=prefetch)
 
     def _handle_page_loaded(self, _token: int, url: str, image: QImage | None) -> None:
+        if image is None:
+            self._failed_pages.add(url)
         if self._continuous():
             # 连读:整章的页都排在同一列里,任何一页到了都要更新高度和位图。
             self.continuous_view.page_loaded(url, image)
@@ -1594,30 +1604,50 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._save_config()
 
     def _handle_continuous_page_changed(self, index: int) -> None:
-        # 连读靠滚动阅读:视口顶到了哪一页,那一页就是当前页(进度、滑块、章末预取都跟着它走)。
+        # 连读靠滚动阅读:视口顶到了哪一页,那一页就是当前页(进度、滑块、跨章预取都跟着它走)。
         self._page_index = index
-        self._prefetch_next_chapter()
+        self._prefetch_ahead()
         self._update_controls()
         self._schedule_progress()
 
-    def _prefetch_next_chapter(self) -> None:
-        """临近章末时提前备好"下一张图片"——它属于下一章:先在后台解析下一章的图片列表,再预取它的前几页。"""
+    def _prefetch_ahead(self) -> None:
+        """备好当前页之后 12 张图里落在本章之外的部分:从下一章的开头补齐。
+
+        本章之内的那部分由阅读区自己预取(单页: _set_page;连读: MangaContinuousView)。
+        只看下一章:它也不够时就预取到它的末页为止,不去解析更后面的章——短章节的源每章都补不满,
+        链下去每读一章要多打好几次解析请求。下一章还没解析过就先在后台解析,解析完由 _handle_chapter_prefetched 接着补。
+        """
         session = self.session
         if session is None or not self._pages:
             return
+        wanted = _PRELOAD_PAGE_COUNT - (self._page_count - 1 - self._page_index)
+        if wanted <= 0:
+            return  # 本章还够 12 张
         target = self.current_index + 1
-        if not (0 <= target < len(session.playlist)):
-            return
-        if self._page_index + _PREFETCH_CHAPTER_TAIL_PAGES < self._page_count:
-            return  # 离章末还远
+        if target >= len(session.playlist):
+            return  # 已经是最后一章
         item = session.playlist[target]
-        if item.manga_pages:
-            self._prefetch_pages(item)
+        if not item.manga_pages:
+            # 图片列表到了再补;下一章解析不了(失败过、没有加载器)也就到此为止。
+            self._prefetch_chapter(target)
             return
-        if target in self._chapter_prefetches or target in self._prefetch_skipped or session.playback_loader is None:
+        for url in item.manga_pages[:wanted]:
+            self._request_image(url, item.headers, prefetch=True)
+
+    def _prefetch_chapter(self, index: int) -> None:
+        """后台解析下一章的图片列表,预取它开头的页要用。已在途、本章内解析失败过、或没有加载器时不动。"""
+        session = self.session
+        if session is None or not (0 <= index < len(session.playlist)):
             return
+        if (
+            index in self._chapter_prefetches
+            or index in self._prefetch_skipped
+            or session.playback_loader is None
+        ):
+            return
+        item = session.playlist[index]
         pending = _ChapterPrefetch(self._chapter_token)
-        self._chapter_prefetches[target] = pending
+        self._chapter_prefetches[index] = pending
 
         def run() -> None:
             try:
@@ -1626,7 +1656,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 pending.error = str(exc) or exc.__class__.__name__
             pending.done.set()
             if self._can_deliver_async_result():
-                self._signals.chapter_prefetched.emit(pending.token, target, pending.error)
+                self._signals.chapter_prefetched.emit(pending.token, index, pending.error)
 
         threading.Thread(target=run, daemon=True, name="manga-chapter-prefetch").start()
 
@@ -1636,24 +1666,22 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return  # 已被 _load_chapter 认领,或登记的已不是这一次
         del self._chapter_prefetches[index]
         session = self.session
-        if error:
-            logger.info(
-                "Manga chapter prefetch failed plugin=%s vod_id=%s error=%s",
-                getattr(session, "source_key", ""),
-                session.playlist[index].vod_id if session is not None and 0 <= index < len(session.playlist) else "",
-                error,
-            )
-            self._prefetch_skipped.add(index)  # 本章内不再反复重试;翻过去时按普通加载重新请求
+        item = None
+        if session is not None and 0 <= index < len(session.playlist):
+            item = session.playlist[index]
+        if error or item is None or not item.manga_pages:
+            if error:
+                logger.info(
+                    "Manga chapter prefetch failed plugin=%s vod_id=%s error=%s",
+                    getattr(session, "source_key", ""),
+                    getattr(item, "vod_id", ""),
+                    error,
+                )
+            # 本章内不再重试这一章(解析失败,或解析出来没有图片);翻过去时按普通加载重新请求
+            self._prefetch_skipped.add(index)
             return
-        if session is None or index != self.current_index + 1:
-            return  # 读者已经离开章末:图片列表已解析好,页等真正翻过去再取
-        self._prefetch_pages(session.playlist[index])
-
-    def _prefetch_pages(self, item) -> None:
-        headers = dict(item.headers or {})
-        for url in list(item.manga_pages)[:_PREFETCH_CHAPTER_PAGES]:
-            if not self._page_loader.is_pending(url) and self._page_loader.cached_image(url) is None:
-                self._page_loader.request(0, url, headers, prefetch=True)
+        # 图片列表到了:接着补齐当前页之后 12 张。读者已经翻走的话,按新的位置重新算。
+        self._prefetch_ahead()
 
     def _update_controls(self) -> None:
         session = self.session
