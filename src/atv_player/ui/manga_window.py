@@ -588,7 +588,8 @@ class MangaContinuousView(_ReaderSurface):
         self._loader = page_loader
         self._urls: list[str] = []
         self._headers: dict[str, str] = {}
-        self._index_of: dict[str, int] = {}
+        # 图片地址 → 这一列里用它的页(一章里同一张图可能出现多次,送达时要一起落位)。
+        self._indices_of: dict[str, list[int]] = {}
         # 每页原图的像素尺寸;None = 还没解码,高度按常见页的高宽比预留。
         self._sizes: list[tuple[int, int] | None] = []
         self._states: list[str] = []  # idle 未请求 / loading 在途 / ready 已解码 / failed 失败
@@ -638,9 +639,9 @@ class MangaContinuousView(_ReaderSurface):
         self._urls = list(urls)
         self._headers = dict(headers or {})
         count = len(self._urls)
-        self._index_of = {}
+        self._indices_of = {}
         for index, url in enumerate(self._urls):
-            self._index_of.setdefault(url, index)
+            self._indices_of.setdefault(url, []).append(index)
         self._sizes = [None] * count
         self._states = ["idle"] * count
         self._heights = [0] * count
@@ -670,7 +671,7 @@ class MangaContinuousView(_ReaderSurface):
         self._slot_layouts = []
         self._urls = []
         self._headers = {}
-        self._index_of = {}
+        self._indices_of = {}
         self._sizes = []
         self._states = []
         self._heights = []
@@ -687,16 +688,28 @@ class MangaContinuousView(_ReaderSurface):
         self._status_label.show()
 
     def page_loaded(self, url: str, image: QImage | None) -> None:
-        """加载器送回一页(不一定是当前页):换成真实高度,视口附近的顺手渲染出来。"""
-        index = self._index_of.get(url)
-        if index is None:
+        """加载器送回一页(不一定是当前页):换成真实高度,视口附近的顺手渲染出来。
+
+        送到的图只在这一刻拿得到:它可能单页就超过加载器的内存上限而没被留下,也可能随后就被预取挤掉。
+        视口附近还没画出的页直接用这张图画,不回头去加载器内存里取。
+        """
+        indices = self._indices_of.get(url)
+        if not indices:
             return
         if image is None or image.isNull():
-            self._states[index] = "failed"
+            for index in indices:
+                self._states[index] = "failed"
         else:
-            self._mark_ready(index, image)
+            for index in indices:
+                self._mark_ready(index, image)
+                if self._width > 0:
+                    self._set_slot_height(index, self._height_for(index))
             if self._width > 0:
-                self._set_slot_height(index, self._height_for(index))
+                top = self._scroll.verticalScrollBar().value()
+                height = max(1, self._viewport.height())
+                for index in indices:
+                    if index not in self._tiled and self._near_viewport(index, top, height, _CONTINUOUS_RENDER_MARGIN):
+                        self._render(index, image)
         self._render_pass()
         self._sync_notice()
 
@@ -894,7 +907,12 @@ class MangaContinuousView(_ReaderSurface):
                     self._mark_ready(index, image)
 
     def _ensure_loaded(self) -> None:
-        """当前页前 6 页到后 12 页都在加载窗口内;视口里的页按前台请求,其余作为预取。"""
+        """当前页前 6 页到后 12 页都在加载窗口内;视口里的页按前台请求,其余作为预取。
+
+        每页同时只挂一个请求:loading 的页结果迟早送得到(还在排队、在途,或已解码等主线程送达),再要一遍只是
+        多解码一次。已解码的页也不在这里重取——加载器内存装不下整个窗口时(大页、长条漫),页会互相挤掉,
+        在这里重取就是无休止地重新解码;滚到视口附近、真要画它时由 _render 放回 idle 再取。
+        """
         if self._loader is None or not self._urls:
             return
         top = self._scroll.verticalScrollBar().value()
@@ -903,18 +921,13 @@ class MangaContinuousView(_ReaderSurface):
         last = min(len(self._urls), self._current + _PRELOAD_PAGE_COUNT + 1)
         for index in range(first, last):
             url = self._urls[index]
-            state = self._states[index]
-            if state == "failed":
+            # 同一张图排在好几页上:别的页已经在要(或已经要到)就不再要
+            if any(self._states[other] != "idle" for other in self._indices_of[url]):
                 continue
-            if state == "ready":
-                if self._loader.cached_image(url) is not None:
-                    continue
-                state = "idle"  # 已解码但被内存上限淘汰了,要用时重新取
-            if self._loader.is_pending(url):
-                self._states[index] = "loading"
-                continue
-            visible = self._top(index) < bottom and self._top(index) + self._heights[index] > top
             self._states[index] = "loading"
+            if self._loader.is_pending(url):
+                continue  # 单页阅读区已经为这张图排了请求(刚切到连读):结果送达时一起落位
+            visible = self._top(index) < bottom and self._top(index) + self._heights[index] > top
             self._loader.request(0, url, self._headers, prefetch=not visible)
 
     def _on_scrolled(self) -> None:
@@ -930,6 +943,11 @@ class MangaContinuousView(_ReaderSurface):
         self._render_timer.start(0)
         self._sync_current()
 
+    def _near_viewport(self, index: int, top: int, height: int, margin: float) -> bool:
+        """这一页是否落在视口上下各 margin 屏以内。"""
+        page_top = self._top(index)
+        return page_top + self._heights[index] >= top - height * margin and page_top <= top + height * (1 + margin)
+
     def _render_pass(self) -> None:
         """视口上下各一屏以内的页渲染出位图;远于两屏的释放位图,只留高度。"""
         self._render_timer.stop()
@@ -938,27 +956,26 @@ class MangaContinuousView(_ReaderSurface):
         top = self._scroll.verticalScrollBar().value()
         height = max(1, self._viewport.height())
         for index in range(len(self._urls)):
-            page_top = self._top(index)
-            page_bottom = page_top + self._heights[index]
             if index in self._tiled:
-                if page_bottom < top - height * _CONTINUOUS_RELEASE_MARGIN or page_top > top + height * (1 + _CONTINUOUS_RELEASE_MARGIN):
+                if not self._near_viewport(index, top, height, _CONTINUOUS_RELEASE_MARGIN):
                     self._release(index)
                 continue
-            if page_bottom >= top - height * _CONTINUOUS_RENDER_MARGIN and page_top <= top + height * (1 + _CONTINUOUS_RENDER_MARGIN):
+            if self._near_viewport(index, top, height, _CONTINUOUS_RENDER_MARGIN):
                 self._render(index)
         self._ensure_loaded()
         # 连续变更槽位高度后要求滚动视口完整重绘,避免 Qt 滚动区域复用旧的黑色 backing-store 区域。
         self._content.update()
         self._viewport.update()
 
-    def _render(self, index: int) -> None:
+    def _render(self, index: int, image: QImage | None = None) -> None:
         if self._loader is None:
             return
-        image = self._loader.cached_image(self._urls[index])
-        if image is None or image.isNull():
-            if self._states[index] == "ready":
-                self._states[index] = "idle"  # 被内存上限淘汰了,交给加载窗口重新取
-            return
+        if image is None:
+            image = self._loader.cached_image(self._urls[index])
+            if image is None or image.isNull():
+                if self._states[index] == "ready":
+                    self._states[index] = "idle"  # 被内存上限淘汰了,交给加载窗口重新取
+                return
         size = self._sizes[index]
         page_width = _capped_width(size[0], size[1], self._page_width(index)) if size else self._width
         tiles = [_tile_label(scaled) for scaled in _scaled_tiles(image, page_width)]

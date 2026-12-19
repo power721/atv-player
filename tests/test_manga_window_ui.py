@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import threading
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 from PySide6.QtCore import QBuffer, QEvent, QObject, QPoint, QPointF, Qt, Signal
@@ -68,6 +69,11 @@ class FakePageLoader(QObject):
 
     def cached_image(self, image_url: str):
         return self.images.get(image_url)
+
+    def finish(self, image_url: str, image: QImage) -> None:
+        """工作线程解码完离队了,结果却还在主线程队列里没送达。"""
+        self.pending.discard(image_url)
+        self.images[image_url] = image
 
     def deliver(self, image_url: str, image: QImage | None) -> None:
         self.pending.discard(image_url)
@@ -1984,6 +1990,146 @@ def test_manga_window_lookahead_crosses_chapters_without_duplicate_downloads(qtb
     qtbot.wait(200)
     assert get.calls == [first, second, third, *following]
     qtbot.waitUntil(lambda: window.page_view._image is loader.cached_image(second), timeout=3000)
+
+
+# ── 连读:预取窗口装不进加载器内存 ──────────────────────────────────────────
+
+
+class CountingPageLoader(MangaPageLoader):
+    """真实加载器,只多记一笔一共解码了几次(每次请求对应一次,内存或磁盘命中也算)。"""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.loads = 0
+
+    def load(self, image_url, headers=None):
+        self.loads += 1
+        return super().load(image_url, headers)
+
+
+def open_continuous_window(qtbot, loader, session: PlayerSession):
+    window = MangaWindow(
+        RecordingController(),
+        AppConfig(manga_reading_layout=manga_window_module._MODE_CONTINUOUS),
+        None,
+        page_loader=loader,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.open_session(session)
+    qtbot.waitUntil(lambda: window.continuous_view._width > 0, timeout=3000)
+    return window, window.continuous_view
+
+
+def test_continuous_reading_does_not_request_a_page_again_while_its_result_awaits_delivery(qtbot) -> None:
+    loader = FakePageLoader()
+    pages = pages_of("c1", 8)
+    _window, view = open_continuous_window(qtbot, loader, make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=8))
+
+    loader.finish(pages[1], make_image(40, 58))  # 已解码离队,结果还没送达
+    loader.deliver(pages[2], make_image(40, 58))  # 另一页先到:这一轮不能因为第 2 页"不在途"就再要一遍
+
+    assert loader.requests == pages
+    loader.deliver(pages[1], make_image(40, 58))
+    assert view._states[1] == "ready"
+
+
+class PageRelay(QObject):
+    """与阅读窗口同口径的接线:3 个参数的 QObject 槽,工作线程发出的结果排队送到主线程。"""
+
+    def __init__(self, view: MangaContinuousView) -> None:
+        super().__init__()
+        self._view = view
+
+    def loaded(self, _token: int, url: str, image: QImage | None) -> None:
+        self._view.page_loaded(url, image)
+
+
+def show_continuous_view(qtbot, loader, urls: list[str]) -> MangaContinuousView:
+    """单独的连读阅读区:视口宽度在排页之前就定下来,之后不再重排,解码次数才数得准。"""
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+    qtbot.waitUntil(lambda: view._scroll.viewport().width() > 0, timeout=3000)
+    view.page_relay = PageRelay(view)
+    loader.loaded.connect(view.page_relay.loaded)
+    view.set_pages(urls)
+    return view
+
+
+def pump_until(done, *, timeout_ms: int = 5000) -> None:
+    """一段一段地送主线程事件队列,直到 done() 为真。
+
+    不用 qtbot.waitUntil:它靠 Qt 定时器判超时,而被测的缺陷恰恰是把事件队列刷爆、让定时器饿死,
+    那样一旦回归,用例只会跟着挂死而不是失败。
+    """
+    deadline = monotonic() + timeout_ms / 1000
+    while not done():
+        QApplication.sendPostedEvents()  # 只送此刻已排队的,处理中新排进来的留到下一轮
+        assert monotonic() < deadline, "页状态迟迟没有稳定下来"
+        sleep(0.002)
+
+
+def test_continuous_reading_settles_when_the_lookahead_outgrows_loader_memory(qtbot, tmp_path) -> None:
+    """向前 12 页的预取窗口解码后超过加载器内存上限(原图 2000×2857 的页一章就这样):页会互相挤掉,
+    不能因此无休止地重新解码——那会把阅读窗口卡死。"""
+    pages = pages_of("c1", 20)
+    get = FakeGet({url: _png_bytes(60, 87) for url in pages})  # 高宽比同未解码页的占位高度:页到了也不重排
+    loader = CountingPageLoader(
+        cache_dir=tmp_path / "manga",
+        get=get,
+        proxy_decider=None,
+        max_workers=2,
+        memory_limit_bytes=4 * make_image(60, 87).sizeInBytes(),  # 只留得下 4 页
+    )
+    view = show_continuous_view(qtbot, loader, pages)
+
+    lookahead = pages[:13]  # 当前页之后 12 张
+
+    def settled() -> bool:
+        assert loader.loads <= len(lookahead), f"页在被反复重新解码:已 {loader.loads} 次"  # 原实现在这里失败
+        return all(view._states[index] == "ready" for index in range(len(lookahead)))
+
+    pump_until(settled)
+    qtbot.wait(400)
+    assert loader.loads == len(lookahead)  # 每页解码一次,然后安静下来
+    assert sorted(url for url, _kwargs in get.calls) == sorted(lookahead)
+    assert 0 in view._tiled and view._notice.isHidden()
+
+
+def test_continuous_reading_shows_a_page_too_big_for_loader_memory_without_decoding_it_again(qtbot, tmp_path) -> None:
+    """单页就超过加载器内存上限(超长条漫):加载器留不住它,但送到的这一次必须画出来,且不再重新解码。"""
+    pages = pages_of("c1", 4)
+    get = FakeGet({url: _png_bytes(60, 87) for url in pages})
+    loader = CountingPageLoader(cache_dir=tmp_path / "manga", get=get, proxy_decider=None, max_workers=1, memory_limit_bytes=1024)
+    view = show_continuous_view(qtbot, loader, pages)
+
+    def settled() -> bool:
+        assert loader.loads <= len(pages), f"页在被反复重新解码:已 {loader.loads} 次"  # 原实现在这里失败
+        return all(state == "ready" for state in view._states)
+
+    pump_until(settled)
+    qtbot.wait(400)
+    assert loader.loads == len(pages)
+    assert 0 in view._tiled and view._notice.isHidden()
+    assert loader.cached_image(pages[0]) is None  # 加载器确实没留下它
+
+
+def test_continuous_reading_places_every_page_that_shares_an_image(qtbot) -> None:
+    loader = FakePageLoader()
+    first, _second, _third = pages_of("c1", 3)
+    shared = "https://img.example/c1-shared.jpg"
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
+    session.playlist[0].manga_pages = [first, shared, shared]
+    _window, view = open_continuous_window(qtbot, loader, session)
+
+    loader.deliver(shared, make_image(40, 58))
+    assert view._states[1:] == ["ready", "ready"]
+    assert [view._sizes[index] for index in (1, 2)] == [(40, 58), (40, 58)]
+
+    loader.deliver(first, make_image(40, 58))
+    assert loader.requests.count(shared) == 1  # 第 3 页不因为"没等到自己的结果"再要一遍
 
 
 def test_prune_manga_page_cache_removes_least_recently_used_first(tmp_path) -> None:
