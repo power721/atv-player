@@ -14,7 +14,9 @@ from time import monotonic
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QActionGroup,
     QCloseEvent,
+    QContextMenuEvent,
     QImage,
     QKeySequence,
     QMouseEvent,
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -108,6 +111,14 @@ _CONTINUOUS_SCROLL_SETTLE_SECONDS = 0.6
 # 连读:图片解码前按这个高宽比预留高度(常见漫画页约 1.4),解码后换成真实高度。
 _UNKNOWN_PAGE_ASPECT = 1.45
 _FIT_WINDOW_MARGIN = 0.95
+# 翻一屏(空格/Backspace/点击分区/翻页按钮)滚过视口高度的这么多:留一点重叠,
+# 免得对白框正好切在两屏之间。方向键不翻屏,直接跳整张。
+_SCREEN_SCROLL_RATIO = 0.9
+# 拖动页码滑块时,停顿这么久才真正翻页(松手立即生效)。
+_SLIDER_APPLY_DELAY_MS = 120
+# 顶部浮层(页码、提示)的停留时长;隐藏界面后的"怎么恢复"提示多留一会儿。
+_POSITION_TOAST_SECONDS = 1.5
+_CHROME_HIDDEN_HINT_SECONDS = 3.0
 
 
 def _reader_qss() -> str:
@@ -198,7 +209,7 @@ def _tile_label(image: QImage) -> QLabel:
 
 
 class _ReaderSurface(QWidget):
-    """阅读区的公共外壳:滚动容器、居中的状态行、压在内容底部的提示条、点击分区、滚到头翻页、缩放。
+    """阅读区的公共外壳:滚动容器、居中的状态行、压在内容底部的提示条、点击分区、拖动滚动、滚到头翻页、缩放。
 
     内容怎么排由子类决定:单页阅读(MangaPageView)或连读(MangaContinuousView)。
     """
@@ -206,6 +217,7 @@ class _ReaderSurface(QWidget):
     page_turn_requested = Signal(int)  # -1 上一页,+1 下一页
     chrome_toggle_requested = Signal()
     retry_requested = Signal()
+    context_menu_requested = Signal(QPoint)  # 全局坐标
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -219,6 +231,7 @@ class _ReaderSurface(QWidget):
         self._last_wheel_turn_at = 0.0
         self._last_wheel_at = 0.0
         self._press_pos: QPoint | None = None
+        self._drag_last_pos: QPoint | None = None  # 拖动中的上一帧位置;None = 还没开始拖动
 
         self._scroll = QScrollArea(self)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -306,22 +319,66 @@ class _ReaderSurface(QWidget):
             if event_type == QEvent.Type.Resize:
                 self._relayout_timer.start()
                 self._place_notice()
+            elif isinstance(event, QContextMenuEvent):
+                self.context_menu_requested.emit(event.globalPos())
+                return True
             elif isinstance(event, QWheelEvent) and self._handle_edge_wheel(event):
                 return True
             elif isinstance(event, QMouseEvent):
-                if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                if event_type == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                     self._press_pos = event.position().toPoint()
+                    self._drag_last_pos = None
+                elif event_type == QEvent.Type.MouseMove:
+                    self._handle_drag(event)
                 elif (
-                    event.type() == QEvent.Type.MouseButtonRelease
+                    event_type == QEvent.Type.MouseButtonRelease
                     and event.button() == Qt.MouseButton.LeftButton
                     and self._press_pos is not None
                 ):
                     pressed = self._press_pos
                     self._press_pos = None
+                    dragging = self._drag_last_pos is not None
+                    self._drag_last_pos = None
+                    if dragging:
+                        self._viewport.unsetCursor()
                     released = event.position().toPoint()
-                    if (released - pressed).manhattanLength() <= _TAP_DRAG_TOLERANCE:
+                    # 拖动过就不算点击;容差以内的抖动仍按点击分区处理。
+                    if not dragging and (released - pressed).manhattanLength() <= _TAP_DRAG_TOLERANCE:
                         self._handle_tap(released)
         return super().eventFilter(watched, event)
+
+    def _handle_drag(self, event: QMouseEvent) -> None:
+        """按住左键拖动:画面跟着鼠标走。移出点击容差才算拖动(放大后平移、连读里拖着读)。"""
+        if self._press_pos is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        position = event.position().toPoint()
+        if self._drag_last_pos is None:
+            if (position - self._press_pos).manhattanLength() <= _TAP_DRAG_TOLERANCE:
+                return  # 还在点击容差以内
+            if self._scroll.verticalScrollBar().maximum() <= 0 and self._scroll.horizontalScrollBar().maximum() <= 0:
+                return  # 整页可见,拖不动
+            self._drag_last_pos = self._press_pos
+            self._edge_state = None
+            self._viewport.setCursor(Qt.CursorShape.ClosedHandCursor)
+        delta = position - self._drag_last_pos
+        self._drag_last_pos = position
+        # 鼠标往右下移,内容就跟着往右下移:滚动条往回退。
+        horizontal = self._scroll.horizontalScrollBar()
+        if horizontal.maximum() > 0:
+            horizontal.setValue(max(0, horizontal.value() - delta.x()))
+        vertical = self._scroll.verticalScrollBar()
+        if vertical.maximum() > 0:
+            vertical.setValue(max(0, vertical.value() - delta.y()))
+
+    def screen_scroll_target(self, direction: int) -> int | None:
+        """在这一页/这一列里再滚一屏要到的位置。整页可见、或已经到了这一头时返回 None,由宿主翻页。"""
+        scrollbar = self._scroll.verticalScrollBar()
+        if scrollbar.maximum() <= 0:
+            return None
+        step = max(1, round(self._viewport.height() * _SCREEN_SCROLL_RATIO))
+        value = scrollbar.value()
+        target = min(value + step, scrollbar.maximum()) if direction > 0 else max(0, value - step)
+        return None if target == value else target
 
     def _handle_edge_wheel(self, event: QWheelEvent) -> bool:
         """滚轮翻页。返回 True 表示事件已消费。
@@ -437,6 +494,18 @@ class MangaPageView(_ReaderSurface):
         self._notice.hide()
         self._content.setMinimumSize(0, 0)
         self._status_label.show()
+
+    def scroll_by_screen(self, direction: int) -> bool:
+        """长页里再滚一屏。返回 True 表示滚了;整页可见、或已经滚到这一头时返回 False,由宿主翻页。"""
+        if not self._notice.isHidden():
+            # 目标页还没到(或加载失败),屏幕上留着的是上一页:不滚它,交给宿主继续翻页。
+            return False
+        target = self.screen_scroll_target(direction)
+        if target is None:
+            return False
+        self._edge_state = None
+        self._scroll.verticalScrollBar().setValue(target)
+        return True
 
     def relayout(self) -> None:
         self._relayout_timer.stop()
@@ -628,10 +697,13 @@ class MangaContinuousView(_ReaderSurface):
         self._render_pass()
         self._sync_notice()
 
-    def retry(self, index: int) -> None:
-        if 0 <= index < len(self._urls):
-            self._states[index] = "idle"
-            self.scroll_to_page(index)
+    def retry_failed(self) -> None:
+        """点击重试:失败过的页全部重新排队。失败的那张不一定在视口顶,不能只重置"当前页"。"""
+        for index, state in enumerate(self._states):
+            if state == "failed":
+                self._states[index] = "idle"
+        self._render_pass()
+        self._sync_notice()
 
     # ── 翻页与定位 ────────────────────────────────────────────────────────
 
@@ -677,6 +749,21 @@ class MangaContinuousView(_ReaderSurface):
             if self._current <= 0:
                 return False
             self.scroll_to_page(self._current - 1, bottom=True)
+        return True
+
+    def scroll_by_screen(self, direction: int) -> bool:
+        """整列里再滚一屏(空格/Backspace/点击分区/翻页按钮)。已到章首或章末返回 False,由宿主跨章。"""
+        target = self.screen_scroll_target(direction)
+        if target is None:
+            return False
+        # 明确的翻屏:之前为异步图片尺寸变化排队的补偿和强制落点都不再适用,之后的排版变化以这里为基准。
+        self._edge_state = None
+        self._landing = (self._current, False)
+        self._pin = None
+        self._pending_shift = 0
+        self._set_scroll_value(target)
+        self._render_pass()
+        self._sync_notice()
         return True
 
     # ── 排版 ──────────────────────────────────────────────────────────────
@@ -930,6 +1017,8 @@ class MangaContinuousView(_ReaderSurface):
             if y < top:
                 return index
         return len(self._heights) - 1
+
+
 class _MangaWindowSignals(QObject):
     chapter_loaded = Signal(int, int, str)  # 加载令牌, 章节下标, 错误信息(空=成功)
     chapter_prefetched = Signal(int, int, str)  # 发起时的章节令牌, 被预取的章节下标, 错误信息(空=成功)
@@ -982,6 +1071,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 本章内加载失败过的图片:不再作为预取自动重试,换章后清空。
         self._failed_pages: set[str] = set()
         self._chrome_visible = True
+        self._context_menu: QMenu | None = None  # 打开中的右键菜单(Esc 留给它自己关)
         self._updating_volume_combo = False
         # 进全屏之前是不是最大化:退出全屏时回到原样,而不是掉回默认尺寸。
         self._maximized_before_fullscreen = False
@@ -1033,25 +1123,36 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             view.page_turn_requested.connect(self._turn_page)
             view.chrome_toggle_requested.connect(self.toggle_chrome)
             view.retry_requested.connect(self._retry_current_page)
+            view.context_menu_requested.connect(self._show_context_menu)
         self.continuous_view.current_page_changed.connect(self._handle_continuous_page_changed)
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.page_view)
         self.view_stack.addWidget(self.continuous_view)
+        # 顶部浮层:界面隐藏/全屏时翻页报一下「章节 · 页码」,也用于书首书末等提示。
+        # 对鼠标透明,不挡下面的点击分区。
+        self.position_toast = QLabel("", self.view_stack)
+        self.position_toast.setObjectName("mangaPositionToast")
+        self.position_toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.position_toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.position_toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self.position_toast.hide)
 
         self.bottom_bar = QWidget()
         self.bottom_bar.setObjectName("mangaBottomBar")
         self.prev_chapter_button = QPushButton("上一章")
         self.prev_page_button = QPushButton("上一页")
-        self.prev_chapter_button.setToolTip("上一章 (Ctrl+←)")
-        self.prev_page_button.setToolTip("上一页 (← / PageUp / Backspace)")
+        self.prev_chapter_button.setToolTip("上一章 (Ctrl+← / PageUp)")
+        self.prev_page_button.setToolTip("上一页 (Backspace):长页或连读时先翻一屏,到头才翻页;← 直接跳上一张")
         self.page_slider = QSlider(Qt.Orientation.Horizontal)
         self.page_slider.setPageStep(1)
         self.page_slider.setToolTip("拖动定位到本章页面")
         self.page_label = QLabel("— / —")
         self.next_page_button = QPushButton("下一页")
         self.next_chapter_button = QPushButton("下一章")
-        self.next_page_button.setToolTip("下一页 (→ / PageDown / Space)")
-        self.next_chapter_button.setToolTip("下一章 (Ctrl+→)")
+        self.next_page_button.setToolTip("下一页 (Space):长页或连读时先翻一屏,到头才翻页;→ 直接跳下一张")
+        self.next_chapter_button.setToolTip("下一章 (Ctrl+→ / PageDown)")
         self.layout_combo = QComboBox()
         self.layout_combo.setToolTip("阅读布局:单页翻页或整章连读")
         self.layout_combo.setMaximumWidth(86)
@@ -1092,6 +1193,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.next_page_button.clicked.connect(lambda: self._turn_page(1))
         self.next_chapter_button.clicked.connect(lambda: self._turn_chapter(1))
         self.page_slider.valueChanged.connect(self._on_page_slider_changed)
+        self.page_slider.sliderReleased.connect(self._apply_slider_page)
+        # 拖动滑块时经过的页不逐页翻:松手(或停顿这么久)后才真正跳到落点。
+        self._slider_apply_timer = QTimer(self)
+        self._slider_apply_timer.setSingleShot(True)
+        self._slider_apply_timer.setInterval(_SLIDER_APPLY_DELAY_MS)
+        self._slider_apply_timer.timeout.connect(self._apply_slider_page)
         self.layout_combo.currentIndexChanged.connect(lambda _index: self._apply_reading_layout())
         self.scale_combo.currentIndexChanged.connect(lambda _index: self._apply_scale_mode())
         self.zoom_out_button.clicked.connect(self._change_zoom(self.page_view.zoom_out))
@@ -1202,22 +1309,25 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _install_shortcuts(self) -> None:
         # 窗口级快捷键优先于控件:按钮/滑块已设 NoFocus,方向键与空格恒为翻页。
+        # 方向键直接跳到上/下一张;空格、Backspace 是阅读流按键,长页或连读时先翻一屏;PageUp/Down 换章。
+        # 键名写 "PgUp"/"PgDown":"PageUp"/"PageDown" 不是合法键名,会被静默解析成未知键,快捷键永远不触发。
         bindings = (
-            ("Left", lambda: self._turn_page(-1)),
-            ("PageUp", lambda: self._turn_page(-1)),
+            ("Left", lambda: self._jump_page(-1)),
+            ("PgUp", lambda: self._step_chapter(-1)),
             ("Backspace", lambda: self._turn_page(-1)),
-            ("Right", lambda: self._turn_page(1)),
-            ("PageDown", lambda: self._turn_page(1)),
+            ("Right", lambda: self._jump_page(1)),
+            ("PgDown", lambda: self._step_chapter(1)),
             ("Space", lambda: self._turn_page(1)),
             ("Home", lambda: self._turn_page_to(0)),
             ("End", lambda: self._turn_page_to(self._page_count - 1)),
-            ("Ctrl+Left", lambda: self._turn_chapter(-1)),
-            ("Ctrl+Right", lambda: self._turn_chapter(1)),
+            ("Ctrl+Left", lambda: self._step_chapter(-1)),
+            ("Ctrl+Right", lambda: self._step_chapter(1)),
             ("+", self._change_zoom(self.page_view.zoom_in)),
             ("=", self._change_zoom(self.page_view.zoom_in)),
             ("-", self._change_zoom(self.page_view.zoom_out)),
             ("_", self._change_zoom(self.page_view.zoom_out)),
             ("0", self._change_zoom(self.page_view.reset_zoom)),
+            ("H", self.toggle_chrome),
             ("F11", self.toggle_fullscreen),
             ("Esc", self._handle_escape),
         )
@@ -1266,6 +1376,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             f"QComboBox {{ color: {player_tokens.player_text_on_dark}; background: transparent; }}\n"
             f"{control_qss}\n"
             f"{build_slider_qss(player_tokens)}"
+        )
+        # 顶部浮层与播放窗口的跳过横幅同一套外观。
+        self.position_toast.setStyleSheet(
+            f"QLabel#mangaPositionToast {{ background-color: {player_tokens.player_overlay_bg};"
+            f" border: 1px solid {player_tokens.player_button_border}; border-radius: 16px;"
+            f" color: {player_tokens.player_text_on_dark}; font-size: 14px; padding: 6px 16px; }}"
         )
         control_combo_qss = build_combobox_qss(
             tokens,
@@ -1463,10 +1579,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         item = session.playlist[index]
         if error:
             logger.info("Manga chapter load failed plugin=%s vod_id=%s error=%s", session.source_key, item.vod_id, error)
-            self._active_view().set_status(f"章节加载失败: {error}", failed=True)
+            self._active_view().set_status(f"章节加载失败: {error}(点击重试)", failed=True)
             return
         if not item.manga_pages:
-            self._active_view().set_status("该章节没有返回漫画图片", failed=True)
+            self._active_view().set_status("该章节没有返回漫画图片(点击重试)", failed=True)
             return
         self._show_pages(item)
 
@@ -1481,10 +1597,21 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.continuous_view.set_pages(self._pages, self._page_headers, start=page, at_end=at_end)
         self._set_page(page, report=False, bottom=at_end)
         self._report_progress()
+        self._announce_position()
 
     # ── 翻页 ──────────────────────────────────────────────────────────────
 
     def _turn_page(self, direction: int) -> None:
+        """阅读流(空格/Backspace/点击分区/翻页按钮):先翻一屏,到页底或章底才跳到上/下一张。"""
+        if not self._pages:
+            return
+        if self._active_view().scroll_by_screen(direction):
+            self._announce_position()
+            return  # 这一页/这一列里还有没看到的一屏,不跳过内容
+        self._jump_page(direction)
+
+    def _jump_page(self, direction: int) -> None:
+        """直接跳到上/下一张(方向键、滚轮在页边缘继续滚)。已在全书首尾时提示一下。"""
         if not self._pages:
             return
         if self._continuous() and self.continuous_view.step_page(direction):
@@ -1493,24 +1620,45 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if 0 <= target < self._page_count:
             self._set_page(target, bottom=direction < 0)
         elif direction > 0:
-            self._turn_chapter(1)
+            if not self._turn_chapter(1):
+                self._show_position_toast("已经是最后一页")
         elif self.current_index > 0:
             # 往回翻越过章首:接在上一章的末页,而不是把读者丢回上一章开头。
             self._load_chapter(self.current_index - 1, _LAST_PAGE)
+        else:
+            self._show_position_toast("已经是第一页")
 
     def _turn_page_to(self, index: int) -> None:
         if self._pages:
             self._set_page(index)
 
-    def _turn_chapter(self, direction: int) -> None:
+    def _turn_chapter(self, direction: int) -> bool:
+        """上一章/下一章。已在首章或末章(或还没有会话)时返回 False。"""
         session = self.session
         if session is None:
-            return
+            return False
         target = self.current_index + (1 if direction > 0 else -1)
-        if 0 <= target < len(session.playlist):
-            self._load_chapter(target, 0)
+        if not 0 <= target < len(session.playlist):
+            return False
+        self._load_chapter(target, 0)
+        return True
+
+    def _step_chapter(self, direction: int) -> None:
+        """快捷键入口:翻页按钮在首尾本来是禁用的,按快捷键到了头要提示一下。"""
+        if self.session is not None and not self._turn_chapter(direction):
+            self._show_position_toast("已经是最后一章" if direction > 0 else "已经是第一章")
 
     def _on_page_slider_changed(self, value: int) -> None:
+        if not self._pages:
+            return
+        # 拖动过程中只更新页码文字;松手或停顿后才真正翻页(_apply_slider_page)。
+        # 否则经过的每一页都会请求一遍,落点那一页要排在它们后面才轮得到。
+        self.page_label.setText(f"{value + 1} / {self._page_count}")
+        self._slider_apply_timer.start()
+
+    def _apply_slider_page(self) -> None:
+        self._slider_apply_timer.stop()
+        value = self.page_slider.value()
         if self._pages and value != self._page_index:
             self._set_page(value)
 
@@ -1518,6 +1666,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if not self._pages:
             return
         index = min(max(0, int(index)), self._page_count - 1)
+        moved = index != self._page_index
         self._page_index = index
         # 这一页显示时停在哪头(往回翻落在末尾);图还没到时记着,等图到了再按它落位。
         self._anchor_bottom = bottom
@@ -1540,6 +1689,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                     self._request_page(index + offset, prefetch=True)
         self._prefetch_ahead()
         self._update_controls()
+        if moved:
+            self._announce_position()
         if report:
             self._schedule_progress()
 
@@ -1571,9 +1722,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.page_view.set_image(image, bottom=self._anchor_bottom)
 
     def _retry_current_page(self) -> None:
-        if self._pages:
-            if self._continuous():
-                self.continuous_view.retry(self._page_index)
+        if not self._pages:
+            # 章节本身没加载出来(解析失败/没有图片):点一下重新加载这一章,仍落到原来要读的页。
+            if self.session is not None and 0 <= self.current_index < len(self.session.playlist):
+                self._load_chapter(self.current_index, self._pending_page)
+            return
+        if self._continuous():
+            self.continuous_view.retry_failed()
+        else:
             self._set_page(self._page_index, report=False)
 
     def _continuous(self) -> bool:
@@ -1698,11 +1854,15 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         session = self.session
         chapter_count = len(session.playlist) if session is not None else 0
         has_pages = self._page_count > 0
-        self.page_label.setText(f"{self._page_index + 1} / {self._page_count}" if has_pages else "— / —")
+        # 滑块正被拖着时不去动它(也不改页码文字):免得把手被拉回、拖动中预览的页码被盖掉。
+        slider_held = self.page_slider.isSliderDown()
+        shown_page = self.page_slider.value() if slider_held else self._page_index
+        self.page_label.setText(f"{shown_page + 1} / {self._page_count}" if has_pages else "— / —")
         self.page_slider.blockSignals(True)
         try:
             self.page_slider.setRange(0, max(0, self._page_count - 1))
-            self.page_slider.setValue(self._page_index)
+            if not slider_held:
+                self.page_slider.setValue(self._page_index)
             self.page_slider.setEnabled(has_pages)
         finally:
             self.page_slider.blockSignals(False)
@@ -1739,6 +1899,52 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
         return run
 
+    # ── 右键菜单 ──────────────────────────────────────────────────────────
+
+    def _show_context_menu(self, global_pos: QPoint) -> None:
+        # exec 是嵌套事件循环:期间窗口快捷键仍然生效,Esc 要留给菜单自己(_handle_escape 认 _context_menu)。
+        menu = self._build_context_menu()
+        self._context_menu = menu
+        menu.exec(global_pos)
+        if self._context_menu is menu:
+            self._context_menu = None
+        menu.deleteLater()
+
+    def _build_context_menu(self) -> QMenu:
+        """阅读区右键菜单,写法与播放窗口一致。选项都镜像到现有控件,切换与持久化不另写一套。"""
+        menu = QMenu(self)
+        menu.addMenu(self._build_choice_menu("阅读布局", menu, self.layout_combo))
+        menu.addMenu(self._build_choice_menu("图片缩放", menu, self.scale_combo))
+        menu.addSeparator()
+        menu.addAction("放大 (+)", self.zoom_in_button.click)
+        menu.addAction("缩小 (-)", self.zoom_out_button.click)
+        menu.addAction("恢复缩放 (0)", self._change_zoom(self.page_view.reset_zoom))
+        menu.addSeparator()
+        hide_action = menu.addAction("隐藏界面 (H)")
+        hide_action.setCheckable(True)
+        hide_action.setChecked(not self._chrome_visible)
+        hide_action.triggered.connect(self.toggle_chrome)
+        fullscreen_action = menu.addAction("全屏 (F11)")
+        fullscreen_action.setCheckable(True)
+        fullscreen_action.setChecked(self.isFullScreen())
+        fullscreen_action.triggered.connect(self.toggle_fullscreen)
+        menu.addSeparator()
+        menu.addAction("返回主窗口 (Esc)", self._return_to_main)
+        return menu
+
+    def _build_choice_menu(self, title: str, parent: QMenu, combo: QComboBox) -> QMenu:
+        """把一个下拉框镜像成独占的子菜单:选中项走下拉框自己的信号。"""
+        submenu = QMenu(title, parent)
+        group = QActionGroup(submenu)
+        group.setExclusive(True)
+        for index in range(combo.count()):
+            action = submenu.addAction(combo.itemText(index))
+            action.setCheckable(True)
+            action.setChecked(index == combo.currentIndex())
+            action.triggered.connect(lambda _checked=False, index=index: combo.setCurrentIndex(index))
+            group.addAction(action)
+        return submenu
+
     # ── 界面显隐 ──────────────────────────────────────────────────────────
 
     def toggle_chrome(self) -> None:
@@ -1749,6 +1955,51 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.sidebar.setVisible(visible)
         self.bottom_bar.setVisible(visible)
         self.set_title_bar_visible(visible)
+        if visible:
+            self._toast_timer.stop()
+            self.position_toast.hide()
+        else:
+            # 隐藏后界面上没有可见的回去入口:提示一次怎么恢复。
+            self._show_position_toast("已隐藏界面:右键或按 H 恢复", seconds=_CHROME_HIDDEN_HINT_SECONDS)
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt 虚函数命名
+        # 隐藏界面、进出全屏时窗口尺寸不变,但阅读区变高变矮:浮层要跟着重新定位。
+        # 基类一创建窗口就开始给子控件装这个过滤器,那时阅读区可能还没建出来。
+        if watched is getattr(self, "view_stack", None) and event.type() == QEvent.Type.Resize:
+            self._position_toast()
+        return super().eventFilter(watched, event)
+
+    # ── 顶部浮层 ──────────────────────────────────────────────────────────
+
+    def _show_position_toast(self, text: str, *, seconds: float = _POSITION_TOAST_SECONDS) -> None:
+        self.position_toast.setText(text)
+        self._position_toast()
+        self.position_toast.show()
+        self.position_toast.raise_()
+        self._toast_timer.start(round(seconds * 1000))
+
+    def _position_toast(self) -> None:
+        """阅读区顶部居中(与播放窗口的互动视频提示条同一位置),避开底部常驻的加载/失败提示条。"""
+        area = self.view_stack.rect()
+        if area.width() <= 0 or area.height() <= 0:
+            return
+        size = self.position_toast.sizeHint()
+        self.position_toast.setGeometry(
+            max(0, (area.width() - size.width()) // 2),
+            max(12, area.height() // 15),
+            size.width(),
+            size.height(),
+        )
+
+    def _announce_position(self) -> None:
+        """界面隐藏/全屏时翻页、换章后报一下「章节 · 页码」;界面可见时标题栏和底栏本来就有。"""
+        session = self.session
+        if self._chrome_visible or not self._pages or session is None:
+            return
+        if not 0 <= self.current_index < len(session.playlist):
+            return
+        chapter = playlist_item_display_title(session.playlist[self.current_index], "original")
+        self._show_position_toast(f"{chapter} · {self._page_index + 1} / {self._page_count}")
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
@@ -1767,6 +2018,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._set_chrome_visible(True)
 
     def _handle_escape(self) -> None:
+        if self._context_menu is not None:
+            return  # 右键菜单开着:Esc 留给菜单自己关,不能一路退到主窗口
         if self.isFullScreen():
             self._exit_fullscreen()
             return

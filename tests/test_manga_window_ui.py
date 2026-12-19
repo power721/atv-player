@@ -4,10 +4,10 @@ import os
 import threading
 from types import SimpleNamespace
 
-from PySide6.QtCore import QBuffer, QObject, QPoint, QPointF, Qt, Signal
-from PySide6.QtGui import QImage, QWheelEvent
+from PySide6.QtCore import QBuffer, QEvent, QObject, QPoint, QPointF, Qt, Signal
+from PySide6.QtGui import QContextMenuEvent, QImage, QMouseEvent, QShortcut, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QMenu
 
 import atv_player.ui.manga_window as manga_window_module
 from atv_player.controllers.player_controller import PlayerController, PlayerSession
@@ -344,6 +344,59 @@ def test_manga_window_retries_failed_page_on_tap(qtbot) -> None:
     assert window.page_view._image is not None
 
 
+def test_manga_window_tap_retries_a_failed_chapter_load(qtbot) -> None:
+    release = threading.Event()
+    calls: list[str] = []
+
+    def flaky_loader(session_or_item, item=None) -> None:
+        target = item if item is not None else session_or_item
+        calls.append(target.vod_id)
+        if len(calls) == 1:
+            raise ValueError("上游 404")
+        assert release.wait(timeout=5), "retry was never released"
+        target.manga_pages = pages_of(target.vod_id)
+
+    window, _loader, _controller = open_window(qtbot, make_session(playback_loader=flaky_loader))
+    qtbot.waitUntil(lambda: "章节加载失败" in status_text(window), timeout=3000)
+    assert "点击重试" in status_text(window)
+
+    QTest.mouseClick(window.page_view._viewport, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+
+    qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)  # 点一下就重新加载这一章
+    assert status_text(window) == "正在加载章节…"
+    QTest.mouseClick(window.page_view._viewport, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
+    qtbot.wait(100)
+    assert len(calls) == 2  # 加载中再点不会重复请求
+    release.set()
+    qtbot.waitUntil(lambda: window._page_count == 2, timeout=3000)
+    assert window.page_label.text() == "1 / 2"
+
+
+def test_continuous_tap_retry_reloads_a_failed_page_below_the_viewport_top(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
+    window, loader, _controller = open_window(qtbot, session)
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    view = window.continuous_view
+    first, second, third = pages_of("c1", 3)
+    qtbot.waitUntil(lambda: set(pages_of("c1", 3)) <= set(loader.requests), timeout=3000)
+    # 矮页:第 2 张的上沿露在视口底部,与第 1 张同屏;它加载失败时"当前页"仍是第 1 张
+    loader.deliver(first, make_image(400, 300))
+    loader.deliver(second, None)
+    loader.deliver(third, make_image(400, 300))
+    qtbot.waitUntil(lambda: view._notice.isHidden() is False, timeout=3000)
+    assert (view.current_page, view._notice.text()) == (0, "图片加载失败,点击重试")
+    top = view._scroll.verticalScrollBar().value()
+
+    QTest.mouseClick(view._viewport, Qt.MouseButton.LeftButton, pos=QPoint(30, 30))
+
+    assert loader.requests.count(second) == 2  # 重新排队的是失败的那张,不只是"当前页"
+    assert loader.prefetch_requests.count(second) == 1  # 这一次是前台请求
+    assert view._scroll.verticalScrollBar().value() == top  # 重试不挪动阅读位置
+    loader.deliver(second, make_image(400, 300))
+    qtbot.waitUntil(lambda: view._notice.isHidden(), timeout=3000)
+    assert 1 in view._tiled
+
+
 def test_manga_window_keeps_current_page_on_screen_while_next_page_loads(qtbot) -> None:
     session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
     window, loader, _controller = open_window(qtbot, session)
@@ -415,14 +468,99 @@ def test_manga_window_turning_back_opens_previous_page_at_its_end(qtbot) -> None
     scrollbar = window.page_view._scroll.verticalScrollBar()
 
     window._turn_page_to(2)
-    window._turn_page(-1)  # 往回翻:接在上一页末尾,继续往上滚正好连着刚才读到的地方
+    window._jump_page(-1)  # 往回翻(方向键):接在上一页末尾,继续往上滚正好连着刚才读到的地方
     assert window.page_view._image is loader.images[second]
     qtbot.waitUntil(lambda: scrollbar.maximum() > 0 and scrollbar.value() == scrollbar.maximum(), timeout=3000)
 
-    window._turn_page(-1)
-    window._turn_page(1)  # 往前翻仍从页首开始
+    window._jump_page(-1)
+    window._jump_page(1)  # 往前翻仍从页首开始
     assert window.page_view._image is loader.images[second]
     qtbot.waitUntil(lambda: scrollbar.value() == 0, timeout=3000)
+
+
+def test_manga_window_space_scrolls_a_long_page_by_screen_while_arrow_keys_jump_it(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
+    window, loader, _controller = open_window(qtbot, session)
+    first, second, _third = pages_of("c1", 3)
+    for url in pages_of("c1", 3):
+        loader.deliver(url, make_image(400, 4000))  # 条漫:一页有好几屏
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow, timeout=2000)
+    scrollbar = window.page_view._scroll.verticalScrollBar()
+    # 等首帧布局稳定(底栏占到位)再量视口高度:之前量到的偏大
+    qtbot.waitUntil(lambda: window.bottom_bar.height() > 0 and scrollbar.maximum() > 0, timeout=3000)
+    step = round(window.page_view._viewport.height() * manga_window_module._SCREEN_SCROLL_RATIO)
+    qtbot.waitUntil(lambda: scrollbar.maximum() > step * 4, timeout=3000)
+
+    QTest.keyClick(window, Qt.Key.Key_Space)  # 阅读流按键:翻一屏,不跳过这一页剩下的内容
+    assert (window._page_index, scrollbar.value()) == (0, step)
+    assert window.page_label.text() == "1 / 3"
+    QTest.keyClick(window, Qt.Key.Key_Space)
+    assert scrollbar.value() == step * 2
+    QTest.keyClick(window, Qt.Key.Key_Backspace)  # 往回翻一屏
+    assert scrollbar.value() == step
+
+    QTest.keyClick(window, Qt.Key.Key_Right)  # 方向键:直接跳到下一张的页首
+    assert (window._page_index, window.page_view._image) == (1, loader.images[second])
+    qtbot.waitUntil(lambda: scrollbar.value() == 0, timeout=3000)
+    QTest.keyClick(window, Qt.Key.Key_Space)
+    assert scrollbar.value() == step
+    QTest.keyClick(window, Qt.Key.Key_Backspace)
+    assert scrollbar.value() == 0
+    QTest.keyClick(window, Qt.Key.Key_Backspace)  # 已在第 2 张页首:再往前才是上一张的末尾
+    assert (window._page_index, window.page_view._image) == (0, loader.images[first])
+    qtbot.waitUntil(lambda: scrollbar.value() == scrollbar.maximum(), timeout=3000)
+
+    QTest.keyClick(window, Qt.Key.Key_Space)  # 已经在页底:这才翻到下一张的页首
+    assert (window._page_index, window.page_view._image) == (1, loader.images[second])
+    qtbot.waitUntil(lambda: scrollbar.value() == 0, timeout=3000)
+
+
+def test_manga_window_page_up_and_page_down_switch_chapters(qtbot) -> None:
+    window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1", "c2", "c3")))
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow, timeout=2000)
+
+    QTest.keyClick(window, Qt.Key.Key_PageDown)
+    assert (window.current_index, window.page_label.text()) == (1, "1 / 2")  # 换章从章首开始
+    QTest.keyClick(window, Qt.Key.Key_PageDown)
+    assert window.current_index == 2
+    QTest.keyClick(window, Qt.Key.Key_PageDown)
+    assert (window.current_index, window.position_toast.text()) == (2, "已经是最后一章")
+
+    QTest.keyClick(window, Qt.Key.Key_PageUp)
+    assert (window.current_index, window.chapter_list.currentRow()) == (1, 1)
+    QTest.keyClick(window, Qt.Key.Key_PageUp)
+    assert window.current_index == 0
+    QTest.keyClick(window, Qt.Key.Key_PageUp)
+    assert (window.current_index, window.position_toast.text()) == (0, "已经是第一章")
+
+
+def test_manga_window_page_slider_applies_only_the_landing_page(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=40)
+    window, loader, _controller = open_window(qtbot, session)
+    pages = pages_of("c1", 40)
+    assert loader.requests == pages[:13]  # 当前页前台请求,之后 12 张作为预取
+    slider = window.page_slider
+
+    slider.setSliderDown(True)  # 按住拖动:一路经过第 6、13、21、29 张
+    for value in (5, 12, 20, 28, 35):
+        slider.setValue(value)
+
+    assert loader.requests == pages[:13]  # 经过的页一张都不请求
+    assert window.page_label.text() == "36 / 40"  # 只预览落点的页码
+    window._update_controls()  # 拖动中别的东西触发刷新,也不能把把手拉回去
+    assert (slider.value(), window.page_label.text()) == (35, "36 / 40")
+
+    slider.setSliderDown(False)
+    slider.sliderReleased.emit()  # 松手立即生效
+
+    assert window._page_index == 35
+    assert loader.requests[13:] == [pages[35], pages[36], pages[34], pages[37], pages[38], pages[39]]
+
+    slider.setValue(10)  # 不是拖动(比如滚轮落在滑块上):短暂停顿后生效
+    qtbot.waitUntil(lambda: window._page_index == 10, timeout=2000)
+    assert window.page_label.text() == "11 / 40"
 
 
 # ── 向前预取 12 张(本章不够从下一章补齐) ──────────────────────────────────
@@ -673,7 +811,7 @@ def test_manga_window_close_returns_to_main_and_keeps_reading_position(qtbot) ->
     window.show()
     session = make_session(resolved=("c1",))
     window.open_session(session)
-    window._turn_page(1)
+    window._jump_page(1)  # 默认连读布局里,_turn_page 是"翻一屏";这里要的是换一页,好验证进度落盘
     returned: list[int] = []
     window.closed_to_main.connect(lambda: returned.append(1))
 
@@ -742,7 +880,7 @@ def test_manga_window_close_button_quits_application(qtbot, monkeypatch) -> None
     qtbot.addWidget(window)
     window.show()
     window.open_session(make_session(resolved=("c1",)))
-    window._turn_page(1)
+    window._jump_page(1)
     window.closed_to_main.connect(lambda: returned.append(1))
     monkeypatch.setattr(QApplication, "quit", record_quit)
 
@@ -784,6 +922,8 @@ def test_manga_window_close_during_app_quit_preserves_manga_restore_state(qtbot)
 
 def test_manga_window_shortcuts_zoom_and_chrome_toggle(qtbot) -> None:
     window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
+    # 键名写错时 QKeySequence 会静默变成"未知键",快捷键永远不触发("PageUp"/"PageDown" 曾因此失效)
+    assert all(shortcut.key()[0].key() != Qt.Key.Key_unknown for shortcut in window.findChildren(QShortcut))
     # 窗口级快捷键只对激活窗口生效
     window.activateWindow()
     qtbot.waitUntil(window.isActiveWindow, timeout=2000)
@@ -801,6 +941,11 @@ def test_manga_window_shortcuts_zoom_and_chrome_toggle(qtbot) -> None:
     qtbot.waitUntil(lambda: window._page_count == 2, timeout=3000)  # 第 2 话在后台线程解析
     QTest.keyClick(window, Qt.Key.Key_Backspace)
     assert (window.current_index, window._page_index) == (0, 1)  # 越过章首 → 接在上一章末页
+
+    QTest.keyClick(window, Qt.Key.Key_H)  # 隐藏界面不必点到中间分区
+    assert (window.sidebar.isHidden(), window.bottom_bar.isHidden()) == (True, True)
+    QTest.keyClick(window, Qt.Key.Key_H)
+    assert window.sidebar.isHidden() is False
 
     window.toggle_chrome()
     assert window.sidebar.isHidden() is True
@@ -861,6 +1006,124 @@ def test_manga_window_leaving_fullscreen_restores_the_state_it_had_before(qtbot)
     QTest.keyClick(window, Qt.Key.Key_Escape)
     assert window.isFullScreen() is False
     assert window.isMaximized() is False
+
+
+def _find_action(menu: QMenu, text: str):
+    for action in menu.actions():
+        if action.text() == text:
+            return action
+        if action.menu() is not None:
+            found = _find_action(action.menu(), text)
+            if found is not None:
+                return found
+    return None
+
+
+def test_manga_window_context_menu_mirrors_the_controls_and_toggles_chrome(qtbot) -> None:
+    window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
+    returned: list[int] = []
+    window.closed_to_main.connect(lambda: returned.append(1))
+    menu = window._build_context_menu()
+    qtbot.addWidget(menu)
+
+    # 布局与缩放镜像到下拉框:选中走下拉框自己的信号,切换与持久化不另写一套
+    assert [action.text() for action in menu.actions() if action.menu() is not None] == ["阅读布局", "图片缩放"]
+    _find_action(menu, "连读").trigger()
+    assert (window.layout_combo.currentData(), window.view_stack.currentWidget()) == (
+        manga_window_module._MODE_CONTINUOUS,
+        window.continuous_view,
+    )
+    _find_action(menu, "适应宽度").trigger()
+    assert window.scale_combo.currentData() == manga_window_module._MODE_FIT_WIDTH
+    zoom = window.page_view.zoom
+    _find_action(menu, "放大 (+)").trigger()
+    assert window.page_view.zoom > zoom
+    _find_action(menu, "恢复缩放 (0)").trigger()
+    assert window.page_view.zoom == zoom
+
+    hide_action = _find_action(menu, "隐藏界面 (H)")
+    assert (hide_action.isCheckable(), hide_action.isChecked()) == (True, False)
+    hide_action.trigger()
+    assert (window.sidebar.isHidden(), window.bottom_bar.isHidden()) == (True, True)
+    menu.deleteLater()
+
+    menu = window._build_context_menu()  # 界面隐藏后:菜单仍可用,勾选状态跟着变
+    qtbot.addWidget(menu)
+    assert _find_action(menu, "隐藏界面 (H)").isChecked() is True
+    _find_action(menu, "隐藏界面 (H)").trigger()
+    assert window.sidebar.isHidden() is False
+    fullscreen_action = _find_action(menu, "全屏 (F11)")
+    assert (fullscreen_action.isCheckable(), fullscreen_action.isChecked()) == (True, False)
+    fullscreen_action.trigger()
+    assert window.isFullScreen() is True
+    menu.deleteLater()
+
+    menu = window._build_context_menu()
+    qtbot.addWidget(menu)
+    assert _find_action(menu, "全屏 (F11)").isChecked() is True
+    _find_action(menu, "返回主窗口 (Esc)").trigger()
+    assert (window.isHidden(), returned) == (True, [1])
+
+
+def test_manga_window_escape_leaves_an_open_context_menu_to_the_menu_itself(qtbot) -> None:
+    window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
+    returned: list[int] = []
+    window.closed_to_main.connect(lambda: returned.append(1))
+    menu = QMenu(window)
+    qtbot.addWidget(menu)
+    window._context_menu = menu
+
+    window._handle_escape()
+
+    assert (window.isHidden(), returned) == (False, [])  # 菜单开着时 Esc 只关菜单,不退到主窗口
+    window._context_menu = None
+    window._handle_escape()
+    assert returned == [1]
+
+
+def test_manga_window_position_toast_appears_only_while_chrome_is_hidden(qtbot) -> None:
+    window, loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
+    for url in pages_of("c1"):
+        loader.deliver(url, make_image(40, 60))
+
+    window._turn_page(1)
+    assert window.position_toast.isHidden()  # 界面可见时标题栏和底栏本来就有页码
+
+    window.toggle_chrome()
+    assert window.position_toast.text() == "已隐藏界面:右键或按 H 恢复"
+    window._turn_page(-1)
+    assert window.position_toast.text() == "第1话 · 1 / 2"
+    # 顶部居中;对鼠标透明,不挡下面的点击分区
+    assert window.position_toast.y() < window.view_stack.height() // 2
+    assert abs(window.position_toast.x() - (window.view_stack.width() - window.position_toast.width()) // 2) <= 1
+    assert window.position_toast.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert window.position_toast.isHidden() is False
+    qtbot.waitUntil(lambda: window.position_toast.isHidden(), timeout=3000)  # 短暂停留后自动消失
+    assert window.page_label.text() == "1 / 2"
+
+    window.toggle_chrome()
+    assert window.position_toast.isHidden()
+    window._turn_page(1)
+    assert (window.position_toast.isHidden(), window.position_toast.text()) == (True, "第1话 · 1 / 2")  # 没再改文字
+
+
+def test_manga_window_announces_the_ends_of_the_book(qtbot) -> None:
+    window, loader, _controller = open_window(
+        qtbot, make_session(chapters=(("c1", "第1话"),), resolved=("c1",))
+    )
+    for url in pages_of("c1"):
+        loader.deliver(url, make_image(40, 60))
+    assert window.position_toast.isHidden()
+
+    window._jump_page(-1)
+    assert (window.position_toast.text(), window._page_index) == ("已经是第一页", 0)
+    window._turn_page_to(1)
+    window._turn_page(1)
+    assert (window.position_toast.text(), window._page_index) == ("已经是最后一页", 1)
+    window._step_chapter(1)
+    assert window.position_toast.text() == "已经是最后一章"
+    window._step_chapter(-1)
+    assert window.position_toast.text() == "已经是第一章"
 
 
 # ── 阅读区 ────────────────────────────────────────────────────────────────
@@ -1004,6 +1267,34 @@ def test_continuous_page_turn_updates_index_when_all_pages_fit_viewport(qtbot) -
     window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._LAYOUT_SINGLE))
     assert window.view_stack.currentWidget() is window.page_view
     assert window.page_view._mode == manga_window_module._MODE_FIT_WINDOW
+
+
+def test_continuous_reading_flow_scrolls_by_screen_and_arrow_keys_jump_whole_pages(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1", "c2"), pages=3)
+    window, loader, _controller = open_window(qtbot, session)
+    for url in pages_of("c1", 3) + pages_of("c2", 3):
+        loader.images[url] = make_image(400, 2400)  # 每张都比视口高
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    view = window.continuous_view
+    scrollbar = view._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: view._width > 0 and scrollbar.maximum() > 0, timeout=3000)
+    qtbot.waitUntil(lambda: window.bottom_bar.height() > 0, timeout=3000)  # 首帧布局稳定后再量视口
+    step = round(view._viewport.height() * manga_window_module._SCREEN_SCROLL_RATIO)
+
+    window._turn_page(1)  # 空格 / 点击分区 / 翻页按钮:整列里翻一屏
+    assert (window._page_index, scrollbar.value()) == (0, step)
+    window._jump_page(1)  # 方向键:下一张的开头
+    assert (window._page_index, scrollbar.value()) == (1, view._top(1))
+    window._turn_page(-1)
+    assert scrollbar.value() == view._top(1) - step
+
+    scrollbar.setValue(scrollbar.maximum())  # 滚到章底
+    qtbot.waitUntil(lambda: window._page_index == 2, timeout=3000)
+    window._turn_page(1)  # 章底再往后:下一章
+    assert (window.current_index, window._page_index) == (1, 0)
+    assert window.page_label.text() == "1 / 3"
+    window._turn_page(-1)  # 下一章的章首再往前:接回上一章的末尾
+    assert (window.current_index, window._page_index) == (0, 2)
 
 
 def test_manga_reader_preferences_restore_and_persist(qtbot) -> None:
@@ -1218,6 +1509,160 @@ def test_page_view_tap_zones_turn_pages_or_toggle_chrome(qtbot) -> None:
 
     assert turns == [1, -1]
     assert chrome == [1]
+
+
+def _mouse_event(view: MangaPageView | MangaContinuousView, kind: QEvent.Type, pos: QPoint) -> None:
+    """直接给视口投递鼠标事件(与 _wheel 同一做法),位置相对视口。按住的始终是左键。"""
+    moved = kind == QEvent.Type.MouseMove
+    released = kind == QEvent.Type.MouseButtonRelease
+    event = QMouseEvent(
+        kind,
+        QPointF(pos),
+        view._viewport.mapToGlobal(pos),
+        Qt.MouseButton.NoButton if moved else Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton if released else Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(view._viewport, event)
+
+
+def test_page_view_drag_scrolls_the_page_and_is_not_a_tap(qtbot) -> None:
+    view = show_page_view(qtbot, make_image(400, 4000))
+    turns: list[int] = []
+    chrome: list[int] = []
+    view.page_turn_requested.connect(turns.append)
+    view.chrome_toggle_requested.connect(lambda: chrome.append(1))
+    viewport = view._viewport
+    scrollbar = view._scroll.verticalScrollBar()
+    scrollbar.setValue(2000)
+    start = QPoint(500, 400)
+
+    _mouse_event(view, QEvent.Type.MouseButtonPress, start)
+    _mouse_event(view, QEvent.Type.MouseMove, start + QPoint(2, -3))  # 容差以内:还没开始拖
+    assert viewport.testAttribute(Qt.WidgetAttribute.WA_SetCursor) is False
+    for offset in (10, 30, 60, 100):
+        _mouse_event(view, QEvent.Type.MouseMove, start + QPoint(0, offset))
+    assert viewport.cursor().shape() == Qt.CursorShape.ClosedHandCursor
+    _mouse_event(view, QEvent.Type.MouseButtonRelease, start + QPoint(0, 100))
+
+    assert scrollbar.value() == 1900  # 画面跟着鼠标往下走了 100px
+    assert viewport.testAttribute(Qt.WidgetAttribute.WA_SetCursor) is False
+    assert (turns, chrome) == ([], [])
+
+
+def _window_mouse_event(view: MangaPageView, kind: QEvent.Type, pos: QPoint) -> None:
+    """从窗口层投递鼠标事件,走真实的命中测试:事件先落在该坐标处的子控件上,再冒泡到视口。
+
+    这个版本的 QTest.mousePress(widget) 把事件直接投给目标控件本身、不做命中测试,模拟不了这条路径。
+    ``pos`` 相对 view。
+    """
+    moved = kind == QEvent.Type.MouseMove
+    released = kind == QEvent.Type.MouseButtonRelease
+    event = QMouseEvent(
+        kind,
+        QPointF(pos),
+        QPointF(view.mapToGlobal(pos)),
+        Qt.MouseButton.NoButton if moved else Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton if released else Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(view.windowHandle(), event)
+
+
+def test_page_view_drag_and_tap_reach_the_viewport_through_hit_testing(qtbot) -> None:
+    view = show_page_view(qtbot, make_image(400, 4000))
+    turns: list[int] = []
+    view.page_turn_requested.connect(turns.append)
+    scrollbar = view._scroll.verticalScrollBar()
+    start = view._scroll.viewport().mapTo(view, QPoint(500, 400))
+    # 刚排好的分块要等布局激活后才各就各位
+    qtbot.waitUntil(lambda: isinstance(view.childAt(start), QLabel), timeout=3000)
+    scrollbar.setValue(2000)  # 仍在第 1 块内:按下落在图片上,而不是视口本身
+
+    for kind, pos in (
+        (QEvent.Type.MouseButtonPress, start),
+        (QEvent.Type.MouseMove, start + QPoint(0, 10)),
+        (QEvent.Type.MouseMove, start + QPoint(0, 60)),
+        (QEvent.Type.MouseMove, start + QPoint(0, 120)),
+        (QEvent.Type.MouseButtonRelease, start + QPoint(0, 120)),
+    ):
+        _window_mouse_event(view, kind, pos)
+
+    assert (scrollbar.value(), turns) == (1880, [])
+    tap = view._scroll.viewport().mapTo(view, QPoint(950, 400))
+    for kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+        _window_mouse_event(view, kind, tap)
+    assert turns == [1]
+
+
+def test_page_view_drag_pans_horizontally_when_zoomed_in(qtbot) -> None:
+    view = show_page_view(qtbot, make_image(800, 800))
+    view.set_zoom(2.0)
+    horizontal = view._scroll.horizontalScrollBar()
+    qtbot.waitUntil(lambda: horizontal.maximum() > 0, timeout=3000)
+    start = QPoint(500, 400)
+
+    _mouse_event(view, QEvent.Type.MouseButtonPress, start)
+    _mouse_event(view, QEvent.Type.MouseMove, start + QPoint(-40, 0))
+    _mouse_event(view, QEvent.Type.MouseMove, start + QPoint(-80, 0))
+    _mouse_event(view, QEvent.Type.MouseButtonRelease, start + QPoint(-80, 0))
+
+    assert horizontal.value() == 80
+
+
+def test_page_view_tap_survives_small_jitter_and_a_drag_on_a_static_page_does_nothing(qtbot) -> None:
+    view = show_page_view(qtbot, make_image(100, 100))  # 整页可见,拖不动
+    turns: list[int] = []
+    chrome: list[int] = []
+    view.page_turn_requested.connect(turns.append)
+    view.chrome_toggle_requested.connect(lambda: chrome.append(1))
+    start = QPoint(950, 400)
+
+    _mouse_event(view, QEvent.Type.MouseButtonPress, start)
+    _mouse_event(view, QEvent.Type.MouseMove, start + QPoint(2, -3))  # 手抖 5px:仍是点击
+    _mouse_event(view, QEvent.Type.MouseButtonRelease, start + QPoint(2, -3))
+    assert (turns, chrome) == ([1], [])
+
+    _mouse_event(view, QEvent.Type.MouseButtonPress, QPoint(500, 400))
+    _mouse_event(view, QEvent.Type.MouseMove, QPoint(300, 200))  # 在中间分区里拖动:不算点击
+    _mouse_event(view, QEvent.Type.MouseButtonRelease, QPoint(300, 200))
+    assert (turns, chrome) == ([1], [])
+
+
+def test_continuous_view_drag_scrolls_the_column(qtbot) -> None:
+    loader = FakePageLoader()
+    urls = pages_of("c1", 5)
+    loader.images.update({url: make_image(400, 600) for url in urls})
+    view = MangaContinuousView(page_loader=loader)
+    qtbot.addWidget(view)
+    view.resize(1000, 800)
+    view.show()
+    view.set_pages(urls)
+    qtbot.waitUntil(lambda: view._width > 0, timeout=3000)
+    scrollbar = view._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: scrollbar.maximum() > 500, timeout=3000)
+
+    _mouse_event(view, QEvent.Type.MouseButtonPress, QPoint(500, 600))
+    for offset in (400, 800, 1200, 1600):
+        _mouse_event(view, QEvent.Type.MouseMove, QPoint(500, 600 - offset))
+    _mouse_event(view, QEvent.Type.MouseButtonRelease, QPoint(500, -1000))
+
+    assert scrollbar.value() == 1600
+    assert view.current_page == 1
+
+
+def test_page_view_right_click_requests_a_context_menu_at_the_global_position(qtbot) -> None:
+    view = show_page_view(qtbot, make_image(100, 100))
+    positions: list[QPoint] = []
+    view.context_menu_requested.connect(positions.append)
+    local = QPoint(300, 200)
+
+    QApplication.sendEvent(
+        view._viewport,
+        QContextMenuEvent(QContextMenuEvent.Reason.Mouse, local, view._viewport.mapToGlobal(local)),
+    )
+
+    assert positions == [view._viewport.mapToGlobal(local)]
 
 
 def _wheel(view: MangaPageView, x: int, y: int, delta: int) -> None:
