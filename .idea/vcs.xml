@@ -2,5 +2,8 @@
 <project version="4">
   <component name="VcsDirectoryMappings">
     <mapping directory="" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/glad" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/jinja" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/markupsafe" vcs="Git" />
   </component>
 </project>

@@ -2,7 +2,10 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
+      <module fileurl="file://$PROJECT_DIR$/.idea/Jinja2.iml" filepath="$PROJECT_DIR$/.idea/Jinja2.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/MarkupSafe.iml" filepath="$PROJECT_DIR$/.idea/MarkupSafe.iml" />
       <module fileurl="file://$PROJECT_DIR$/.idea/atv-player.iml" filepath="$PROJECT_DIR$/.idea/atv-player.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/glad2.iml" filepath="$PROJECT_DIR$/.idea/glad2.iml" />
     </modules>
   </component>
 </project>
