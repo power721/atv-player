@@ -2,8 +2,16 @@
 <project version="4">
   <component name="VcsDirectoryMappings">
     <mapping directory="" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/ffmpeg" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libass" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/Vulkan-Headers" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/fast_float" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/glad" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/jinja" vcs="Git" />
     <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/3rdparty/markupsafe" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/libplacebo/demos/3rdparty/nuklear" vcs="Git" />
+    <mapping directory="$PROJECT_DIR$/build/mpv-build/mpv" vcs="Git" />
   </component>
 </project>
