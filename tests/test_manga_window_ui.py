@@ -724,6 +724,64 @@ def test_manga_window_real_close_flushes_progress_and_shuts_loader_down(qtbot) -
     assert loader.shutdown_calls == 1
 
 
+def test_manga_window_close_button_quits_application(qtbot, monkeypatch) -> None:
+    quit_calls = {"count": 0}
+    saves = {"count": 0}
+    returned: list[int] = []
+    config = AppConfig(last_active_window="manga")
+    controller = RecordingController()
+    loader = FakePageLoader()
+
+    def save_config() -> None:
+        saves["count"] += 1
+
+    def record_quit(*_args, **_kwargs) -> None:
+        quit_calls["count"] += 1
+
+    window = MangaWindow(controller, config, save_config, page_loader=loader)
+    qtbot.addWidget(window)
+    window.show()
+    window.open_session(make_session(resolved=("c1",)))
+    window._turn_page(1)
+    window.closed_to_main.connect(lambda: returned.append(1))
+    monkeypatch.setattr(QApplication, "quit", record_quit)
+
+    window.title_bar().close_button.click()
+
+    assert quit_calls["count"] == 1
+    # 阅读位置先落盘,并记住停在阅读窗口:下次启动直接续读
+    assert controller.reports[-1] == ("m1", 0, 1, 2)
+    assert config.last_active_window == "manga"
+    assert saves["count"] >= 1
+    assert loader.shutdown_calls == 1
+    # 是退出应用,不是返回主窗口:窗口没隐藏,也没通知宿主回去
+    assert window.isHidden() is False
+    assert returned == []
+
+    # 退出途中窗口再被关,不改写成回主窗口的状态
+    window.close()
+    assert config.last_active_window == "manga"
+    assert returned == []
+
+
+def test_manga_window_close_during_app_quit_preserves_manga_restore_state(qtbot) -> None:
+    returned: list[int] = []
+    config = AppConfig(last_active_window="manga")
+    window = MangaWindow(
+        RecordingController(), config, lambda: None, page_loader=FakePageLoader()
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.open_session(make_session(resolved=("c1",)))
+    window.closed_to_main.connect(lambda: returned.append(1))
+
+    QApplication.instance().aboutToQuit.emit()
+    window.close()
+
+    assert config.last_active_window == "manga"
+    assert returned == []
+
+
 def test_manga_window_shortcuts_zoom_and_chrome_toggle(qtbot) -> None:
     window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
     # 窗口级快捷键只对激活窗口生效

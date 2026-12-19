@@ -24,6 +24,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -964,6 +965,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.config = config
         self._save_config = save_config or (lambda: None)
         self._quit_requested = False
+        self._app_quit_requested = False
         self.session: PlayerSession | None = None
         self.current_index = 0
         self._page_index = 0
@@ -999,6 +1001,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 阅读窗口一打开就最大化:漫画页在默认尺寸下看不清。状态在显示之前就置好,
         # 首帧即最大化,不会先弹出小窗再跳大;用户手动还原后,本次阅读期间不再强制。
         self.setWindowState(Qt.WindowState.WindowMaximized)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._mark_app_quit_requested)
+
+    def _mark_app_quit_requested(self) -> None:
+        self._app_quit_requested = True
 
     # ── UI 搭建 ───────────────────────────────────────────────────────────
 
@@ -1014,6 +1022,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.title_bar_return_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.title_bar_return_button.clicked.connect(self._return_to_main)
         self.title_bar().set_extra_action_buttons([self.title_bar_return_button])
+        # 关闭按钮与播放窗口一致:退出应用;回主界面走"返回主窗口"或 Esc。
+        self.title_bar().close_requested.disconnect()
+        self.title_bar().close_requested.connect(self._quit_application)
 
         # 两种阅读区叠在一起:单页阅读与连读,由"阅读模式"决定显示哪一个。
         self.page_view = MangaPageView()
@@ -1812,23 +1823,50 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if callable(shutdown):
             shutdown()
 
+    def _quit_application(self) -> None:
+        # 标题栏关闭按钮,与播放窗口同款:退出应用。阅读位置先落盘,并记住停在阅读窗口,
+        # 下次启动直接续读。
+        self._quit_requested = True
+        self._flush_progress()
+        self._shutdown()
+        if self.config is not None:
+            self.config.last_active_window = "manga"
+            self._save_config()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def close(self) -> bool:
         # 返回主界面时窗口与阅读位置都保留;只有真正关闭才通知宿主清掉引用。
-        if not self._quit_requested and self.session is None:
+        if (
+            not self._quit_requested
+            and not self._app_quit_requested
+            and self.session is None
+        ):
             on_window_closed = getattr(self, "_on_window_closed", None)
             if callable(on_window_closed):
                 on_window_closed()
         return super().close()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt 虚函数命名
-        if not self._quit_requested and self.session is not None:
+        if (
+            not self._quit_requested
+            and not self._app_quit_requested
+            and self.session is not None
+        ):
             event.ignore()
             self._return_to_main()
             return
         self._deactivate_async_guard()
         self._flush_progress()
         self._shutdown()
-        if self.config is not None:
+        # 应用退出过程中被关(点了关闭按钮/会话结束):保留"下次启动续读"的状态,
+        # 也不在退出途中把主窗口拉回前台。
+        if (
+            self.config is not None
+            and not self._quit_requested
+            and not self._app_quit_requested
+        ):
             self.config.last_active_window = "main"
             self._save_config()
             self.closed_to_main.emit()
