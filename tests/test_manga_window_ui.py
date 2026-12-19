@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from types import SimpleNamespace
 
 from PySide6.QtCore import QBuffer, QEvent, QObject, QPoint, QPointF, Qt, Signal
-from PySide6.QtGui import QContextMenuEvent, QImage, QMouseEvent, QShortcut, QWheelEvent
+from PySide6.QtGui import QColor, QContextMenuEvent, QImage, QMouseEvent, QShortcut, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMenu
 
@@ -1124,6 +1125,32 @@ def test_manga_window_announces_the_ends_of_the_book(qtbot) -> None:
     assert window.position_toast.text() == "已经是最后一章"
     window._step_chapter(-1)
     assert window.position_toast.text() == "已经是第一章"
+
+
+def test_manga_window_position_toast_lets_the_page_show_through(qtbot) -> None:
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=2)
+    window, loader, _controller = open_window(qtbot, session)
+    for url in pages_of("c1"):
+        loader.images[url] = make_image(400, 600)  # 纯白页:浮层底下透出什么一目了然
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData(manga_window_module._MODE_CONTINUOUS))
+    view = window.continuous_view
+    qtbot.waitUntil(lambda: view._width > 0 and bool(view._tiled), timeout=3000)
+    window.toggle_chrome()  # 隐藏界面,顺带弹出浮层
+    # 等隐藏界面后的重排(80ms 防抖)和窗口几何落定再取样:早了那块还没画出页面
+    qtbot.wait(300)
+    assert window.position_toast.isHidden() is False
+
+    toast = window.position_toast
+    background = QColor(re.search(r"background-color: (#[0-9A-Fa-f]{8})", toast.styleSheet()).group(1))
+    assert background.alpha() == round(manga_window_module._TOAST_BACKGROUND_OPACITY * 255)
+
+    # 浮层压在纯白的第 1 张上:取左侧留白处的一个像素,应是"底色 × 不透明度 + 白 × 剩余",而不是纯底色
+    top_left = toast.mapTo(window, QPoint(0, 0))
+    pixel = window.grab().toImage().pixelColor(top_left.x() + 7, top_left.y() + toast.height() // 2)
+    for channel in ("red", "green", "blue"):
+        blended = getattr(background, channel)() * background.alphaF() + 255 * (1 - background.alphaF())
+        assert abs(getattr(pixel, channel)() - blended) <= 3
+    assert pixel.lightness() > background.lightness() + 40  # 白底确实透出来了
 
 
 # ── 阅读区 ────────────────────────────────────────────────────────────────

@@ -16,6 +16,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, Si
 from PySide6.QtGui import (
     QActionGroup,
     QCloseEvent,
+    QColor,
     QContextMenuEvent,
     QImage,
     QKeySequence,
@@ -119,6 +120,8 @@ _SLIDER_APPLY_DELAY_MS = 120
 # 顶部浮层(页码、提示)的停留时长;隐藏界面后的"怎么恢复"提示多留一会儿。
 _POSITION_TOAST_SECONDS = 1.5
 _CHROME_HIDDEN_HINT_SECONDS = 3.0
+# 顶部浮层底色的不透明度:它压在漫画内容上,半透明少遮一点;再低的话白底页上的字就读不清了。
+_TOAST_BACKGROUND_OPACITY = 0.75
 
 
 def _reader_qss() -> str:
@@ -1377,9 +1380,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             f"{control_qss}\n"
             f"{build_slider_qss(player_tokens)}"
         )
-        # 顶部浮层与播放窗口的跳过横幅同一套外观。
+        # 顶部浮层沿用播放窗口跳过横幅的配色,但底色半透明(阅读区是普通控件,不像 mpv 原生窗口
+        # 那样画不了半透明子控件):浮层压在漫画内容上,能少遮一点是一点,文字仍不透明。
+        toast_background = QColor(player_tokens.player_overlay_bg)
+        toast_background.setAlphaF(_TOAST_BACKGROUND_OPACITY)
         self.position_toast.setStyleSheet(
-            f"QLabel#mangaPositionToast {{ background-color: {player_tokens.player_overlay_bg};"
+            f"QLabel#mangaPositionToast {{ background-color: {toast_background.name(QColor.NameFormat.HexArgb)};"
             f" border: 1px solid {player_tokens.player_button_border}; border-radius: 16px;"
             f" color: {player_tokens.player_text_on_dark}; font-size: 14px; padding: 6px 16px; }}"
         )
