@@ -194,6 +194,20 @@ def test_manga_window_uses_custom_title_bar_and_shows_resolved_chapter(qtbot) ->
     assert controller.reports == [("m1", 0, 0, 2)]
 
 
+def test_manga_window_title_ends_with_source_name(qtbot) -> None:
+    # 与播放窗口一致:标题最后带站点名(取会话的来源标签);换到没有来源标签的会话时不残留
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",))
+    session.source_display_name = "  拷贝漫画 "
+    window, _loader, _controller = open_window(qtbot, session)
+
+    assert window.windowTitle() == "测试漫画 · 第1话 · 1/2 · alist-tvbox 漫画 · 拷贝漫画"
+    assert window.title_bar().title_label.text() == window.windowTitle()
+
+    unlabeled = make_session(chapters=(("c1", "第1话"),), resolved=("c1",))
+    window.open_session(unlabeled)
+    assert window.windowTitle() == "测试漫画 · 第1话 · 1/2 · alist-tvbox 漫画"
+
+
 def test_manga_details_are_shown_below_chapters_and_scroll(qtbot) -> None:
     session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",))
     session.vod.vod_director = "作者甲"

@@ -1714,6 +1714,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if self._page_count:
             parts.append(f"{self._page_index + 1}/{self._page_count}")
         parts.append("alist-tvbox 漫画")
+        # 站点名放最后,与播放窗口标题一致;来源标签由 MainWindow._prepare_request_for_open
+        # 解析(跟随标签页/插件重命名),没有就保持原标题。
+        parts.append(str(getattr(session, "source_display_name", "") or "").strip())
         return " · ".join(part for part in parts if part)
 
     def _change_zoom(self, handler):
