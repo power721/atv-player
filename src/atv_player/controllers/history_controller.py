@@ -12,10 +12,19 @@ class HistoryController:
     本地视图,不再发任何网络请求,避免后端缺端点时整页加载失败。
     """
 
-    def __init__(self, api_client=None, playback_history_repository=None) -> None:
+    def __init__(
+        self,
+        api_client=None,
+        playback_history_repository=None,
+        *,
+        remote_sync_enabled: bool = True,
+    ) -> None:
         # api_client 保留以兼容旧调用方签名,但历史读取/删除不再依赖它。
         self._api_client = api_client
         self._playback_history_repository = playback_history_repository
+        # 不参与远程同步的 profile(非默认)没有同步服务来消费待上报删除,
+        # 记了只会一直积压。
+        self._remote_sync_enabled = remote_sync_enabled
 
     def load_page(
         self,
@@ -72,6 +81,8 @@ class HistoryController:
 
     def _record_pending_deletion(self, record: HistoryRecord) -> None:
         # 记下显式删除,供 PlaybackHistorySyncService 下次 PUSH 转成 tombstone 多端同步。
+        if not self._remote_sync_enabled:
+            return
         if record.no_sync:
             # 从未上过服务端的本地记录(漫画阅读进度),没有远端副本可删。
             return

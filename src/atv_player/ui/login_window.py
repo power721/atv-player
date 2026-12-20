@@ -1,6 +1,6 @@
 import threading
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QFormLayout,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from atv_player.ui.async_guard import AsyncGuardMixin
+from atv_player.ui.theme import build_form_line_edit_qss, current_tokens
 from atv_player.ui.window_chrome import ThemedWidgetWindowBase
 
 
@@ -26,7 +27,13 @@ class _LoginWindowSignals(QObject):
 class LoginWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     login_succeeded = Signal()
 
-    def __init__(self, controller) -> None:
+    def __init__(
+        self,
+        controller,
+        *,
+        profile_name: str = "",
+        on_switch_profile=None,
+    ) -> None:
         super().__init__(title="alist-tvbox 登录", allow_minimize=True, allow_maximize=True, resizable=True)
         self._init_async_guard()
         self._controller = controller
@@ -46,6 +53,19 @@ class LoginWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.error_label.hide()
         self.login_button = QPushButton("登录")
         self.login_button.clicked.connect(self._on_login_clicked)
+        # 空白 profile 会落在登录页:不登录也得能切到别的 profile 去。
+        self.switch_profile_button = QPushButton(
+            f"切换 profile（当前：{profile_name}）" if profile_name else "切换 profile"
+        )
+        self.switch_profile_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.switch_profile_button.setStyleSheet(
+            "QPushButton { border: none; background: transparent; "
+            "padding: 4px 2px; text-align: left; }"
+            "QPushButton:hover { text-decoration: underline; }"
+        )
+        self.switch_profile_button.setVisible(on_switch_profile is not None)
+        if on_switch_profile is not None:
+            self.switch_profile_button.clicked.connect(on_switch_profile)
 
         form = QFormLayout()
         form.addRow("后端地址", self.base_url_edit)
@@ -65,6 +85,9 @@ class LoginWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         content_layout.addLayout(form)
         content_layout.addWidget(self.error_label)
         content_layout.addWidget(self.login_button)
+        content_layout.addWidget(
+            self.switch_profile_button, 0, Qt.AlignmentFlag.AlignLeft
+        )
 
         centered_row = QHBoxLayout()
         centered_row.addStretch(1)
@@ -77,7 +100,15 @@ class LoginWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         layout.addLayout(centered_row)
         layout.addStretch(1)
 
+        self._apply_theme()
         self._load_defaults()
+
+    def _apply_theme(self) -> None:
+        """输入框和高级设置里的同一套外观。"""
+        line_edit_qss = build_form_line_edit_qss(current_tokens())
+        for edit in (self.base_url_edit, self.username_edit, self.password_edit):
+            edit.setStyleSheet(line_edit_qss)
+            edit.setFixedHeight(42)
 
     def _load_defaults(self) -> None:
         def run() -> None:

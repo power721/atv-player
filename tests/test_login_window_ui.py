@@ -7,6 +7,25 @@ from atv_player.models import AppConfig
 from atv_player.ui.login_window import LoginWindow
 
 
+def test_login_window_line_edits_use_the_advanced_settings_form_style(qtbot) -> None:
+    from atv_player.ui.theme import build_form_line_edit_qss, current_tokens
+
+    window = LoginWindow(FakeLoginController())
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitUntil(window.isVisible)
+
+    expected = build_form_line_edit_qss(current_tokens())
+    edits = (window.base_url_edit, window.username_edit, window.password_edit)
+    assert [edit.styleSheet() for edit in edits] == [expected] * 3
+    assert {edit.height() for edit in edits} == {42}
+
+    # 换主题走的就是这条路。
+    window.base_url_edit.setStyleSheet("")
+    window._apply_theme()
+    assert window.base_url_edit.styleSheet() == expected
+
+
 class FakeLoginController:
     def __init__(self) -> None:
         self.login_calls: list[tuple[str, str, str]] = []

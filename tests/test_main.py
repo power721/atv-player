@@ -114,3 +114,50 @@ def test_main_profiles_startup_initialization_when_requested(monkeypatch, tmp_pa
     profiled_functions = {func_name for _, _, func_name in stats.stats}
     assert "build_application" in profiled_functions
     assert closed["called"] is True
+
+
+def test_main_exits_quietly_when_profile_gate_is_cancelled(monkeypatch) -> None:
+    from atv_player.user_profiles import ProfileGateCancelled
+
+    def cancelled() -> tuple[object, object, object]:
+        raise ProfileGateCancelled("profile gate cancelled")
+
+    monkeypatch.setattr("atv_player.main.build_application", cancelled)
+
+    assert main() == 0
+
+
+def test_main_relanches_only_after_coordinator_has_closed(monkeypatch) -> None:
+    events: list[str] = []
+
+    class DummyApp:
+        def exec(self) -> int:
+            events.append("exec")
+            return 0
+
+    class DummyWidget:
+        def show(self) -> None:
+            return None
+
+    class DummyCoordinator:
+        def __init__(self, repo, *, app_log_service=None) -> None:
+            del repo, app_log_service
+
+        def start(self):
+            return DummyWidget()
+
+        def close(self) -> None:
+            events.append("close")
+
+    monkeypatch.setattr(
+        "atv_player.main.build_application", lambda: (DummyApp(), object(), object())
+    )
+    monkeypatch.setattr("atv_player.main.AppCoordinator", DummyCoordinator)
+    monkeypatch.setattr(
+        "atv_player.main.run_pending_relaunch", lambda: events.append("relaunch") or True
+    )
+
+    assert main() == 0
+
+    # 新进程要等旧进程释放代理端口和数据库之后再起。
+    assert events == ["exec", "close", "relaunch"]

@@ -5763,7 +5763,7 @@ def test_app_coordinator_start_returns_login_window_when_vod_token_fetch_raises_
             self.callback = callback
 
     class FakeLoginWindow:
-        def __init__(self, controller) -> None:
+        def __init__(self, controller, **_kwargs) -> None:
             self.controller = controller
             self.login_succeeded = SignalStub()
             self.error_message = ""
@@ -6223,7 +6223,9 @@ def test_app_coordinator_show_main_injects_shared_local_playback_history_reposit
             captured["bilibili_saver"] = playback_history_saver
 
     class RecordingHistoryController:
-        def __init__(self, api_client, playback_history_repository=None) -> None:
+        def __init__(
+            self, api_client, playback_history_repository=None, **_kwargs
+        ) -> None:
             captured["history_repository"] = playback_history_repository
 
     class DummyMainWindow:
@@ -10434,7 +10436,7 @@ def test_app_coordinator_logout_clears_tokens_and_shows_login(monkeypatch) -> No
     class FakeLoginWindow:
         login_succeeded = SignalStub()
 
-        def __init__(self, controller) -> None:
+        def __init__(self, controller, **_kwargs) -> None:
             self.controller = controller
             self.shown = False
 
@@ -10481,7 +10483,7 @@ def test_app_coordinator_show_login_closes_active_api_client(monkeypatch) -> Non
     class FakeLoginWindow:
         login_succeeded = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
-        def __init__(self, controller) -> None:
+        def __init__(self, controller, **_kwargs) -> None:
             self.controller = controller
 
     class ClosableClient:

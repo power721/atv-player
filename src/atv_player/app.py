@@ -15,7 +15,14 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtWidgets import QApplication, QInputDialog, QPushButton, QToolButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QInputDialog,
+    QMessageBox,
+    QPushButton,
+    QToolButton,
+    QWidget,
+)
 
 from atv_player.api import ApiClient, ApiError, UnauthorizedError
 from atv_player.ai import (
@@ -119,7 +126,13 @@ from atv_player.metadata.providers.youku import YoukuMetadataProvider
 from atv_player.metadata.query import infer_metadata_category_name_from_title, is_short_drama_collection
 from atv_player.models import AppConfig, LiveEpgConfig, PlayItem, VodItem
 from atv_player.network_proxy import ProxyConfig, ProxyDecider, build_httpx_kwargs_for_url
-from atv_player.paths import app_cache_dir, app_data_dir
+from atv_player.paths import (
+    app_cache_dir,
+    app_data_dir,
+    app_root_cache_dir,
+    app_root_data_dir,
+    set_active_profile as set_active_profile_paths,
+)
 from atv_player.live_source_repository import LiveSourceRepository
 from atv_player.log_store import AppLogService, StructuredJsonlHandler
 from atv_player.logging_utils import configure_logging
@@ -141,6 +154,23 @@ from atv_player.ui.login_window import LoginWindow
 from atv_player.ui.main_window import MainWindow, load_direct_parse_detail
 from atv_player.ui.icon_cache import load_icon
 from atv_player.ui.theme import ThemeManager, install_theme
+from atv_player.ui.profile_dialogs import (
+    PICKER_MODE_SWITCH,
+    ProfilePickerDialog,
+    run_profile_gate,
+)
+from atv_player.user_profiles import (
+    UNLOCK_TICKET_ENV,
+    ActiveProfile,
+    ProfileGateCancelled,
+    ProfileRecord,
+    ProfileStore,
+    extract_launch_options,
+    get_active_profile,
+    plugin_cache_dir_under,
+    request_relaunch,
+    set_active_profile,
+)
 
 POSTER_CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 POSTER_CACHE_PURGE_INTERVAL_SECONDS = 24 * 60 * 60
@@ -415,6 +445,13 @@ def _detect_lan_ip() -> str:
 
 
 def build_application() -> tuple[QApplication, SettingsRepository, AppLogService]:
+    # --profile <id> 是我们自己的参数,先摘掉再交给 QApplication。
+    # 重启票据只在本进程用一次:读走即从环境里删掉,免得之后拉起的
+    # yt-dlp、Node 等子进程继承下去。
+    remaining_argv, requested_profile_id = extract_launch_options(sys.argv)
+    if remaining_argv != sys.argv:
+        sys.argv[:] = remaining_argv
+    unlock_ticket = os.environ.pop(UNLOCK_TICKET_ENV, None)
     app_instance_getter = getattr(QApplication, "instance", None)
     app = app_instance_getter() if callable(app_instance_getter) else None
     if app is None:
@@ -429,6 +466,11 @@ def build_application() -> tuple[QApplication, SettingsRepository, AppLogService
     if hasattr(app, "setApplicationVersion"):
         app.setApplicationVersion(resolve_app_version())
     app.setWindowIcon(load_icon(_app_icon_path()))
+    _bootstrap_active_profile(
+        app,
+        requested_profile_id=requested_profile_id,
+        unlock_ticket=unlock_ticket,
+    )
     data_dir = app_data_dir()
     repo = SettingsRepository(data_dir / "app.db")
     config = repo.load_config()
@@ -452,6 +494,46 @@ def build_application() -> tuple[QApplication, SettingsRepository, AppLogService
         extra={"log_category": "app", "log_source": "app"},
     )
     return app, repo, app_log_service
+
+
+def _bootstrap_active_profile(
+    app: QApplication,
+    *,
+    requested_profile_id: str | None,
+    unlock_ticket: str | None,
+) -> ActiveProfile:
+    """启动时决定进入哪个 profile,并把数据目录指向它。
+
+    只有一个未上锁的 profile 时不弹界面、不写注册表,与引入 profile 之前完全一致。
+    需要选择或解锁时弹启动闸门;用户取消则抛 ProfileGateCancelled,应用直接退出。
+    """
+    # 此时还没激活任何 profile,app_data_dir()/app_cache_dir() 就是数据根与缓存根。
+    store = ProfileStore(app_data_dir(), app_cache_dir())
+    record = store.resolve_startup(
+        requested_id=requested_profile_id,
+        unlock_ticket=unlock_ticket,
+    )
+    if record is None:
+        install_theme(app, ThemeManager(), "system")
+        record = run_profile_gate(store, requested_id=requested_profile_id)
+        if record is None:
+            raise ProfileGateCancelled("profile gate cancelled")
+    set_active_profile_paths(
+        data_dir=None if record.is_default else store.data_dir(record.id)
+    )
+    active = set_active_profile(record)
+    store.set_active(record.id)
+    if unlock_ticket:
+        # 票据命中即被消费,落盘让它只能用一次。
+        store.save()
+    logger.info(
+        "Active profile id=%s name=%s is_default=%s",
+        record.id,
+        record.name,
+        record.is_default,
+        extra={"log_category": "app", "log_source": "app"},
+    )
+    return active
 
 
 def apply_saved_theme(app: QApplication | None, repo: SettingsRepository) -> str:
@@ -481,10 +563,18 @@ class AppCoordinator(QObject):
         repo: SettingsRepository,
         *,
         app_log_service: AppLogService | None = None,
+        profile: ActiveProfile | None = None,
     ) -> None:
         super().__init__()
         self.repo = repo
         self._app_log_service = app_log_service
+        # 所在 profile 由启动装配设置;直接构造时(测试、旧调用方)就是默认 profile。
+        self._profile = profile or get_active_profile()
+        self._profile_store_factory = lambda: ProfileStore(
+            app_root_data_dir(),
+            app_root_cache_dir(),
+            session_profile_id=self._profile.id,
+        )
         self.login_window: LoginWindow | None = None
         self.main_window: MainWindow | None = None
         self._playback_sync_service: PlaybackHistorySyncService | None = None
@@ -537,7 +627,9 @@ class AppCoordinator(QObject):
             self._favorites_repository = FavoritesRepository(repo.database_path)
             self._following_repository = FollowingRepository(repo.database_path)
             self._favorite_tmdb_binding_repository = FavoriteTMDBBindingRepository(repo.database_path)
-            cache_dir = app_cache_dir() / "plugins"
+            # 缓存各 profile 共用。插件源码缓存按插件行 id 命名、运行时目录存站点 cookie,
+            # 各 profile 的行 id 会重叠,非默认 profile 的那一份收在 plugins/profiles/<id>/ 下。
+            cache_dir = plugin_cache_dir_under(app_cache_dir(), self._profile.id)
             self._plugin_loader = self._build_spider_plugin_loader(cache_dir)
             self._plugin_manager = SpiderPluginManager(
                 self._plugin_repository,
@@ -2235,7 +2327,11 @@ class AppCoordinator(QObject):
             self.repo,
             lambda base_url: ApiClient(base_url, proxy_decider=self._build_proxy_decider()),
         )
-        self.login_window = LoginWindow(login_controller)
+        self.login_window = LoginWindow(
+            login_controller,
+            profile_name=self._profile.name,
+            on_switch_profile=self.open_profile_picker,
+        )
         if error_message and hasattr(self.login_window, "set_error_message"):
             self.login_window.set_error_message(error_message)
         self.login_window.login_succeeded.connect(self._handle_login_succeeded)
@@ -2516,7 +2612,11 @@ class AppCoordinator(QObject):
             ),
         )
         pansou_controller = PansouController(browse_controller) if bool(capabilities.get("pansou")) else None
-        history_controller = HistoryController(self._api_client, self._playback_history_repository)
+        history_controller = HistoryController(
+            self._api_client,
+            self._playback_history_repository,
+            remote_sync_enabled=self._profile.is_default,
+        )
         favorites_controller = FavoritesController(
             self._favorites_repository,
             detail_loader_by_source={
@@ -2592,7 +2692,8 @@ class AppCoordinator(QObject):
             BangumiCommentsClient(proxy_decider=self._build_proxy_decider()),
         )
         self._stop_playback_sync_service()
-        if self._playback_history_repository is not None:
+        if self._playback_history_repository is not None and self._profile.is_default:
+            # 只有默认 profile 参与远程播放进度同步;其他 profile 的播放记录只留本地。
             self._playback_sync_service = PlaybackHistorySyncService(
                 self._api_client,
                 self._playback_history_repository,
@@ -2690,6 +2791,8 @@ class AppCoordinator(QObject):
             episode_title_override_repository=self._episode_title_override_repository,
             danmaku_preference_store=self._danmaku_preference_store,
             source_health_store=self._source_health_store,
+            profile_name=self._profile.name,
+            open_profile_picker=self.open_profile_picker,
         )
         self.main_window.logout_requested.connect(self._handle_logout_requested)
         if following_update_service is not None:
@@ -2892,6 +2995,69 @@ class AppCoordinator(QObject):
         self.repo.clear_token()
         widget = self._show_login()
         widget.show()
+
+    def open_profile_picker(self) -> None:
+        """主窗口/登录窗的"切换 profile"入口:选目标、验密码,然后重启进入。"""
+        store = self._profile_store_factory()
+        parent = self.main_window if self.main_window is not None else self.login_window
+        dialog = ProfilePickerDialog(
+            store,
+            mode=PICKER_MODE_SWITCH,
+            current_id=self._profile.id,
+            parent=parent,
+        )
+        dialog.exec()
+        target = dialog.selected
+        if target is None or target.id == self._profile.id:
+            return
+        if not self._confirm_profile_switch(target, parent=parent):
+            return
+        # 目标上锁时它刚在对话框里验过密码:发一张一次性票据,新进程凭它免于再问一遍。
+        ticket = store.issue_unlock_ticket(target.id) if target.has_password else ""
+        store.save()
+        request_relaunch(target.id, ticket)
+        self._quit_for_profile_switch()
+
+    def _confirm_profile_switch(self, target: ProfileRecord, *, parent=None) -> bool:
+        main_window = self.main_window
+        media_window_open = main_window is not None and (
+            getattr(main_window, "player_window", None) is not None
+            or getattr(main_window, "manga_window", None) is not None
+        )
+        if not media_window_open:
+            return True
+        return (
+            QMessageBox.question(
+                parent,
+                "切换 profile",
+                f"切换到“{target.name}”需要重启应用，正在播放的内容会停止。继续吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            == QMessageBox.StandardButton.Yes
+        )
+
+    def _quit_for_profile_switch(self) -> None:
+        """让各窗口按各自的退出路径收尾(上报进度、落盘几何),最后退出事件循环。
+
+        真正的重启在 main() 里等 coordinator.close() 跑完才做,免得两个进程抢代理端口。
+        """
+        main_window = self.main_window
+        if main_window is not None:
+            for window in (
+                getattr(main_window, "manga_window", None),
+                getattr(main_window, "player_window", None),
+            ):
+                quit_window = getattr(window, "_quit_application", None)
+                if callable(quit_window):
+                    quit_window()
+            quit_main = getattr(main_window, "_quit_application", None)
+            if callable(quit_main):
+                quit_main()
+                return
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def close(self) -> None:
         self._stop_playback_sync_service()

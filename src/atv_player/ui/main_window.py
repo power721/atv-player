@@ -1486,6 +1486,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     _LIVE_SOURCE_MANAGER_ICON_PATH = _ICONS_DIR / "live-source.svg"
     _ADVANCED_SETTINGS_ICON_PATH = _ICONS_DIR / "sliders.svg"
     _LOGOUT_ICON_PATH = _ICONS_DIR / "logout.svg"
+    _PROFILE_ICON_PATH = _ICONS_DIR / "user.svg"
 
     def __init__(
             self,
@@ -1553,12 +1554,17 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             vod_token_options: list[str] | None = None,
             can_select_vod_token: bool = False,
             on_vod_token_changed=None,
+            profile_name: str = "",
+            open_profile_picker=None,
     ) -> None:
         super().__init__(title="alist-tvbox Desktop Player", resizable=True)
         self._init_async_guard()
         self._save_config = save_config or (lambda: None)
         self._apply_application_theme = apply_theme or (lambda: None)
         self._app_log_service = app_log_service
+        self._profile_name = profile_name
+        # 不传入口就不显示 profile 按钮(测试与旧调用方的标题栏保持原样)。
+        self._open_profile_picker = open_profile_picker
         self._following_update_service = following_update_service
         self._m3u8_ad_filter = m3u8_ad_filter
         self._playback_parser_service = playback_parser_service
@@ -1655,6 +1661,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.plugin_manager_button = QPushButton("")
         self.live_source_manager_button = QPushButton("")
         self.advanced_settings_button = QPushButton("")
+        self.profile_button = QPushButton("")
         self.logout_button = QPushButton("")
         self.header_action_separators = [self._create_header_action_separator() for _ in range(2)]
         self.browse_page = BrowsePage(browse_controller, config=config, save_config=self._save_config)
@@ -1942,6 +1949,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._configure_header_icon_button(self.live_source_manager_button, "直播源管理")
         self._configure_header_icon_button(self.advanced_settings_button, "高级设置")
         self._configure_header_icon_button(self.logout_button, "退出登录")
+        self._configure_header_icon_button(
+            self.profile_button, self._profile_button_tooltip()
+        )
+        self.profile_button.setVisible(self._open_profile_picker is not None)
         self._apply_global_search_button_theme()
         self.global_search_status_label.setWordWrap(True)
         self.global_search_clear_button.setEnabled(False)
@@ -2019,6 +2030,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._builtin_tab_definitions = self._build_builtin_tab_definitions()
         self._rebuild_spider_plugin_tabs()
         self.logout_button.clicked.connect(self.logout_requested.emit)
+        if self._open_profile_picker is not None:
+            self.profile_button.clicked.connect(lambda: self._open_profile_picker())
         self.plugin_overflow_button.clicked.connect(self._toggle_plugin_overflow_drawer)
         self.nav_tabs.tab_bar.customContextMenuRequested.connect(self._handle_tab_context_menu_requested)
         self._plugin_overflow_drawer.plugin_selected.connect(self._handle_hidden_plugin_selected)
@@ -2075,6 +2088,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.header_layout.addWidget(self.live_source_manager_button)
         self.header_layout.addWidget(self.advanced_settings_button)
         self.header_layout.addWidget(self.header_action_separators[1])
+        self.header_layout.addWidget(self.profile_button)
         self.header_layout.addWidget(self.logout_button)
         container = QWidget()
         container_layout = QVBoxLayout(container)
@@ -2315,6 +2329,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         button.setIconSize(QSize(20, 20))
         button.setCursor(Qt.CursorShape.PointingHandCursor)
 
+    def _profile_button_tooltip(self) -> str:
+        return f"Profile：{self._profile_name}" if self._profile_name else "Profile"
+
     def _create_header_action_separator(self) -> QFrame:
         separator = QFrame(self)
         separator.setObjectName("headerActionSeparator")
@@ -2334,6 +2351,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self.plugin_manager_button: self._PLUGIN_MANAGER_ICON_PATH,
             self.live_source_manager_button: self._LIVE_SOURCE_MANAGER_ICON_PATH,
             self.advanced_settings_button: self._ADVANCED_SETTINGS_ICON_PATH,
+            self.profile_button: self._PROFILE_ICON_PATH,
             self.logout_button: self._LOGOUT_ICON_PATH,
         }
         for button, icon_path in button_icons.items():
@@ -7677,6 +7695,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         lines.append(f"Qt 平台: {QGuiApplication.platformName() or '不可用'}")
         lines.append(f"CPU 架构: {platform.machine() or '不可用'}")
         lines.append(f"可执行文件: {executable_path or '不可用'}")
+        if self._profile_name:
+            lines.append(f"Profile: {self._profile_name}")
         lines.append(f"数据目录: {app_data_dir()}")
         lines.append(f"缓存目录: {app_cache_dir()}")
         return "\n".join(lines)

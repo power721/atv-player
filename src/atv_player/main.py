@@ -7,6 +7,7 @@ from pathlib import Path
 
 from atv_player.app import AppCoordinator, build_application
 from atv_player.logging_utils import configure_logging
+from atv_player.user_profiles import ProfileGateCancelled, run_pending_relaunch
 
 
 def _profile_mode() -> str | None:
@@ -40,10 +41,7 @@ def _build_and_show() -> tuple[object, object]:
     return app, coordinator
 
 
-def main() -> int:
-    configure_logging("INFO")
-    profile_mode = _profile_mode()
-
+def _run(profile_mode: str | None) -> int:
     if profile_mode == "startup":
         profiler = cProfile.Profile()
         app, coordinator = profiler.runcall(_build_and_show)
@@ -68,6 +66,20 @@ def main() -> int:
         return app.exec()
     finally:
         coordinator.close()
+
+
+def main() -> int:
+    configure_logging("INFO")
+    profile_mode = _profile_mode()
+    try:
+        return _run(profile_mode)
+    except ProfileGateCancelled:
+        # 启动闸门上点了取消:哪个 profile 都没进入,直接退出。
+        return 0
+    finally:
+        # 切换 profile 走重启:等应用完全退出(coordinator.close() 已跑完)再拉起新进程,
+        # 免得新旧两个进程同时占着本地代理端口。
+        run_pending_relaunch()
 
 
 if __name__ == "__main__":
