@@ -1,11 +1,15 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
+import threading
 
+import httpx
 import pytest
 import atv_player.ui.poster_loader as poster_loader_module
 from PySide6.QtCore import QSize
 from PySide6.QtGui import QImage
 
+from atv_player.image_headers import register_pic_headers
 from atv_player.network_proxy import ProxyConfig, ProxyDecider
 from atv_player.ui.poster_loader import (
     build_poster_request_headers,
@@ -397,3 +401,123 @@ def test_poster_cache_dir_uses_shared_cache_helper(monkeypatch, tmp_path) -> Non
 
     assert cache_dir == tmp_path / "cache-root" / "posters"
     assert cache_dir.is_dir()
+
+
+def test_build_poster_request_headers_overrides_defaults_with_declared_headers() -> None:
+    headers = build_poster_request_headers(
+        "http://pic8.iqiyipic.com/image/demo.jpg",
+        {"referer": "https://my.example/", "Cookie": "sid=abc", "X-Sign": "1"},
+    )
+
+    assert headers == {
+        "referer": "https://my.example/",
+        "User-Agent": poster_loader_module.POSTER_USER_AGENT,
+        "Cookie": "sid=abc",
+        "X-Sign": "1",
+    }
+
+
+def test_build_poster_request_headers_drops_header_declared_empty() -> None:
+    headers = build_poster_request_headers("https://inews.gtimg.com/om_ls/example/0", {"Referer": ""})
+
+    assert "Referer" not in headers
+    assert headers["User-Agent"] == poster_loader_module.POSTER_USER_AGENT
+
+
+def test_load_remote_poster_image_sends_headers_declared_for_image_host(monkeypatch, tmp_path) -> None:
+    cache_dir = tmp_path / "posters"
+    monkeypatch.setattr(poster_loader_module, "poster_cache_dir", lambda: cache_dir)
+    register_pic_headers("7", {"img.example.com": {"Cookie": "sid=abc"}})
+    seen: dict[str, object] = {}
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float, follow_redirects: bool = False, **kwargs):
+        seen.update({"url": url, "headers": headers})
+        return FakeResponse(_png_bytes())
+
+    loaded = load_remote_poster_image("https://cdn.img.example.com/a.jpg", QSize(90, 130), get=fake_get)
+
+    assert loaded is not None
+    # 请求地址保持干净,声明的头只发给点名的图床(含子域名),其余沿用默认
+    assert seen["url"] == "https://cdn.img.example.com/a.jpg"
+    assert seen["headers"] == {
+        "Referer": "https://movie.douban.com/",
+        "User-Agent": poster_loader_module.POSTER_USER_AGENT,
+        "Cookie": "sid=abc",
+    }
+
+
+def test_load_remote_poster_image_leaves_other_hosts_untouched(monkeypatch, tmp_path) -> None:
+    cache_dir = tmp_path / "posters"
+    monkeypatch.setattr(poster_loader_module, "poster_cache_dir", lambda: cache_dir)
+    register_pic_headers("7", {"img.example.com": {"Cookie": "sid=abc"}})
+    seen: dict[str, object] = {}
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float, follow_redirects: bool = False, **kwargs):
+        seen.update({"headers": headers})
+        return FakeResponse(_png_bytes())
+
+    load_remote_poster_image("https://other.example.net/a.jpg", QSize(90, 130), get=fake_get)
+
+    assert seen["headers"] == {
+        "Referer": "https://movie.douban.com/",
+        "User-Agent": poster_loader_module.POSTER_USER_AGENT,
+    }
+
+
+def test_load_remote_poster_image_scopes_cache_by_declared_headers(monkeypatch, tmp_path) -> None:
+    cache_dir = tmp_path / "posters"
+    monkeypatch.setattr(poster_loader_module, "poster_cache_dir", lambda: cache_dir)
+    cookies_seen: list[str] = []
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float, follow_redirects: bool = False, **kwargs):
+        cookies_seen.append(headers.get("Cookie", ""))
+        return FakeResponse(_png_bytes())
+
+    url = "https://img.example.com/a.jpg"
+    register_pic_headers("7", {"img.example.com": {"Cookie": "sid=one"}})
+    load_remote_poster_image(url, QSize(90, 130), get=fake_get)
+    load_remote_poster_image(url, QSize(90, 130), get=fake_get)  # 同一份声明命中缓存
+
+    register_pic_headers("7", {"img.example.com": {"Cookie": "sid=two"}})
+    load_remote_poster_image(url, QSize(90, 130), get=fake_get)
+
+    assert cookies_seen == ["sid=one", "sid=two"]
+
+
+def test_load_remote_poster_image_fetches_cookie_protected_image(monkeypatch, tmp_path) -> None:
+    png = _png_bytes()
+
+    class CookieRequiredHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.headers.get("Cookie") != "sid=abc":
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+
+        def log_message(self, *args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), CookieRequiredHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # trust_env=False:不让环境里的代理设置截走回环请求
+    client = httpx.Client(trust_env=False)
+    monkeypatch.setattr(poster_loader_module, "poster_cache_dir", lambda: tmp_path / "posters")
+    url = f"http://127.0.0.1:{server.server_address[1]}/cover.png"
+    try:
+        assert load_remote_poster_image(url, QSize(90, 130), get=client.get) is None
+
+        register_pic_headers("7", {"127.0.0.1": {"Cookie": "sid=abc"}})
+        loaded = load_remote_poster_image(url, QSize(90, 130), get=client.get)
+    finally:
+        client.close()
+        server.shutdown()
+        server.server_close()
+
+    assert loaded is not None
+    assert loaded.isNull() is False

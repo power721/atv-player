@@ -15,6 +15,12 @@ from urllib.parse import urlparse
 import httpx
 
 import atv_player.plugins.compat.base.spider as compat_spider_module
+from atv_player.image_headers import (
+    PIC_HEADERS_STORE_FILENAME,
+    attach_pic_headers_store,
+    forget_pic_headers,
+    register_pic_headers,
+)
 from atv_player.models import SpiderPluginConfig
 from atv_player.network_proxy import ProxyDecider, build_httpx_kwargs_for_url
 from atv_player.plugins.compat.base.spider import Spider as CompatSpider
@@ -71,6 +77,14 @@ def _source_uses_new_api(source_text: str) -> bool:
     return any(marker in source_text for marker in _NEW_API_MARKERS)
 
 
+def _spider_declares_pic_headers(spider) -> bool:
+    """getPicHeaders 覆写探测(基类默认不算,旧爬虫零开销)。"""
+    getter = getattr(type(spider), "getPicHeaders", None)
+    if not callable(getter):
+        return False
+    return getter is not CompatSpider.getPicHeaders
+
+
 def _release_plugin_runtime_safe(runtime: Runtime | None) -> None:
     if runtime is None:
         return
@@ -94,6 +108,8 @@ class LoadedSpiderPlugin:
     initialize_spider: Callable[[], None] | None = None
     runtime: Runtime | None = None
     release: Callable[[], None] | None = None
+    # 把爬虫声明的图片请求头同步到宿主注册表;未声明的爬虫是 no-op
+    refresh_pic_headers: Callable[[], None] | None = None
 
 
 class SpiderPluginLoader:
@@ -122,6 +138,8 @@ class SpiderPluginLoader:
     ) -> LoadedSpiderPlugin:
         compat_spider_module.set_cache_root(self._cache_dir / "spider-cache")
         self._install_compat_modules()
+        # 图片请求头声明按 profile 的插件缓存目录落盘
+        attach_pic_headers_store(self._cache_dir / PIC_HEADERS_STORE_FILENAME)
         source_path = self._resolve_source_path(config, force_refresh=force_refresh)
         module_name = f"spider_plugin_{config.id}_{source_path.stem}"
         source_language = self._detect_source_language(source_path)
@@ -192,6 +210,31 @@ class SpiderPluginLoader:
                 if cleaned:
                     categories = ",".join(dict.fromkeys(cleaned))
             spider = spider_cls()
+        declares_pic_headers = _spider_declares_pic_headers(spider)
+        if not declares_pic_headers:
+            # 从没声明/不再声明:清掉上次会话落盘的旧 cookie
+            forget_pic_headers(str(config.id))
+
+        def refresh_pic_headers() -> None:
+            if not declares_pic_headers:
+                return
+            try:
+                declarations = spider.getPicHeaders()
+            except Exception:
+                logger.warning(
+                    "Spider pic headers declaration failed id=%s", config.id, exc_info=True
+                )
+                return
+            if not isinstance(declarations, dict):
+                # 形状不对只告警,沿用上一次的声明;空字典才算撤回
+                logger.warning(
+                    "Spider pic headers declaration failed id=%s: expected a dict, got %s",
+                    config.id,
+                    type(declarations).__name__,
+                )
+                return
+            register_pic_headers(str(config.id), declarations)
+
         initialized = False
         initialize_lock = threading.Lock()
 
@@ -209,6 +252,7 @@ class SpiderPluginLoader:
                 if hasattr(spider, "init"):
                     spider.init(config.config_text)
                 initialized = True
+                refresh_pic_headers()
 
         if initialize:
             initialize_spider()
@@ -281,6 +325,7 @@ class SpiderPluginLoader:
             initialize_spider=initialize_spider,
             runtime=spider_runtime,
             release=release,
+            refresh_pic_headers=refresh_pic_headers,
         )
 
     def _build_site_runtime(

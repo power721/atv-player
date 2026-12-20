@@ -12,6 +12,7 @@ import httpx
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QImage
 
+from atv_player.image_headers import lookup_pic_headers
 from atv_player.network_proxy import ProxyDecider, build_httpx_kwargs_for_url
 from atv_player.paths import app_cache_dir
 
@@ -78,7 +79,7 @@ def normalize_poster_url(source: str) -> str:
     return normalized
 
 
-def build_poster_request_headers(image_url: str) -> dict[str, str]:
+def _default_poster_request_headers(image_url: str) -> dict[str, str]:
     referer = DEFAULT_POSTER_REFERER
     if "ytimg.com" in image_url:
         referer = "https://www.youtube.com/"
@@ -104,6 +105,33 @@ def build_poster_request_headers(image_url: str) -> dict[str, str]:
         "Referer": referer,
         "User-Agent": POSTER_USER_AGENT,
     }
+
+
+def build_poster_request_headers(
+    image_url: str, declared: dict[str, str] | None = None
+) -> dict[str, str]:
+    """按域名给默认 Referer/UA,再用爬虫声明的头覆盖(键不分大小写;空值=不发该头)。"""
+    merged = dict(_default_poster_request_headers(image_url))
+    for name, value in (declared or {}).items():
+        for existing in [key for key in merged if key.lower() == name.lower()]:
+            del merged[existing]
+        if value != "":
+            merged[name] = value
+    return merged
+
+
+def _poster_cache_key(image_url: str, declared: dict[str, str]) -> str:
+    """海报缓存键:无声明头就是地址本身;有则带声明摘要。
+
+    海报缓存各 profile 共享,不同 cookie(换账号)不能共用同一张缓存图,登录前
+    拿到的占位图也不会在登录后继续命中。
+    """
+    if not declared:
+        return image_url
+    digest = sha256(
+        json.dumps(declared, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"{image_url}#{digest}"
 
 
 def poster_cache_dir() -> Path:
@@ -217,7 +245,8 @@ def load_remote_poster_image(
     if not normalized_url:
         return None
 
-    cache_path = poster_cache_path(normalized_url)
+    declared_headers = lookup_pic_headers(normalized_url)
+    cache_path = poster_cache_path(_poster_cache_key(normalized_url, declared_headers))
     cached_image = _load_cached_poster_image(cache_path, target_size)
     if cached_image is not None:
         return cached_image
@@ -225,7 +254,7 @@ def load_remote_poster_image(
     try:
         response = get(
             normalized_url,
-            headers=build_poster_request_headers(normalized_url),
+            headers=build_poster_request_headers(normalized_url, declared_headers),
             timeout=timeout,
             follow_redirects=True,
             **build_httpx_kwargs_for_url(_effective_proxy_decider(proxy_decider), normalized_url),

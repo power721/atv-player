@@ -3,10 +3,14 @@ from pathlib import Path
 
 import httpx
 import pytest
+from PySide6.QtCore import QBuffer, QByteArray, QIODeviceBase, QSize
+from PySide6.QtGui import QImage
 
 import atv_player.danmaku.cache as danmaku_cache_module
 import atv_player.danmaku.preferences as danmaku_preferences_module
 import atv_player.plugins.controller as spider_controller_module
+import atv_player.ui.poster_loader as poster_loader_module
+from atv_player.image_headers import lookup_pic_headers, register_pic_headers
 from atv_player.local_playback_history import LocalPlaybackHistoryRepository
 from atv_player.models import PlayItem
 from atv_player.danmaku.models import DanmakuSourceGroup, DanmakuSourceOption, DanmakuSourceSearchResult
@@ -18,8 +22,9 @@ from atv_player.models import (
     SpiderPluginImportResult,
 )
 from atv_player.plugins import SpiderPluginManager
-from atv_player.plugins.loader import LoadedSpiderPlugin
+from atv_player.plugins.loader import LoadedSpiderPlugin, SpiderPluginLoader
 from atv_player.plugins.repository import SpiderPluginRepository
+from atv_player.ui.poster_loader import load_remote_poster_image
 
 GITHUB_REPO_V3_MANIFEST_URL = "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v3.json"
 GITHUB_REPO_V2_MANIFEST_URL = "https://raw.githubusercontent.com/har01d5/tvbox/master/spiders_v2.json"
@@ -1708,3 +1713,101 @@ def test_manager_load_enabled_plugins_persists_manual_danmaku_source_preference_
     second_controller.refresh_danmaku_sources(restarted_item)
 
     assert restarted_item.selected_danmaku_url == "https://v.qq.com/manual"
+
+
+def test_manager_wires_pic_headers_refresher_into_plugin_controller(tmp_path: Path) -> None:
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    plugin = repository.add_plugin("local", "/plugins/demo.py", "演示插件")
+    refreshed: list[int] = []
+
+    class DeclaringLoader(FakeLoader):
+        def load(
+            self,
+            config: SpiderPluginConfig,
+            force_refresh: bool = False,
+            initialize: bool = True,
+        ) -> LoadedSpiderPlugin:
+            loaded = super().load(config, force_refresh, initialize)
+            return LoadedSpiderPlugin(
+                config=loaded.config,
+                spider=FakeSpider(),
+                plugin_name=loaded.plugin_name,
+                search_enabled=loaded.search_enabled,
+                refresh_pic_headers=lambda: refreshed.append(config.id),
+            )
+
+    manager = SpiderPluginManager(repository, DeclaringLoader())
+    controller = manager.load_plugins([plugin.id])[0].controller
+
+    controller.load_categories()
+
+    assert refreshed == [plugin.id]
+
+
+def test_manager_delete_plugin_forgets_declared_pic_headers(tmp_path: Path) -> None:
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    plugin = repository.add_plugin("local", "/plugins/demo.py", "演示插件")
+    register_pic_headers(str(plugin.id), {"img.example.com": {"Cookie": "sid=abc"}})
+    manager = SpiderPluginManager(repository, FakeLoader())
+
+    manager.delete_plugin(plugin.id)
+
+    assert lookup_pic_headers("https://img.example.com/a.jpg") == {}
+
+
+def test_declared_pic_headers_flow_from_real_plugin_to_poster_loader(tmp_path: Path, monkeypatch) -> None:
+    # 真实 loader + manager + controller + poster_loader 全链路:cookie 来自插件配置文本
+    plugin_path = tmp_path / "封面站.py"
+    plugin_path.write_text(
+        """
+from base.spider import Spider
+
+class Spider(Spider):
+    def init(self, extend=""):
+        self.cookie = extend or ""
+
+    def getPicHeaders(self):
+        return {"img.example.com": {"Cookie": "sid=" + self.cookie}}
+
+    def homeContent(self, filter):
+        return {
+            "class": [],
+            "list": [{"vod_id": "1", "vod_name": "封面", "vod_pic": "https://img.example.com/a.jpg"}],
+        }
+""",
+        encoding="utf-8",
+    )
+    repository = SpiderPluginRepository(tmp_path / "app.db")
+    plugin = repository.add_plugin("local", str(plugin_path), "封面站")
+    manager = SpiderPluginManager(repository, SpiderPluginLoader(cache_dir=tmp_path / "cache"))
+    manager.set_plugin_config(plugin.id, "abc")
+
+    controller = manager.load_plugins([plugin.id])[0].controller
+    items, _ = controller.load_items("home", 1)
+
+    source = QImage(4, 6, QImage.Format.Format_RGB32)
+    source.fill(0x00FF00)
+    data = QByteArray()
+    buffer = QBuffer(data)
+    buffer.open(QIODeviceBase.OpenModeFlag.WriteOnly)
+    source.save(buffer, "PNG")
+    monkeypatch.setattr(poster_loader_module, "poster_cache_dir", lambda: tmp_path / "posters")
+    seen: dict[str, object] = {}
+
+    class FakeResponse:
+        def __init__(self, content: bytes) -> None:
+            self.content = content
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_get(url: str, headers: dict[str, str], timeout: float, follow_redirects: bool = False, **kwargs):
+        seen.update({"url": url, "headers": headers})
+        return FakeResponse(bytes(data))
+
+    loaded = load_remote_poster_image(items[0].vod_pic, QSize(90, 130), get=fake_get)
+
+    assert seen["url"] == "https://img.example.com/a.jpg"
+    assert seen["headers"]["Cookie"] == "sid=abc"
+    assert loaded is not None
+    assert loaded.isNull() is False

@@ -4,6 +4,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 import atv_player.danmaku.cache as danmaku_cache_module
+import atv_player.image_headers as image_headers_module
 import atv_player.plugins.compat.base.spider as spider_base_module
 import atv_player.ui.poster_loader as poster_loader_module
 
@@ -29,6 +30,13 @@ def isolate_proxy_decider_loaders():
     poster_loader_module.set_proxy_decider_loader(None)
     spider_base_module.set_proxy_decider_loader(None)
     spider_base_module.set_proxy_server_provider(None)
+
+
+@pytest.fixture(autouse=True)
+def isolate_pic_headers_registry():
+    image_headers_module.reset_pic_headers()
+    yield
+    image_headers_module.reset_pic_headers()
 
 
 @pytest.fixture(autouse=True)

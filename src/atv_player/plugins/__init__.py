@@ -13,6 +13,7 @@ from urllib.parse import quote, unquote, urljoin, urlparse
 import httpx
 
 from atv_player.danmaku.preferences import DanmakuSeriesPreferenceStore
+from atv_player.image_headers import forget_pic_headers
 from atv_player.models import (
     DoubanCategory,
     SpiderPluginAction,
@@ -453,6 +454,8 @@ class SpiderPluginManager:
             loaded = self._proxy_registry.pop(plugin_id, None)
         if loaded is not None:
             self._release_loaded(loaded)
+        # 声明的封面 cookie 连落盘一起清
+        forget_pic_headers(str(plugin_id))
         self._repository.delete_plugin(plugin_id)
 
     def list_logs(self, plugin_id: int):
@@ -567,6 +570,7 @@ class SpiderPluginManager:
             danmaku_service=self._danmaku_service,
             danmaku_preference_store=self._danmaku_preference_store,
             spider_initializer=loaded.initialize_spider,
+            pic_headers_refresher=getattr(loaded, "refresh_pic_headers", None),
             plugin_log_writer=lambda message, plugin_id=plugin.id: self._append_plugin_log(plugin_id, "info", message),
             playback_history_loader=None
             if self._playback_history_repository is None

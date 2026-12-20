@@ -8189,3 +8189,25 @@ def test_controller_spider_comments_loader_failure_returns_none() -> None:
     request = controller.build_request("/detail/1")
 
     assert request.spider_comments_loader(request.playlist[0], "fail") is None
+
+
+def test_controller_refreshes_pic_headers_after_each_content_payload() -> None:
+    refreshed: list[int] = []
+    controller = SpiderPluginController(
+        FakeSpider(),
+        plugin_name="封面插件",
+        search_enabled=True,
+        pic_headers_refresher=lambda: refreshed.append(1),
+    )
+
+    # homeContent / detailContent / categoryContent 各返回后都刷新一次声明
+    controller.load_categories()
+    after_home = len(refreshed)
+    assert after_home == 1
+
+    controller.build_request("/detail/1")
+    after_detail = len(refreshed)
+    assert after_detail > after_home
+
+    controller.load_items("hot", 1)
+    assert len(refreshed) > after_detail

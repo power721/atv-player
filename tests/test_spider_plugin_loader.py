@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from atv_player.models import SpiderPluginConfig
+from atv_player.image_headers import lookup_pic_headers, reset_pic_headers
 from atv_player.network_proxy import ProxyConfig, ProxyDecider
 from atv_player.plugins.loader import SpiderPluginLoader
 from atv_player.plugins.compat.base.spider import Spider, set_proxy_decider_loader
@@ -939,3 +940,141 @@ def test_loader_reports_missing_spider_class_after_secspider_decrypt(tmp_path: P
 
     with pytest.raises(ValueError, match="缺少 Spider 类"):
         loader.load(config)
+
+
+PIC_HEADERS_PLUGIN_SOURCE = """
+from base.spider import Spider
+
+class Spider(Spider):
+    def __init__(self):
+        self.cookie = ""
+
+    def init(self, extend=""):
+        self.cookie = extend
+
+    def getPicHeaders(self):
+        return {"img.example.com": {"Cookie": "sid=" + self.cookie}}
+"""
+
+PIC_HEADERS_RAISING_SOURCE = PIC_HEADERS_PLUGIN_SOURCE.replace(
+    'return {"img.example.com": {"Cookie": "sid=" + self.cookie}}',
+    'raise RuntimeError("boom")',
+)
+PIC_HEADERS_URL = "https://img.example.com/a.jpg"
+
+
+def _write_pic_headers_plugin(tmp_path: Path, source: str = PIC_HEADERS_PLUGIN_SOURCE) -> SpiderPluginConfig:
+    plugin_path = tmp_path / "封面站.py"
+    plugin_path.write_text(source, encoding="utf-8")
+    return SpiderPluginConfig(
+        id=5,
+        source_type="local",
+        source_value=str(plugin_path),
+        config_text="abc",
+    )
+
+
+def test_loader_registers_declared_pic_headers_after_init(tmp_path: Path) -> None:
+    config = _write_pic_headers_plugin(tmp_path)
+    loader = SpiderPluginLoader(cache_dir=tmp_path / "cache")
+
+    loader.load(config)
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {"Cookie": "sid=abc"}
+
+
+def test_loader_defers_pic_headers_registration_until_init(tmp_path: Path) -> None:
+    config = _write_pic_headers_plugin(tmp_path)
+    loader = SpiderPluginLoader(cache_dir=tmp_path / "cache")
+
+    loaded = loader.load(config, initialize=False)
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {}
+
+    loaded.initialize_spider()
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {"Cookie": "sid=abc"}
+
+
+def test_loader_refreshes_pic_headers_when_spider_cookie_changes(tmp_path: Path) -> None:
+    config = _write_pic_headers_plugin(tmp_path)
+    loader = SpiderPluginLoader(cache_dir=tmp_path / "cache")
+    loaded = loader.load(config)
+
+    loaded.spider.cookie = "rotated"
+    loaded.refresh_pic_headers()
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {"Cookie": "sid=rotated"}
+
+
+def test_loader_reads_pic_headers_persisted_by_previous_session(tmp_path: Path) -> None:
+    # Windows 启动不初始化插件:上次会话落盘的声明在 init 之前就得可用
+    config = _write_pic_headers_plugin(tmp_path)
+    cache_dir = tmp_path / "cache"
+    SpiderPluginLoader(cache_dir=cache_dir).load(config)
+    reset_pic_headers()  # 模拟重启后的空注册表
+
+    SpiderPluginLoader(cache_dir=cache_dir).load(config, initialize=False)
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {"Cookie": "sid=abc"}
+
+
+def test_loader_forgets_stale_pic_headers_when_spider_stops_declaring(tmp_path: Path) -> None:
+    config = _write_pic_headers_plugin(tmp_path)
+    cache_dir = tmp_path / "cache"
+    SpiderPluginLoader(cache_dir=cache_dir).load(config)
+
+    # 源码更新后不再声明:即使这次没初始化,旧 cookie 也不能继续发
+    Path(config.source_value).write_text(PLUGIN_SOURCE, encoding="utf-8")
+    SpiderPluginLoader(cache_dir=cache_dir).load(config, initialize=False)
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {}
+    assert '"5"' not in (cache_dir / "pic-headers.json").read_text(encoding="utf-8")
+
+
+def test_loader_keeps_previous_pic_headers_when_declaration_raises(tmp_path: Path, caplog) -> None:
+    config = _write_pic_headers_plugin(tmp_path)
+    cache_dir = tmp_path / "cache"
+    SpiderPluginLoader(cache_dir=cache_dir).load(config)
+    Path(config.source_value).write_text(PIC_HEADERS_RAISING_SOURCE, encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        SpiderPluginLoader(cache_dir=cache_dir).load(config)
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {"Cookie": "sid=abc"}
+    assert "Spider pic headers declaration failed" in caplog.text
+
+
+def test_loader_keeps_previous_pic_headers_when_declaration_is_not_a_dict(tmp_path: Path, caplog) -> None:
+    config = _write_pic_headers_plugin(tmp_path)
+    cache_dir = tmp_path / "cache"
+    SpiderPluginLoader(cache_dir=cache_dir).load(config)
+    Path(config.source_value).write_text(
+        PIC_HEADERS_PLUGIN_SOURCE.replace(
+            'return {"img.example.com": {"Cookie": "sid=" + self.cookie}}',
+            'return ["img.example.com"]',
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        SpiderPluginLoader(cache_dir=cache_dir).load(config)
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {"Cookie": "sid=abc"}
+    assert "expected a dict" in caplog.text
+
+
+def test_loader_withdraws_pic_headers_when_spider_declares_nothing(tmp_path: Path) -> None:
+    config = _write_pic_headers_plugin(tmp_path)
+    cache_dir = tmp_path / "cache"
+    SpiderPluginLoader(cache_dir=cache_dir).load(config)
+    Path(config.source_value).write_text(
+        PIC_HEADERS_PLUGIN_SOURCE.replace(
+            'return {"img.example.com": {"Cookie": "sid=" + self.cookie}}',
+            "return {}",
+        ),
+        encoding="utf-8",
+    )
+
+    SpiderPluginLoader(cache_dir=cache_dir).load(config)
+
+    assert lookup_pic_headers(PIC_HEADERS_URL) == {}

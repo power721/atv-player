@@ -917,6 +917,7 @@ class SpiderPluginController:
         episode_title_enhancer_factory: Callable[..., object] | None = None,
         plugin_log_writer: Callable[[str], None] | None = None,
         spider_initializer: Callable[[], None] | None = None,
+        pic_headers_refresher: Callable[[], None] | None = None,
     ) -> None:
         self.uses_result_length_for_pagination = False
         self.uses_page_count_for_pagination = True
@@ -926,6 +927,7 @@ class SpiderPluginController:
         self._spider_initializer = spider_initializer
         self._spider_initialized = spider_initializer is None
         self._spider_init_lock = threading.Lock()
+        self._pic_headers_refresher = pic_headers_refresher
         self._drive_detail_loader = drive_detail_loader
         self._offline_download_detail_loader = offline_download_detail_loader
         self._playback_history_loader = playback_history_loader
@@ -1092,7 +1094,14 @@ class SpiderPluginController:
             logger.exception("Spider plugin log sink failed plugin=%s method=%s", self._plugin_name, method_name)
 
     def _map_items(self, payload: dict) -> list[VodItem]:
-        return [_map_item(item) for item in payload.get("list", [])]
+        items = [_map_item(item) for item in payload.get("list", [])]
+        self._refresh_pic_headers()
+        return items
+
+    def _refresh_pic_headers(self) -> None:
+        """拿到爬虫内容后同步图片请求头声明(爬虫在调用中换了 cookie 也能跟上)。"""
+        if self._pic_headers_refresher is not None:
+            self._pic_headers_refresher()
 
     def _category_name_for_category_id(self, category_id: str) -> str:
         normalized_category_id = str(category_id or "").strip()
@@ -3265,6 +3274,7 @@ class SpiderPluginController:
         except Exception as exc:
             logger.exception("Spider plugin detail load failed plugin=%s vod_id=%s", self._plugin_name, vod_id)
             raise ValueError(str(exc)) from exc
+        self._refresh_pic_headers()
         try:
             raw_detail = payload["list"][0]
             detail = _map_vod_item(raw_detail)

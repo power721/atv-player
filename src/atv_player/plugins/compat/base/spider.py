@@ -159,6 +159,15 @@ class Spider(metaclass=ABCMeta):
     def getName(self):
         return ""
 
+    def getPicHeaders(self):
+        """声明图片(封面/剧照等)需要的请求头:`{图片域名: {"头": "值"}}`。
+
+        域名含子域名;宿主加载命中域名的图片时带上,覆盖默认的 Referer/UA,
+        空值表示不发该头。必须是轻量 getter(不发网络请求):init 完成后与
+        每次返回内容后都会被调用。
+        """
+        return {}
+
     def danmaku(self):
         return False
 

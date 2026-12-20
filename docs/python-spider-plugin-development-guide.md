@@ -14,6 +14,7 @@
 
 - `init(self, extend="")`
 - `getName(self)`
+- `getPicHeaders(self)`（声明封面等图片需要的请求头，见 §4.5）
 - `homeContent(self, filter)`
 - `homeVideoContent(self)`（`homeContent` 无推荐列表时的回退）
 - `categoryContent(self, tid, pg, filter, extend)`
@@ -285,6 +286,41 @@ searchContent(key, quick, pg)
 - 每个播放项格式是 `标题$id`
 - `playerContent(flag, id, vipFlags)` 里的 `flag` 对应当前分组名，`id` 对应这里的播放项值
 - 漫画源的列表条目和详情条目都带上 `"vod_tag": "manga"`：宿主点开前就知道这是漫画，直接进阅读窗口，不会先闪一下播放窗口（见 §5.6）
+
+### 4.5 封面图需要 Cookie / Referer：声明 `getPicHeaders()`
+
+有些站点的封面、剧照要带 cookie（或特定 `Referer` / `User-Agent`）才拉得到。不用把封面地址改成本地代理，也不要把请求头拼进地址里——直接声明"哪个图片域名需要什么头"，宿主加载图片时自己带上：
+
+```python
+class Spider(BaseSpider):
+    def init(self, extend=""):
+        self.host = "https://example.com"
+        self.cookie = extend or ""
+
+    def getPicHeaders(self):
+        return {
+            "img.example.com": {
+                "Referer": self.host + "/",
+                "Cookie": self.cookie,
+            }
+        }
+```
+
+规则：
+
+- 返回值是 `{图片域名: {请求头: 值}}`。域名匹配自身和子域名（`example.com` 也命中 `a.example.com`），所以 cookie 只会发给你点名的图床，不会带到条目里混进来的其他图床
+- 声明的头会覆盖宿主按域名给的默认 `Referer` / `User-Agent`（头名不分大小写）；给空值表示不发这个头，比如图床拒绝带 `Referer` 时写 `"Referer": ""`
+- 只要图片地址命中声明的域名，所有由宿主加载的图片都生效：列表封面、详情海报、相关推荐、播放扩展里的 `cover`、分集剧照、评论图片
+- 宿主在这几个时机调用它：`init(...)` 完成后，以及每次 `homeContent` / `homeVideoContent` / `categoryContent` / `searchContent` / `detailContent` 返回后。所以它必须是轻量 getter——只读内存里的状态，不发网络请求；爬虫在调用过程中换了 cookie 也能跟上
+- 抛错或返回非法形状不会影响内容加载，宿主只记一条告警并沿用上一次的声明；返回空字典等于撤回声明
+- 新版 API 的子爬虫（`loadSpider` 加载的）不单独声明，以入口爬虫为准；JS 插件暂不支持
+
+需要知道的两件事：
+
+- 声明会落在宿主的图片请求头注册表里，并写进插件缓存目录的 `pic-headers.json`。Linux / macOS 启动时就会初始化所有启用的插件，重启后收藏、播放记录里的封面立即可用；Windows 启动时不初始化插件，这时先用上次会话落盘的声明，插件初始化后自动换成新的。未登录时可以不返回 `Cookie` 这一项
+- 海报缓存按"地址 + 声明头"区分：换账号后不会命中上一个账号的缓存图，登录前拿到的占位图也不会在登录后继续显示
+
+什么时候仍然用 `proxy(params)`（见 §8）：图片地址需要逐次动态签名，或者你根本不想让 cookie 离开爬虫。代价是本地代理地址会跟着收藏、播放记录落库，换设备后失效。
 
 ## 5. 播放解析：`playerContent(...)` 应该怎么写
 
@@ -618,6 +654,7 @@ self.backend_parse = True
 ### 实际建议
 
 - 自建 m3u8 重写、分片代理、防盗链中转、动态签名转发都可以走 `proxy(params)` + `proxyUrl(params)`
+- 封面只是要带 cookie / `Referer` 的话不用走代理，声明 `getPicHeaders()` 即可（见 §4.5）
 - `proxyUrl` 的参数只接受字符串键值；`do` / `siteKey` 是保留参数
 - 代理返回的 URL 会由宿主原样交给播放器，本地服务自身的路由（`/proxy`、`/m3u`、`/driver` 等）不会被二次代理
 
@@ -1222,6 +1259,14 @@ def init(self, extend=""):
 ### `localProxy(...)` 完全没效果
 
 这不是你一个插件的问题。当前宿主没有接这条链路。
+
+### 封面显示不出来
+
+先确认同一页里别的来源的封面能显示，再逐项排查：
+
+1. 图床是否要求 cookie / `Referer`：是的话声明 `getPicHeaders()`（见 §4.5），域名要写图片地址的主机名（含子域名匹配）
+2. 应用日志里有没有 `Spider pic headers declaration failed`：说明 `getPicHeaders()` 抛了错或返回的不是字典，宿主沿用的是上一次的声明
+3. 在 Windows 上重启后封面失败：插件打开前不会初始化，此时用的是上次会话落盘的声明，cookie 过期就会失败，打开一次插件后恢复
 
 ### `self.backend_parse = True` 设置了也没区别
 
