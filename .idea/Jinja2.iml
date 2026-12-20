@@ -2,7 +2,7 @@
 <module external.system.id="pyproject.toml" type="PYTHON_MODULE" version="4">
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$/build/mpv-build/libplacebo/3rdparty/jinja">
-      <sourceFolder url="file://$MODULE_DIR$/build/mpv-build/libplacebo/3rdparty/jinja/src" />
+      <sourceFolder url="file://$MODULE_DIR$/build/mpv-build/libplacebo/3rdparty/jinja/src" isTestSource="false" />
     </content>
     <orderEntry type="sourceFolder" forTests="false" />
   </component>
