@@ -110,6 +110,59 @@ def test_settings_repository_normalizes_manga_reader_preferences(tmp_path: Path)
     )
 
 
+def test_settings_repository_round_trips_tv_mode_last_channel(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    assert (config.tv_mode_last_channel, config.tv_mode_last_channel_name) == ("", "")
+
+    config.tv_mode_last_channel = "custom-channel:2:CCTV5"
+    config.tv_mode_last_channel_name = "CCTV5"
+
+    repo.save_config(config)
+    loaded = repo.load_config()
+
+    assert (loaded.tv_mode_last_channel, loaded.tv_mode_last_channel_name) == ("custom-channel:2:CCTV5", "CCTV5")
+
+
+def test_settings_repository_migrates_missing_tv_mode_last_channel_columns(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE app_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                base_url TEXT NOT NULL,
+                username TEXT NOT NULL,
+                token TEXT NOT NULL,
+                vod_token TEXT NOT NULL,
+                metadata_enhancement_enabled INTEGER NOT NULL DEFAULT 1,
+                episode_title_enhancement_enabled INTEGER NOT NULL DEFAULT 1,
+                metadata_douban_cookie TEXT NOT NULL DEFAULT '',
+                metadata_tmdb_api_key TEXT NOT NULL DEFAULT '',
+                metadata_bangumi_access_token TEXT NOT NULL DEFAULT '',
+                last_path TEXT NOT NULL,
+                manga_reading_layout TEXT NOT NULL DEFAULT 'continuous',
+                manga_scale_mode TEXT NOT NULL DEFAULT 'auto',
+                manga_zoom REAL NOT NULL DEFAULT 1.0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO app_config (id, base_url, username, token, vod_token, last_path) VALUES (1, 'http://127.0.0.1:4567', '', '', '', '/')"
+        )
+
+    # 旧库里没有这两列: 打开时补上读出空值, 存一次之后能原样回来
+    repo = SettingsRepository(db_path)
+    loaded = repo.load_config()
+    assert (loaded.tv_mode_last_channel, loaded.tv_mode_last_channel_name) == ("", "")
+
+    loaded.tv_mode_last_channel = "custom-channel:2:CCTV5"
+    loaded.tv_mode_last_channel_name = "CCTV5"
+    repo.save_config(loaded)
+
+    assert repo.load_config().tv_mode_last_channel == "custom-channel:2:CCTV5"
+
+
 def test_settings_repository_round_trips_source_health_flags(tmp_path: Path) -> None:
     repo = SettingsRepository(tmp_path / "app.db")
     config = repo.load_config()

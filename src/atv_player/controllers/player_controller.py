@@ -81,6 +81,7 @@ class PlayerSession:
     detail_field_runner: Callable[[PlayItem, PlaybackDetailFieldAction], None] | None = None
     bilibili_comments_loader: Callable[[dict[str, object]], dict[str, object]] | None = None
     spider_comments_loader: Callable[..., dict | None] | None = None
+    epg_loader: Callable[[str], object | None] | None = None
     metadata_hydrator: Callable[[object], VodItem | None] | None = None
     metadata_scrape_service: object | None = None
     subtitle_search_service: object | None = None
@@ -107,6 +108,8 @@ class PlayerSession:
     source_kind: str = ""
     source_key: str = ""
     source_display_name: str = ""
+    source_mode: str = ""
+    expected_source_group_count: int = 0
     video_cover_override: str = ""
     prefetched_next_danmaku_indices: set[int] = field(default_factory=set)
     pending_next_danmaku_prefetch_token: int = 0
@@ -465,6 +468,8 @@ class PlayerController:
         source_kind: str = "",
         source_key: str = "",
         source_display_name: str = "",
+        source_mode: str = "",
+        expected_source_group_count: int = 0,
         detail_resolver: Callable[[PlayItem], VodItem | None] | None = None,
         resolved_vod_by_id: dict[str, VodItem] | None = None,
         use_local_history: bool = True,
@@ -475,6 +480,7 @@ class PlayerController:
         detail_field_runner: Callable[[PlayItem, PlaybackDetailFieldAction], None] | None = None,
         bilibili_comments_loader: Callable[[dict[str, object]], dict[str, object]] | None = None,
         spider_comments_loader: Callable[..., dict | None] | None = None,
+        epg_loader: Callable[[str], object | None] | None = None,
         metadata_hydrator: Callable[[object], VodItem | None] | None = None,
         metadata_scrape_service: object | None = None,
         subtitle_search_service: object | None = None,
@@ -553,6 +559,8 @@ class PlayerController:
             source_kind=source_kind,
             source_key=source_key,
             source_display_name=source_display_name,
+            source_mode=source_mode,
+            expected_source_group_count=expected_source_group_count,
             playlists=normalized_playlists,
             playlist_index=playlist_index,
             source_groups=normalized_source_groups,
@@ -569,6 +577,7 @@ class PlayerController:
             detail_field_runner=detail_field_runner,
             bilibili_comments_loader=bilibili_comments_loader,
             spider_comments_loader=spider_comments_loader,
+            epg_loader=epg_loader,
             metadata_hydrator=metadata_hydrator,
             metadata_scrape_service=metadata_scrape_service,
             subtitle_search_service=subtitle_search_service,

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import gzip
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from xml.etree import ElementTree
+
+from atv_player.models import LiveEpgConfig
 
 
 @dataclass(slots=True)
@@ -20,6 +23,10 @@ class LiveEpgService:
     def __init__(self, repository, http_client) -> None:
         self._repository = repository
         self._http_client = http_client
+        self._parsed_lock = threading.Lock()
+        self._parsed_cache_key: tuple[int, int] | None = None
+        self._parsed_channel_names: dict[str, list[str]] = {}
+        self._parsed_programmes_by_channel: dict[str, list[dict[str, object]]] = {}
 
     def load_config(self):
         return self._repository.load()
@@ -77,15 +84,13 @@ class LiveEpgService:
         if not config.cache_text.strip():
             return None
         now = datetime.fromisoformat(now_text) if now_text else datetime.now().astimezone()
-        channel_names_by_id, programmes = self._parse_xmltv(config.cache_text)
+        channel_names_by_id, programmes_by_channel = self._parsed_xmltv(config)
         channel_id = self._match_channel_id(channel_name, channel_names_by_id)
         if not channel_id:
             return None
         current = None
         upcoming: list[str] = []
-        for item in programmes:
-            if item["channel"] != channel_id:
-                continue
+        for item in programmes_by_channel.get(channel_id, ()):
             if item["start"] <= now < item["stop"]:
                 current = item
                 continue
@@ -101,6 +106,24 @@ class LiveEpgService:
             current=self._format_programme(current),
             upcoming=upcoming,
         )
+
+    def _parsed_xmltv(
+        self, config: LiveEpgConfig
+    ) -> tuple[dict[str, list[str]], dict[str, list[dict[str, object]]]]:
+        # 缓存的 XMLTV 十几 MB、十几万条节目, 解析一次要两秒上下, 而它只在刷新时才变:
+        # 按"刷新时间 + 文本长度"记住解析结果, 节目再按频道归组, 查询时不用全表扫。
+        cache_key = (int(config.last_refreshed_at or 0), len(config.cache_text))
+        with self._parsed_lock:
+            if self._parsed_cache_key == cache_key:
+                return self._parsed_channel_names, self._parsed_programmes_by_channel
+            channel_names_by_id, programmes = self._parse_xmltv(config.cache_text)
+            programmes_by_channel: dict[str, list[dict[str, object]]] = {}
+            for item in programmes:
+                programmes_by_channel.setdefault(str(item["channel"]), []).append(item)
+            self._parsed_channel_names = channel_names_by_id
+            self._parsed_programmes_by_channel = programmes_by_channel
+            self._parsed_cache_key = cache_key
+            return channel_names_by_id, programmes_by_channel
 
     def _load_xmltv_text(self, url: str) -> str:
         payload = self._http_client.get_bytes(url)

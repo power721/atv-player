@@ -86,12 +86,20 @@ class LiveSourceManagerDialog(ThemedDialogBase):
         self.toggle_button = QPushButton("启用/禁用")
         self.manage_channels_button = QPushButton("管理频道")
         self.refresh_button = QPushButton("刷新")
+        self.up_button = QPushButton("上移")
+        self.down_button = QPushButton("下移")
+        # 表里的行序就是直播源的加载顺序: 电视模式按它逐个加载, 频道树的顶层也是这个顺序
+        order_tooltip = "调整直播源的加载顺序（从上到下）；电视模式的频道树按这个顺序排列"
+        self.up_button.setToolTip(order_tooltip)
+        self.down_button.setToolTip(order_tooltip)
         actions = QHBoxLayout()
         for button in (
             self.add_remote_button,
             self.add_local_button,
             self.add_manual_button,
             self.rename_button,
+            self.up_button,
+            self.down_button,
             self.delete_button,
             self.toggle_button,
             self.manage_channels_button,
@@ -118,6 +126,8 @@ class LiveSourceManagerDialog(ThemedDialogBase):
         self.toggle_button.clicked.connect(self._toggle_selected_enabled)
         self.manage_channels_button.clicked.connect(self._manage_selected_channels)
         self.refresh_button.clicked.connect(self._refresh_selected)
+        self.up_button.clicked.connect(lambda: self._move_selected_source(-1))
+        self.down_button.clicked.connect(lambda: self._move_selected_source(1))
         self.source_table.itemSelectionChanged.connect(self._sync_action_state)
         self._load_epg_config()
         self.reload_sources()
@@ -193,11 +203,15 @@ class LiveSourceManagerDialog(ThemedDialogBase):
     def _sync_action_state(self) -> None:
         has_selection = self._has_selection()
         source_type = self._selected_source_type()
+        row = self.source_table.currentRow()
+        last_row = self.source_table.rowCount() - 1
         self.rename_button.setEnabled(has_selection)
         self.delete_button.setEnabled(has_selection)
         self.toggle_button.setEnabled(has_selection)
         self.refresh_button.setEnabled(has_selection)
         self.manage_channels_button.setEnabled(source_type == "manual")
+        self.up_button.setEnabled(has_selection and row > 0)
+        self.down_button.setEnabled(has_selection and 0 <= row < last_row)
 
     def _name_from_local_source_path(self, path: str) -> str:
         return Path(path).stem
@@ -310,6 +324,16 @@ class LiveSourceManagerDialog(ThemedDialogBase):
             return
         self.manager.refresh_source(source_id)
         self.reload_sources()
+
+    def _move_selected_source(self, direction: int) -> None:
+        source_id = self._selected_source_id()
+        if source_id is None:
+            return
+        row = self.source_table.currentRow()
+        self.manager.move_source(source_id, direction)
+        self.reload_sources()
+        # 选区跟着被移动的源走, 连点能一路挪到想要的位置
+        self.source_table.selectRow(row + direction)
 
     def _refresh_epg(self) -> None:
         self.epg_status_label.setText("更新中...")

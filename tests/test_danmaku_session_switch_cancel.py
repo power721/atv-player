@@ -32,6 +32,9 @@ class FakePlayerController:
     def stop_playback(self, session, current_index: int) -> None:
         return None
 
+    def on_item_started(self, session, current_index: int) -> None:
+        return None
+
 
 class FakeDanmakuController:
     def __init__(self) -> None:

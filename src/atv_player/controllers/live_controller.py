@@ -126,3 +126,8 @@ class LiveController:
             source_vod_id=detail.vod_id,
             use_local_history=False,
         )
+
+    def build_tv_source_request(self, source_id: int, channel_id: str = "") -> OpenPlayerRequest:
+        if self._custom_live_service is None:
+            raise ValueError("没有配置自定义直播源")
+        return self._custom_live_service.build_tv_source_request(source_id, channel_id)

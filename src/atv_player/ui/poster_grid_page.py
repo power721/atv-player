@@ -185,6 +185,7 @@ class PosterGridPage(QWidget, AsyncGuardMixin):
         self._total_is_page_count = bool(getattr(controller, "uses_page_count_for_pagination", False))
         self._search_row: QHBoxLayout | None = None
         self._search_controls_container: QWidget | None = None
+        self._leading_action: QWidget | None = None
         self._search_drive_filter_container: QWidget | None = None
         self.category_list = QListWidget(self)
         if self._category_layout == "tabs":
@@ -352,6 +353,10 @@ class PosterGridPage(QWidget, AsyncGuardMixin):
     def _apply_theme(self) -> None:
         self.keyword_edit.setStyleSheet(build_search_line_edit_qss(current_tokens()))
         self._rebuild_filter_panel()
+
+    def set_leading_action(self, widget: QWidget) -> None:
+        self._leading_action = widget
+        self._search_row.insertWidget(0, widget)
 
     def ensure_loaded(self) -> None:
         if self._initial_load_started:

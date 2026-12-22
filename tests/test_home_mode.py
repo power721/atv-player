@@ -1,8 +1,10 @@
 from types import SimpleNamespace
 
+from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QSizePolicy, QStackedWidget
+from PySide6.QtWidgets import QPushButton, QSizePolicy, QStackedWidget, QWidget
 
+from atv_player.controllers.player_controller import PlayerController
 from atv_player.following_models import FollowingCardItem, FollowingRecord
 from atv_player.models import (
     AppConfig,
@@ -10,9 +12,15 @@ from atv_player.models import (
     FavoriteCardItem,
     FavoriteRecord,
     HistoryRecord,
+    LiveChannelLine,
+    LiveSourceConfig,
+    OpenPlayerRequest,
     PlayItem,
+    PlaybackSource,
+    PlaybackSourceGroup,
     VodItem,
 )
+from atv_player.ui import main_window as main_window_module
 from atv_player.ui.main_window import MainWindow
 
 from tests.test_main_window_ui import (
@@ -169,6 +177,952 @@ def test_main_window_apply_home_mode_browse_shows_nav_tabs(qtbot) -> None:
     assert window._home_stack.currentWidget() is window.nav_tabs
     assert not window.nav_tabs.isHidden()
     assert window.home_button.isHidden()
+
+
+def test_main_window_apply_home_mode_tv_shows_live_page_without_navigation(qtbot) -> None:
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="browse"),
+    )
+    qtbot.addWidget(window)
+
+    window.apply_home_mode("tv")
+
+    assert window._home_stack.currentWidget() is window.nav_tabs
+    assert window.nav_tabs.currentWidget() is window.live_page
+    assert window.nav_tabs.nav_row_widget.isHidden()
+    assert not window.home_button.isHidden()
+    assert window.global_search_container.isHidden()
+
+
+def test_main_window_tv_mode_keeps_live_page_after_saved_plugin_tab_restores(qtbot, monkeypatch) -> None:
+    from atv_player.ui.main_window import _TabDefinition
+
+    config = AppConfig(home_mode="tv", last_selected_tab="plugin:1")
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        config,
+    )
+    qtbot.addWidget(window)
+    window._startup_pending_tab_restore_key = "plugin:1"
+    window._plugin_tab_definitions = [
+        _TabDefinition("plugin:1", "上次使用的插件", QWidget()),
+    ]
+    monkeypatch.setattr(window, "_available_plugin_tab_width", lambda: 1000)
+
+    window._refresh_navigation_tabs()
+
+    assert window.nav_tabs.currentWidget() is window.live_page
+
+
+def test_main_window_tv_mode_defers_startup_plugin_loading(qtbot) -> None:
+    plugin_load_calls = []
+
+    def plugin_loader_task():
+        plugin_load_calls.append("started")
+        yield from ()
+
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="tv"),
+        plugin_loader_task=plugin_loader_task,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.wait(50)
+
+    assert plugin_load_calls == []
+    assert window._startup_plugin_load_state == "idle"
+
+
+def test_main_window_tv_request_prefers_default_and_skips_unplayable_channels(qtbot) -> None:
+    class LiveService:
+        def list_sources(self):
+            return [
+                LiveSourceConfig(id=1, display_name="按序在前", sort_order=0),
+                LiveSourceConfig(id=2, display_name="默认源", sort_order=1, is_default=True),
+            ]
+
+        def refresh_source(self, source_id):
+            del source_id
+
+    class LiveController:
+        def __init__(self):
+            self.tv_source_calls = []
+            self.build_request_calls = []
+
+        def load_items(self, category_id, page):
+            del page
+            if category_id == "custom:2":
+                return [
+                    VodItem(vod_id="notice", vod_name="公告", vod_tag="file"),
+                    VodItem(vod_id="invalid", vod_name="错误地址", vod_tag="file"),
+                    VodItem(vod_id="group", vod_name="央视", vod_tag="folder"),
+                ], 3
+            return [VodItem(vod_id="backup", vod_name="备用台")], 1
+
+        def load_folder_items(self, vod_id):
+            assert vod_id == "group"
+            return [VodItem(vod_id="cctv1", vod_name="CCTV1")], 1
+
+        def build_request(self, vod_id):
+            self.build_request_calls.append(vod_id)
+            if vod_id == "notice":
+                raise ValueError("notice")
+            url = "not a stream" if vod_id == "invalid" else f"https://live.example/{vod_id}.m3u8"
+            return OpenPlayerRequest(
+                vod=VodItem(vod_id=vod_id, vod_name=vod_id),
+                playlist=[PlayItem(title=vod_id, url=url)],
+                clicked_index=0,
+                source_kind="live",
+                source_mode="custom",
+                source_vod_id=vod_id,
+            )
+
+        def build_tv_source_request(self, source_id, channel_id=""):
+            del channel_id
+            self.tv_source_calls.append(source_id)
+            channel_id = "custom-channel:2:cctv1" if source_id == 2 else "custom-channel:1:backup"
+            channel_name = "CCTV1" if source_id == 2 else "备用台"
+            return OpenPlayerRequest(
+                vod=VodItem(vod_id=channel_id, vod_name=channel_name),
+                playlist=[PlayItem(title=channel_name, url=f"https://live.example/{source_id}.m3u8", vod_id=channel_id)],
+                clicked_index=0,
+                source_kind="live",
+                source_mode="custom",
+                source_vod_id=channel_id,
+            )
+
+    controller = LiveController()
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(),
+        live_controller=controller,
+        live_source_manager=LiveService(),
+    )
+    qtbot.addWidget(window)
+
+    request = window._build_tv_mode_request()
+
+    assert request.vod.vod_name == "CCTV1"
+    assert request.source_mode == "tv"
+    assert request.source_display_name == "默认源"
+    assert [item.title for item in request.playlist] == ["CCTV1"]
+    assert [group.label for group in request.source_groups] == ["默认源"]
+    assert controller.tv_source_calls == [2]
+    assert controller.build_request_calls == []
+
+    other_groups = window._build_tv_mode_source_groups(
+        [LiveSourceConfig(id=1, display_name="按序在前", sort_order=0)]
+    )
+    assert other_groups[0].sources[0].playlist[0].title == "备用台"
+    assert controller.tv_source_calls == [2, 1]
+
+
+class _TvLiveStub:
+    """两个启用的自定义直播源(2 是默认源), 同时充当直播源管理器; 记下两种打开方式各自走了哪些调用。"""
+
+    def __init__(self) -> None:
+        self.tv_source_calls: list[tuple[int, str]] = []
+        self.single_request_calls: list[str] = []
+        self.channels = {2: ["CCTV1", "CCTV5"], 1: ["备用台"]}
+        self.unplayable: set[str] = set()
+
+    def list_sources(self):
+        return [
+            LiveSourceConfig(id=1, display_name="备用源", sort_order=0),
+            LiveSourceConfig(id=2, display_name="默认源", sort_order=1, is_default=True),
+        ]
+
+    def load_categories(self):
+        return []
+
+    def load_items(self, category_id: str, page: int):
+        del category_id, page
+        return [], 0
+
+    def build_request(self, vod_id: str):
+        self.single_request_calls.append(vod_id)
+        return OpenPlayerRequest(
+            vod=VodItem(vod_id=vod_id, vod_name=vod_id),
+            playlist=[PlayItem(title=vod_id, url=f"https://live.example/{vod_id}.m3u8", vod_id=vod_id)],
+            clicked_index=0,
+            source_kind="live",
+            source_mode="custom",
+            source_vod_id=vod_id,
+        )
+
+    def build_tv_source_request(self, source_id: int, channel_id: str = ""):
+        self.tv_source_calls.append((source_id, channel_id))
+        names = self.channels[source_id]
+        start = channel_id if channel_id in names else names[0]
+        return OpenPlayerRequest(
+            vod=VodItem(vod_id=start, vod_name=start),
+            playlist=[
+                PlayItem(
+                    title=name,
+                    url="#genre#" if name in self.unplayable else f"https://live.example/{source_id}-{index}.m3u8",
+                    vod_id=f"custom-channel:{source_id}:{name}",
+                )
+                for index, name in enumerate(names)
+            ],
+            clicked_index=names.index(start),
+            source_kind="live",
+            source_mode="custom",
+            source_vod_id=f"custom-channel:{source_id}:{start}",
+        )
+
+
+def _tv_capable_window(qtbot, stub: _TvLiveStub) -> MainWindow:
+    # 以浏览模式建窗: 电视模式的自动起播会延后发起, 测试里不想让它真的去开播放器。
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="browse"),
+        live_controller=stub,
+        live_source_manager=stub,
+    )
+    # "返回电视"= 回到配置的首页模式, 所以配置得是电视模式
+    window.config.home_mode = "tv"
+    qtbot.addWidget(window)
+    return window
+
+
+def _capture_open_requests(qtbot, monkeypatch, window: MainWindow) -> list:
+    builders: list = []
+    monkeypatch.setattr(window, "_start_open_request", lambda builder: builders.append(builder))
+    return builders
+
+
+def test_main_window_live_page_tv_button_without_live_sources_only_shows_in_tv_mode(qtbot) -> None:
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="browse"),
+    )
+    qtbot.addWidget(window)
+
+    # 没有直播源就没有电视可看: 浏览模式不摆入口
+    assert window.tv_mode_return_button.isHidden()
+    assert window.home_button.toolTip() == "首页"
+
+    window.apply_home_mode("tv")
+
+    assert not window.tv_mode_return_button.isHidden()
+    assert window.tv_mode_return_button.text() == "▶ 返回电视"
+    assert window.home_button.toolTip() == "返回电视"
+
+    window.apply_home_mode("browse")
+
+    assert window.tv_mode_return_button.isHidden()
+
+
+def test_main_window_tv_mode_hides_off_topic_header_buttons(qtbot) -> None:
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="browse"),
+        open_profile_picker=lambda: None,
+    )
+    qtbot.addWidget(window)
+    hidden_in_tv = (
+        window.browse_button,
+        window.favorites_button,
+        window.following_button,
+        window.history_button,
+        window.plugin_manager_button,
+    )
+    kept_in_tv = (
+        window.home_button,
+        window.live_source_manager_button,
+        window.advanced_settings_button,
+        window.profile_button,
+        window.logout_button,
+    )
+    assert all(not button.isHidden() for button in hidden_in_tv)
+    # browse 模式下首页按钮本来就藏着(首页就是当前页), 这里只看其余保留项
+    assert all(
+        not button.isHidden()
+        for button in kept_in_tv
+        if button is not window.home_button
+    )
+
+    window.apply_home_mode("tv")
+
+    # 电视模式的顶栏只留: 返回电视、直播源管理、高级设置、profile、退出登录
+    assert all(button.isHidden() for button in hidden_in_tv)
+    assert all(not button.isHidden() for button in kept_in_tv)
+
+    window.apply_home_mode("browse")
+
+    assert all(not button.isHidden() for button in hidden_in_tv)
+    assert not window.profile_button.isHidden()
+
+
+def test_main_window_tv_return_button_resumes_last_channel(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _tv_capable_window(qtbot, stub)
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    window.apply_home_mode("tv")
+    window._tv_mode_last_channel = "custom-channel:2:CCTV5"
+
+    window.tv_mode_return_button.click()
+    status_after_click = window.live_page.status_label.text()
+    # 进电视模式时的那次自动起播被按钮发起的请求作废, 最终只发出一个打开请求
+    qtbot.waitUntil(lambda: len(builders) == 1)
+
+    assert status_after_click == "正在打开上次的频道…"
+    request = builders[-1]()
+    assert request.source_mode == "tv"
+    assert request.vod.vod_name == "CCTV5"
+    assert request.clicked_index == 1
+    assert request.source_vod_id == "custom-channel:2:CCTV5"
+    assert request.source_key == "2"
+    assert stub.tv_source_calls[-1] == (2, "CCTV5")
+    assert stub.single_request_calls == []
+
+
+def test_main_window_tv_request_ignores_unusable_last_channel(qtbot) -> None:
+    stub = _TvLiveStub()
+    window = _tv_capable_window(qtbot, stub)
+
+    gone_source = window._build_tv_mode_request("custom-channel:9:gone")
+    assert gone_source.vod.vod_name == "CCTV1"
+    assert gone_source.clicked_index == 0
+    assert gone_source.source_key == "2"
+
+    gone_channel = window._build_tv_mode_request("custom-channel:2:CCTV9")
+    assert gone_channel.vod.vod_name == "CCTV1"
+    assert gone_channel.clicked_index == 0
+    assert gone_channel.source_vod_id == "custom-channel:2:CCTV1"
+
+
+def test_main_window_tv_request_drops_last_channel_that_cannot_play(qtbot) -> None:
+    stub = _TvLiveStub()
+    stub.channels[2] = ["CCTV1", "CCTV5", "公告"]
+    stub.unplayable.add("公告")
+    window = _tv_capable_window(qtbot, stub)
+
+    request = window._build_tv_mode_request("custom-channel:2:公告")
+
+    # 起播信息不能还指着被滤掉的"公告": 该源重新按第一个频道生成一次
+    assert [item.title for item in request.playlist] == ["CCTV1", "CCTV5"]
+    assert request.vod.vod_name == "CCTV1"
+    assert request.clicked_index == 0
+    assert stub.tv_source_calls == [(2, "公告"), (2, "")]
+
+
+def test_main_window_tv_request_filters_channels_by_their_lines(qtbot) -> None:
+    class MultiLineStub(_TvLiveStub):
+        """CCTV1 的第一条线路不是流地址、第二条才是; CCTV5 的线路全都不是流地址。"""
+
+        def build_tv_source_request(self, source_id: int, channel_id: str = ""):
+            request = super().build_tv_source_request(source_id, channel_id)
+            cctv1, cctv5 = request.playlist
+            cctv1.live_lines = [
+                LiveChannelLine(url="#genre#"),
+                LiveChannelLine(url="https://live.example/2-0.m3u8", headers={"Referer": "https://r.example/"}),
+            ]
+            cctv1.url = "#genre#"
+            cctv5.live_lines = [LiveChannelLine(url="rtp://239.0.0.1:5000")]
+            cctv5.url = "rtp://239.0.0.1:5000"
+            return request
+
+    window = _tv_capable_window(qtbot, MultiLineStub())
+
+    request = window._build_tv_mode_request()
+
+    # 有能播的线路的频道留下: 不可播的线路丢掉, 起播落到留下的第一条; 一条都播不了的频道整个滤掉
+    (cctv1,) = request.playlist
+    assert cctv1.title == "CCTV1"
+    assert cctv1.url == "https://live.example/2-0.m3u8"
+    assert cctv1.headers == {"Referer": "https://r.example/"}
+    assert [(line.url, line.headers) for line in cctv1.live_lines] == [
+        ("https://live.example/2-0.m3u8", {"Referer": "https://r.example/"})
+    ]
+
+
+def test_main_window_tv_request_tells_player_how_many_sources_are_coming(qtbot) -> None:
+    stub = _TvLiveStub()
+    window = _tv_capable_window(qtbot, stub)
+
+    request = window._build_tv_mode_request()
+
+    # 起播只带一个源, 但会话知道最终有几个源: 频道树的层级(要不要"源"这一层)据此一次定型
+    assert [group.label for group in request.source_groups] == ["默认源"]
+    assert request.expected_source_group_count == 2
+
+    window.player_controller = PlayerController(SimpleNamespace())
+    session = window._create_player_session(request)
+
+    # 两样都跟到会话上: 播放窗口只认会话
+    assert session.source_mode == "tv"
+    assert session.expected_source_group_count == 2
+
+
+def test_main_window_tv_additional_sources_merge_in_configured_order(qtbot) -> None:
+    stub = _TvLiveStub()
+    window = _tv_capable_window(qtbot, stub)
+    window.show()
+    session = SimpleNamespace()
+    merged: list = []
+    window.player_window = SimpleNamespace(session=session, merge_tv_source_groups=merged.append)
+    # 起播源(默认源 2)在建请求时已经加载好
+    start_group = PlaybackSourceGroup(label="默认源", sources=[PlaybackSource(label="默认源", playlist=[])])
+    request = SimpleNamespace(source_key="2", source_groups=[start_group])
+
+    window._start_tv_additional_sources(request, session)
+    qtbot.waitUntil(lambda: bool(merged))
+
+    # 并入的是"到现在加载好的全部源"(含起播源), 按直播源管理里的顺序: 备用源排在默认源前面
+    assert [[group.label for group in groups] for groups in merged] == [["备用源", "默认源"]]
+    assert merged[0][1] is start_group
+    assert merged[0][0].sources[0].playlist[0].title == "备用台"
+
+
+def test_main_window_tv_additional_sources_load_one_by_one_in_order(qtbot) -> None:
+    stub = _TvLiveStub()
+    stub.channels[3] = ["第三台"]
+    original_list_sources = stub.list_sources
+    stub.list_sources = lambda: [*original_list_sources(), LiveSourceConfig(id=3, display_name="第三源", sort_order=5)]
+    window = _tv_capable_window(qtbot, stub)
+    window.show()
+    session = SimpleNamespace()
+    merged: list = []
+    window.player_window = SimpleNamespace(session=session, merge_tv_source_groups=merged.append)
+    start_group = PlaybackSourceGroup(label="默认源", sources=[PlaybackSource(label="默认源", playlist=[])])
+    request = SimpleNamespace(source_key="2", source_groups=[start_group])
+
+    window._start_tv_additional_sources(request, session)
+    qtbot.waitUntil(lambda: len(merged) == 2)
+
+    # 按顺序一个一个加载, 每加载好一个就并入一次; 每次交出的都是到现在为止按顺序排好的全部源
+    assert [[group.label for group in groups] for groups in merged] == [
+        ["备用源", "默认源"],
+        ["备用源", "默认源", "第三源"],
+    ]
+    assert [source_id for source_id, _channel_id in stub.tv_source_calls[-2:]] == [1, 3]
+
+
+def test_main_window_tv_mode_channel_click_opens_tv_session(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _tv_capable_window(qtbot, stub)
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    window.apply_home_mode("tv")
+    qtbot.waitUntil(lambda: len(builders) == 1)
+
+    window._handle_live_item_open_requested(
+        VodItem(vod_id="custom-channel:2:CCTV5", vod_name="CCTV5", vod_tag="file")
+    )
+    qtbot.waitUntil(lambda: len(builders) == 2)
+
+    request = builders[-1]()
+    assert request.source_mode == "tv"
+    assert request.vod.vod_name == "CCTV5"
+    assert request.clicked_index == 1
+    assert [item.title for item in request.playlist] == ["CCTV1", "CCTV5"]
+    assert stub.single_request_calls == []
+
+
+def test_main_window_browse_mode_channel_click_keeps_single_channel_session(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _tv_capable_window(qtbot, stub)
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+
+    window._handle_live_item_open_requested(
+        VodItem(vod_id="custom-channel:2:CCTV5", vod_name="CCTV5", vod_tag="file")
+    )
+
+    request = builders[-1]()
+    assert request.source_mode == "custom"
+    assert stub.tv_source_calls == []
+
+
+def test_main_window_remembers_tv_channel_when_player_returns_to_main(qtbot) -> None:
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="tv"),
+    )
+    qtbot.addWidget(window)
+    session = SimpleNamespace(
+        playlist=[
+            PlayItem(title="CCTV1", url="https://live.example/1.m3u8", vod_id="custom-channel:2:CCTV1"),
+            PlayItem(title="CCTV5", url="https://live.example/5.m3u8", vod_id="custom-channel:2:CCTV5"),
+        ],
+        start_index=1,
+    )
+    window.player_window = SimpleNamespace(session=session, current_index=1)
+
+    # 不是电视会话(比如后端的单个直播频道): 不记
+    window._show_main_again()
+    assert window._tv_mode_last_channel == ""
+    assert "上次观看" not in window.live_page.status_label.text()
+
+    window._tv_mode_session = session
+    window._show_main_again()
+    assert window._tv_mode_last_channel == "custom-channel:2:CCTV5"
+    assert window.live_page.status_label.text() == "上次观看：CCTV5。点「返回电视」继续播放，或点频道换台"
+
+    # 播放窗口报不出当前下标时, 退回会话记下的起播下标
+    session.start_index = 0
+    window.player_window = SimpleNamespace(session=session)
+    window._show_main_again()
+    assert window._tv_mode_last_channel == "custom-channel:2:CCTV1"
+    # 记下的频道跟着落盘, 重启后从这里续播
+    assert (window.config.tv_mode_last_channel, window.config.tv_mode_last_channel_name) == ("custom-channel:2:CCTV1", "CCTV1")
+
+
+def _tv_playlist() -> list[PlayItem]:
+    return [
+        PlayItem(title="CCTV1", url="https://live.example/1.m3u8", vod_id="custom-channel:2:CCTV1"),
+        PlayItem(title="CCTV5", url="https://live.example/5.m3u8", vod_id="custom-channel:2:CCTV5"),
+    ]
+
+
+def test_main_window_tv_mode_resumes_channel_persisted_before_restart(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    stub.channels[1] = ["备用台", "备用台2"]
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(
+            tv_mode_last_channel="custom-channel:1:备用台2",
+            tv_mode_last_channel_name="备用台2",
+        ),
+        live_controller=stub,
+        live_source_manager=stub,
+    )
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    qtbot.addWidget(window)
+
+    # 重启后, 上次看的直播源和频道从配置里读回来
+    assert (window._tv_mode_last_channel, window._tv_mode_last_channel_name) == ("custom-channel:1:备用台2", "备用台2")
+
+    window.apply_home_mode("tv")
+    assert window.live_page.status_label.text() == "正在打开上次的频道…"
+    qtbot.waitUntil(lambda: len(builders) == 1)
+
+    request = builders[-1]()
+    # 上次的源(不是默认源)先加载, 从上次的频道(不是第一个频道)起播
+    assert request.source_mode == "tv"
+    assert request.source_key == "1"
+    assert request.vod.vod_name == "备用台2"
+    assert request.clicked_index == 1
+    assert request.source_vod_id == "custom-channel:1:备用台2"
+    assert [group.label for group in request.source_groups] == ["备用源"]
+
+
+def test_main_window_tv_mode_falls_back_to_default_source_when_persisted_source_is_gone(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(tv_mode_last_channel="custom-channel:9:CCTV5", tv_mode_last_channel_name="CCTV5"),
+        live_controller=stub,
+        live_source_manager=stub,
+    )
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    qtbot.addWidget(window)
+
+    window.apply_home_mode("tv")
+    qtbot.waitUntil(lambda: len(builders) == 1)
+
+    # 上次的源已停用或删掉: 退回默认直播源
+    request = builders[-1]()
+    assert request.source_key == "2"
+    assert request.source_vod_id == "custom-channel:2:CCTV1"
+
+
+def test_main_window_persists_tv_channel_as_soon_as_player_starts_it(qtbot) -> None:
+    saves: list[int] = []
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="tv"),
+        save_config=lambda: saves.append(1),
+    )
+    qtbot.addWidget(window)
+    saved = len(saves)
+    session = SimpleNamespace(playlist=_tv_playlist(), start_index=0)
+    window.player_window = SimpleNamespace(session=session, current_index=1)
+    window._tv_mode_session = session
+
+    # 播放窗口报"起播了当前条目"(换台): 当场落盘, 不等回主窗口——开着播放器直接退出也记得住
+    window._handle_player_item_started()
+    assert (window.config.tv_mode_last_channel, window.config.tv_mode_last_channel_name) == ("custom-channel:2:CCTV5", "CCTV5")
+    assert len(saves) == saved + 1
+
+    # 还是同一个频道(换线路、回播放器重新起播): 不重复写盘
+    window._handle_player_item_started()
+    assert len(saves) == saved + 1
+
+    # 不是电视会话(点播、直播页的单个直播间): 不记
+    window._tv_mode_session = SimpleNamespace()
+    window.player_window = SimpleNamespace(session=session, current_index=0)
+    window._handle_player_item_started()
+    assert len(saves) == saved + 1
+    assert window.config.tv_mode_last_channel == "custom-channel:2:CCTV5"
+
+
+def test_main_window_opening_tv_session_persists_channel_started_at_open(qtbot, monkeypatch) -> None:
+    saves: list[int] = []
+
+    class SignallingPlayerWindow(QObject):
+        item_started = Signal(object, int)
+
+        def __init__(self, controller, config, save_config) -> None:
+            super().__init__()
+            self.session = None
+            self.current_index = 0
+            self.saves_when_item_started = -1
+
+        def open_session(self, session, start_paused: bool = False) -> None:
+            self.session = session
+            self.current_index = session.start_index
+            # 真实的播放窗口在起播的过程里就发这个信号
+            self.saves_when_item_started = len(saves)
+            self.item_started.emit(session, self.current_index)
+
+        def show(self) -> None:
+            return None
+
+        def raise_(self) -> None:
+            return None
+
+        def activateWindow(self) -> None:
+            return None
+
+    monkeypatch.setattr(main_window_module, "PlayerWindow", SignallingPlayerWindow)
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(tv_mode_last_channel="custom-channel:2:CCTV1", tv_mode_last_channel_name="CCTV1"),
+        save_config=lambda: saves.append(1),
+    )
+    qtbot.addWidget(window)
+    playlist = _tv_playlist()
+    session = SimpleNamespace(playlist=playlist, start_index=1)
+    request = OpenPlayerRequest(
+        vod=VodItem(vod_id="custom-channel:2:CCTV5", vod_name="CCTV5"),
+        playlist=list(playlist),
+        clicked_index=1,
+        source_mode="tv",
+        source_key="2",
+        source_vod_id="custom-channel:2:CCTV5",
+    )
+
+    window._apply_open_player(request, session)
+
+    # 起播的过程里不写库(排队连接): 等这趟打开调用退出来才落盘。在直播页点的频道就此成为"上次的频道"
+    player = window.player_window
+    assert player.saves_when_item_started >= 0
+    assert len(saves) == player.saves_when_item_started
+    qtbot.waitUntil(lambda: len(saves) == player.saves_when_item_started + 1)
+    assert (window.config.tv_mode_last_channel, window.config.tv_mode_last_channel_name) == ("custom-channel:2:CCTV5", "CCTV5")
+
+
+def _live_capable_window(qtbot, stub, home_mode: str = "browse") -> MainWindow:
+    # 按给定的首页模式建窗并停在该模式; 不像 _tv_capable_window 那样事后把配置改成电视模式
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode=home_mode),
+        live_controller=stub,
+        live_source_manager=stub,
+    )
+    qtbot.addWidget(window)
+    return window
+
+
+class _RecordingPlayerWindow(QObject):
+    """播放窗口替身: 记下开的会话和并入的直播源; 返回主窗口走和真窗口一样的 closed_to_main 信号。"""
+
+    closed_to_main = Signal()
+    item_started = Signal(object, int)
+
+    def __init__(self, controller, config, save_config) -> None:
+        super().__init__()
+        self.session = None
+        self.current_index = 0
+        self.opened: list = []
+        self.merged: list = []
+
+    def open_session(self, session, start_paused: bool = False) -> None:
+        self.session = session
+        self.current_index = session.start_index
+        self.opened.append(session)
+        self.item_started.emit(session, self.current_index)
+
+    def merge_tv_source_groups(self, groups) -> None:
+        self.merged.append([group.label for group in groups])
+
+    def show(self) -> None:
+        return None
+
+    def raise_(self) -> None:
+        return None
+
+    def activateWindow(self) -> None:
+        return None
+
+
+def test_main_window_tv_live_header_button_is_the_first_header_icon(qtbot) -> None:
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub)
+    window.show()
+
+    button = window.tv_live_button
+    assert button.toolTip() == "电视直播"
+    assert not button.icon().isNull()
+    assert not button.isHidden()
+    index = window.header_layout.indexOf(button)
+    assert index < window.header_layout.indexOf(window.browse_button)
+    # 它前面只有藏着的首页按钮和"重试加载插件": 浏览模式下它是顶栏第一个看得见的图标
+    for position in range(index):
+        widget = window.header_layout.itemAt(position).widget()
+        if isinstance(widget, QPushButton):
+            assert widget.isHidden()
+
+
+def test_main_window_tv_live_entries_show_in_browse_and_classic_only(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub)
+    _capture_open_requests(qtbot, monkeypatch, window)
+
+    # 浏览模式: 顶栏图标 + 直播页顶部的"▶ 电视直播"
+    assert not window.tv_live_button.isHidden()
+    assert not window.tv_mode_return_button.isHidden()
+    assert window.tv_mode_return_button.text() == "▶ 电视直播"
+
+    window.apply_home_mode("classic")
+    # 经典模式不用 live_page, 直播页那个按钮不出来; 入口在顶栏, 以及经典首页切到"网络直播"时的那一页上
+    assert not window.tv_live_button.isHidden()
+    assert window.tv_mode_return_button.isHidden()
+    assert window.classic_tv_live_button.isHidden()
+
+    for mode in ("simplified", "media"):
+        window.apply_home_mode(mode)
+        assert window.tv_live_button.isHidden()
+        assert window.tv_mode_return_button.isHidden()
+
+    window.apply_home_mode("tv")
+    # 电视模式的首页就是返回电视, 不再摆入口; 直播页顶部的按钮改回"返回电视"
+    assert window.tv_live_button.isHidden()
+    assert window.tv_mode_return_button.text() == "▶ 返回电视"
+    assert not window.tv_mode_return_button.isHidden()
+
+
+def test_main_window_tv_live_entries_hide_without_enabled_live_sources(qtbot) -> None:
+    class OnlyDisabledSourceManager(_TvLiveStub):
+        def list_sources(self):
+            return [LiveSourceConfig(id=1, display_name="停用的源", enabled=False)]
+
+    def build(live_source_manager) -> MainWindow:
+        window = MainWindow(
+            FakeStaticController(),
+            DummyHistoryController(),
+            FakePlayerController(),
+            AppConfig(home_mode="browse"),
+            live_controller=_TvLiveStub(),
+            live_source_manager=live_source_manager,
+        )
+        qtbot.addWidget(window)
+        return window
+
+    # 没有直播源管理器 / 没有启用的源 / 管理器根本列不了源: 都不摆入口, 点了也只会报错
+    for manager in (None, OnlyDisabledSourceManager(), object()):
+        window = build(manager)
+        assert window.tv_live_button.isHidden()
+        assert window.tv_mode_return_button.isHidden()
+
+    # 经典模式的"网络直播"页上也不挂
+    window = MainWindow(
+        FakeStaticController(),
+        DummyHistoryController(),
+        FakePlayerController(),
+        AppConfig(home_mode="classic"),
+    )
+    qtbot.addWidget(window)
+    window._classic_home_page.select_source_key("live")
+    # 经典模式的"网络直播"页上: 按钮照样挂在那一页上, 只是不显示
+    assert window._classic_home_page.grid_page._leading_action is window.classic_tv_live_button
+    assert window.classic_tv_live_button.isHidden()
+
+
+def test_main_window_tv_live_entries_refresh_after_live_source_manager_closes(qtbot, monkeypatch) -> None:
+    sources: list = []
+
+    class Manager(_TvLiveStub):
+        def list_sources(self):
+            return list(sources)
+
+    window = _live_capable_window(qtbot, Manager())
+    assert window.tv_live_button.isHidden()
+    assert window.tv_mode_return_button.isHidden()
+
+    class FakeDialog:
+        def __init__(self, manager, parent) -> None:
+            pass
+
+        def exec(self) -> int:
+            sources.append(LiveSourceConfig(id=1, display_name="新加的源"))
+            return 0
+
+    monkeypatch.setattr(main_window_module, "LiveSourceManagerDialog", FakeDialog)
+
+    # 在直播源管理里加了一个启用的源: 关掉对话框, 入口就出来
+    window._open_live_source_manager()
+
+    assert not window.tv_live_button.isHidden()
+    assert not window.tv_mode_return_button.isHidden()
+
+
+def test_main_window_tv_live_header_button_opens_tv_session_and_keeps_browse_mode(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub)
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    window._tv_mode_last_channel = "custom-channel:2:CCTV5"
+
+    window.tv_live_button.click()
+    qtbot.waitUntil(lambda: len(builders) == 1)
+
+    request = builders[-1]()
+    assert request.source_mode == "tv"
+    assert request.vod.vod_name == "CCTV5"
+    assert stub.single_request_calls == []
+    # 看电视不改首页模式: 退出播放回来还是浏览模式
+    assert window._active_home_mode == "browse"
+    assert window.config.home_mode == "browse"
+
+
+def test_main_window_tv_live_header_button_opens_tv_session_from_classic_mode(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub, home_mode="classic")
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+
+    window.tv_live_button.click()
+    qtbot.waitUntil(lambda: len(builders) == 1)
+
+    assert builders[-1]().source_mode == "tv"
+    assert window._active_home_mode == "classic"
+    assert window.config.home_mode == "classic"
+
+
+def test_main_window_live_page_tv_button_opens_tv_in_browse_and_returns_in_tv_mode(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub)
+    _capture_open_requests(qtbot, monkeypatch, window)
+    opened: list[int] = []
+    returned: list[int] = []
+    monkeypatch.setattr(window, "_open_tv_live", lambda: opened.append(1))
+    monkeypatch.setattr(window, "_return_to_configured_home", lambda: returned.append(1))
+
+    window.tv_mode_return_button.click()
+    assert (opened, returned) == ([1], [])
+
+    window.apply_home_mode("tv")
+    window.tv_mode_return_button.click()
+    assert (opened, returned) == ([1], [1])
+
+
+def test_main_window_tv_session_opened_from_browse_returns_to_browse_page(qtbot, monkeypatch) -> None:
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _RecordingPlayerWindow)
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub)
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    window.player_controller = PlayerController(SimpleNamespace())
+
+    window.tv_live_button.click()
+    qtbot.waitUntil(lambda: bool(builders))
+    request = builders[-1]()
+    session = window._create_player_session(request)
+    window._apply_open_player(request, session)
+
+    player = window.player_window
+    assert player.opened == [session]
+    assert window.config.last_active_window == "player"
+    # 其余启用的直播源照常在起播后按顺序并入
+    qtbot.waitUntil(lambda: bool(player.merged))
+    assert player.merged[0] == ["备用源", "默认源"]
+    # 换过的台记进"上次观看", 和电视模式共用
+    assert (window.config.tv_mode_last_channel, window.config.tv_mode_last_channel_name) == ("custom-channel:2:CCTV1", "CCTV1")
+
+    # 退出播放(播放窗口藏起自己后发的信号): 主窗口回到浏览模式, 还停在原来那一页
+    player.closed_to_main.emit()
+
+    assert window._active_home_mode == "browse"
+    assert window.config.home_mode == "browse"
+    assert window.config.last_active_window == "main"
+    assert window._home_stack.currentWidget() is window.nav_tabs
+    assert window.tv_mode_return_button.text() == "▶ 电视直播"
+    # 会话像漫画窗口那样留着: Ctrl+P 直接回播放器
+    assert player.session is session
+
+
+def test_main_window_tv_session_opened_from_classic_returns_to_classic_source(qtbot, monkeypatch) -> None:
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _RecordingPlayerWindow)
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub, home_mode="classic")
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    window.player_controller = PlayerController(SimpleNamespace())
+    window._classic_home_page.select_source_key("live")
+
+    window.tv_live_button.click()
+    qtbot.waitUntil(lambda: bool(builders))
+    request = builders[-1]()
+    window._apply_open_player(request, window._create_player_session(request))
+
+    window.player_window.closed_to_main.emit()
+
+    assert window._active_home_mode == "classic"
+    assert window.config.home_mode == "classic"
+    assert window._home_stack.currentWidget() is window._classic_home_page
+    assert window._classic_home_page.current_source_key() == "live"
+    assert not window.classic_tv_live_button.isHidden()
+
+
+def test_main_window_classic_live_source_carries_tv_live_button(qtbot, monkeypatch) -> None:
+    stub = _TvLiveStub()
+    window = _live_capable_window(qtbot, stub, home_mode="classic")
+    builders = _capture_open_requests(qtbot, monkeypatch, window)
+    classic = window._classic_home_page
+    button = window.classic_tv_live_button
+
+    # 经典首页一打开停在别的源: 按钮藏着
+    assert classic.current_source_key() != "live"
+    assert button.isHidden()
+
+    classic.select_source_key("live")
+    assert classic.grid_page._leading_action is button
+    assert button.text() == "▶ 电视直播"
+    assert not button.isHidden()
+
+    button.click()
+    qtbot.waitUntil(lambda: len(builders) == 1)
+    assert builders[-1]().source_mode == "tv"
+
+    # 换到别的源: 按钮从那一页收回来
+    classic.select_source_key("douban")
+    assert classic.grid_page._leading_action is None
+    assert button.isHidden()
 
 
 def test_main_window_browse_mode_header_browse_keeps_nav_tabs_visible(qtbot) -> None:

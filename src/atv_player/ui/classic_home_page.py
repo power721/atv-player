@@ -255,6 +255,8 @@ class ClassicHomePage(QWidget):
         initial_category_id: str = "",
         filter_panel_state: FilterPanelExpansionState | None = None,
         parent: QWidget | None = None,
+        leading_action: QWidget | None = None,
+        leading_action_key: str = "",
     ) -> None:
         super().__init__(parent)
         self._source_entries = source_entries
@@ -270,6 +272,11 @@ class ClassicHomePage(QWidget):
         self._refreshing_category_tabs = False
         self._app_event_filter_installed = False
         self._app_state_signal_connected = False
+        # 挂在某个源的页面右上角的入口按钮(如"网络直播"页的看电视入口): 换到那个源才挪过去, 平时收在这里藏着
+        self._leading_action = leading_action
+        self._leading_action_key = leading_action_key
+        self._leading_action_visible = False
+        self._leading_action_attached = False
 
         self.source_button = QPushButton(self._current_source_title())
         self.source_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -319,6 +326,7 @@ class ClassicHomePage(QWidget):
         )
         self.grid_page.item_open_requested.connect(self.item_open_requested.emit)
         self.grid_page.folder_breadcrumb_requested.connect(self.folder_breadcrumb_requested.emit)
+        self._attach_leading_action(self.grid_page, initial_entry)
 
         category_row = QHBoxLayout()
         category_row.setContentsMargins(0, 0, 0, 0)
@@ -491,12 +499,34 @@ class ClassicHomePage(QWidget):
         )
         new_page.item_open_requested.connect(self.item_open_requested.emit)
         new_page.folder_breadcrumb_requested.connect(self.folder_breadcrumb_requested.emit)
+        # 先于旧页面挪: 旧页面马上要删, 按钮还留在里面的话会跟着一起没
+        self._attach_leading_action(new_page, entry)
         layout = self.layout()
         old_page = self.grid_page
         layout.replaceWidget(old_page, new_page)
         old_page.deleteLater()
         self.grid_page = new_page
         self._load_categories_from_controller(entry.controller)
+
+    def set_leading_action_visible(self, visible: bool) -> None:
+        """入口按钮显不显示由宿主定(比如有没有启用的直播源); 只有挂在当前源的页面上时才真的显示。"""
+        self._leading_action_visible = visible
+        if self._leading_action is not None:
+            self._leading_action.setVisible(visible and self._leading_action_attached)
+
+    def _attach_leading_action(self, page: PosterGridPage, entry: SourceEntry | None) -> None:
+        """把入口按钮挪到这个源的页面右上角; 不是它挂的那个源就收回来, 免得跟着被换掉的旧页面一起删掉。"""
+        action = self._leading_action
+        if action is None:
+            return
+        if entry is not None and entry.key == self._leading_action_key:
+            self._leading_action_attached = True
+            page.set_leading_action(action)
+            action.setVisible(self._leading_action_visible)
+            return
+        self._leading_action_attached = False
+        action.setParent(self)
+        action.hide()
 
     @staticmethod
     def _entry_folder_navigation_enabled(entry: SourceEntry | None) -> bool:

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QCoreApplication, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QMouseEvent
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
@@ -35,6 +35,12 @@ from atv_player.player.ytdlp_runtime import (
     resolve_mpv_ytdl_raw_options,
     resolve_mpv_ytdlp_path,
 )
+
+
+class _MpvInitializationSignals(QObject):
+    succeeded = Signal(int, object)
+    failed = Signal(int, str)
+
 
 _MPV_ERROR_MESSAGES = {
     -1: "事件队列已满",
@@ -409,6 +415,12 @@ class MpvWidget(QWidget):
         self._config = config or AppConfig()
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self._player: Any | None = None
+        self._player_initializing = False
+        self._player_init_generation = 0
+        self._pending_load: tuple[tuple[object, ...], dict[str, object]] | None = None
+        self._player_init_signals = _MpvInitializationSignals(self)
+        self._player_init_signals.succeeded.connect(self._handle_player_initialization_succeeded)
+        self._player_init_signals.failed.connect(self._handle_player_initialization_failed)
         self._video_picture_state = "idle"
         self._video_out_params: dict[str, object] = {}
         self._telemetry: dict[str, object] = {}
@@ -589,8 +601,10 @@ class MpvWidget(QWidget):
             extra={"log_category": "player", "log_source": "app"},
         )
 
-    def _create_player(self):
+    def _create_player(self, player_options: dict[str, object] | None = None):
+        created_at = time.monotonic()
         prepare_custom_mpv_library()
+        library_elapsed = time.monotonic() - created_at
         if sys.platform.startswith("win"):
             self._log_windows_mpv_runtime_diagnostics("before-import")
         try:
@@ -602,7 +616,7 @@ class MpvWidget(QWidget):
         if sys.platform.startswith("win"):
             self._log_windows_mpv_runtime_diagnostics("after-import", mpv_module=mpv)
 
-        common = self._base_player_options()
+        common = dict(player_options) if player_options is not None else self._base_player_options()
         ytdlp_path = resolve_mpv_ytdlp_path()
         if ytdlp_path:
             common["script_opts"] = f"ytdl_hook-ytdl_path={ytdlp_path}"
@@ -637,6 +651,7 @@ class MpvWidget(QWidget):
         if sys.platform.startswith("win"):
             self._log_windows_mpv_runtime_diagnostics("before-create", mpv_module=mpv)
         original_exc: Exception | None = None
+        init_started_at = time.monotonic()
         try:
             player = instantiate(common)
         except Exception as exc:
@@ -693,6 +708,13 @@ class MpvWidget(QWidget):
             raise original_exc
         if sys.platform.startswith("win"):
             self._log_windows_mpv_runtime_diagnostics("after-create", mpv_module=mpv)
+        # 新建核心有时要好几秒(日志里 ensure 1.4~5.6s): 记下各步耗时, 方便定位慢在哪
+        logger.info(
+            "MPV create elapsed=%.3fs library=%.3fs init=%.3fs",
+            time.monotonic() - created_at,
+            library_elapsed,
+            time.monotonic() - init_started_at,
+        )
         # mpv 0.27~0.38 只接受 yes/no,构造参数里带 auto 会让整个实例化失败,
         # 因此延后到实例存活后再按能力设置。
         self._apply_deinterlace_preference(player)
@@ -726,18 +748,70 @@ class MpvWidget(QWidget):
         self._player_property_cache.clear()
         self._register_player_events()
 
-    def _warm_up_player(self) -> None:
+    def _ensure_player_async(self) -> None:
         if self._player is not None and not getattr(self._player, "core_shutdown", False):
             return
-        started_at = time.monotonic()
-        logger.info("MPV warm-up start")
-        self._ensure_player()
-        logger.info("MPV warm-up done elapsed=%.3fs", time.monotonic() - started_at)
+        if self._player_initializing:
+            return
+        self._player_initializing = True
+        self._player_init_generation += 1
+        generation = self._player_init_generation
+        try:
+            player_options = self._base_player_options()
+        except Exception as exc:
+            self._player_init_signals.failed.emit(generation, str(exc))
+            return
+
+        def initialize() -> None:
+            player = None
+            try:
+                player = self._create_player(player_options)
+            except Exception as exc:
+                try:
+                    self._player_init_signals.failed.emit(generation, str(exc))
+                except RuntimeError:
+                    return
+                return
+            try:
+                self._player_init_signals.succeeded.emit(generation, player)
+            except RuntimeError:
+                self._terminate_player_off_thread(player)
+
+        threading.Thread(
+            target=initialize,
+            name="mpv-initialize",
+            daemon=True,
+        ).start()
+
+    @Slot(int, object)
+    def _handle_player_initialization_succeeded(self, generation: int, player: object) -> None:
+        if generation != self._player_init_generation:
+            self._terminate_player_off_thread(player)
+            return
+        self._player_initializing = False
+        self._player = player
+        self._player_property_cache.clear()
+        self._register_player_events()
+        pending_load = self._pending_load
+        self._pending_load = None
+        if pending_load is not None:
+            args, kwargs = pending_load
+            self.load(*args, **kwargs)
+
+    @Slot(int, str)
+    def _handle_player_initialization_failed(self, generation: int, message: str) -> None:
+        if generation != self._player_init_generation:
+            return
+        self._player_initializing = False
+        self._pending_load = None
+        logger.error("MPV initialization failed: %s", message)
+        self.playback_failed.emit(f"播放器初始化失败: {message}")
+
+    def _warm_up_player(self) -> None:
+        self._ensure_player_async()
 
     def warm_up_async(self) -> None:
-        if self._player is not None and not getattr(self._player, "core_shutdown", False):
-            return
-        QTimer.singleShot(0, self._warm_up_player)
+        self._ensure_player_async()
 
     def shutdown(self) -> None:
         if not self._on_widget_thread():
@@ -745,6 +819,10 @@ class MpvWidget(QWidget):
             return
         self._windows_file_loaded_timer.stop()
         self._audio_starvation_timer.stop()
+        if self._player_initializing:
+            self._player_init_generation += 1
+            self._player_initializing = False
+            self._pending_load = None
         if self._player is None:
             return
         player, self._player = self._player, None
@@ -958,6 +1036,7 @@ class MpvWidget(QWidget):
         *,
         audio_files: str = "",
         ytdl_format: str = "",
+        live: bool = False,
     ) -> str:
         default_profile = dict(_DEFAULT_STREAM_PROFILE)
         default_profile["demuxer-readahead-secs"] = int(
@@ -966,6 +1045,11 @@ class MpvWidget(QWidget):
         if self._is_local_iso_proxy_url(url):
             profile = _ISO_PROXY_STREAM_PROFILE
             profile_name = "iso-proxy"
+        elif live:
+            # 直播: 起播不等初始缓冲(先攒够缓存再出画面, 换台就显得慢), 卡顿后的恢复等待也缩短;
+            # 前向缓冲仍按配置
+            profile = {**default_profile, "cache-pause-initial": "no", "cache-pause-wait": 1}
+            profile_name = "live"
         elif ytdl_format:
             profile = _YTDL_STREAM_PROFILE
             profile_name = "hybrid-ytdl"
@@ -1242,6 +1326,8 @@ class MpvWidget(QWidget):
             poster_image_path: str | None = None,
             audio_files: str = "",
             ytdl_format: str = "",
+            live: bool = False,
+            async_initialize: bool = False,
     ) -> None:
         if not self._on_widget_thread():
             self._run_on_widget_thread(
@@ -1253,9 +1339,31 @@ class MpvWidget(QWidget):
                     poster_image_path=poster_image_path,
                     audio_files=audio_files,
                     ytdl_format=ytdl_format,
+                    live=live,
+                    async_initialize=async_initialize,
                 )
             )
             return
+        if async_initialize and (
+            self._player is None or getattr(self._player, "core_shutdown", False)
+        ):
+            self._set_video_picture_state("loading")
+            self._pending_load = (
+                (url,),
+                {
+                    "pause": pause,
+                    "start_seconds": start_seconds,
+                    "headers": headers,
+                    "poster_image_path": poster_image_path,
+                    "audio_files": audio_files,
+                    "ytdl_format": ytdl_format,
+                    "live": live,
+                },
+            )
+            self._ensure_player_async()
+            return
+        if self._player is None or getattr(self._player, "core_shutdown", False):
+            self._ensure_player()
         load_started_at = time.monotonic()
         self._set_video_picture_state("loading")
         self._video_out_params = {}
@@ -1271,9 +1379,8 @@ class MpvWidget(QWidget):
         self._pending_external_audio_files = ""
         self._reset_audio_starvation_state(audio_files or "")
         ensure_started_at = time.monotonic()
-        self._ensure_player()
-        ensure_elapsed = time.monotonic() - ensure_started_at
         player = self._player
+        ensure_elapsed = time.monotonic() - ensure_started_at
         if player is None:
             return
         setup_started_at = time.monotonic()
@@ -1290,17 +1397,19 @@ class MpvWidget(QWidget):
                 url,
                 audio_files=audio_files,
                 ytdl_format=ytdl_format,
+                live=live,
             )
             self._apply_extra_mpv_options(player)
             self._apply_shader_preset(player)
             logger.info(
-                "MPV load url=%s audio=%s ytdl_format=%s start=%s pause=%s profile=%s headers=%s elapsed_before_command=%.3fs ensure=%.3fs setup=%.3fs",
+                "MPV load url=%s audio=%s ytdl_format=%s start=%s pause=%s profile=%s live=%s headers=%s elapsed_before_command=%.3fs ensure=%.3fs setup=%.3fs",
                 self._summarize_media_url(url),
                 self._summarize_media_url(audio_files),
                 ytdl_format,
                 start_seconds,
                 pause,
                 profile_name,
+                live,
                 bool(header_fields),
                 time.monotonic() - load_started_at,
                 ensure_elapsed,
@@ -1344,17 +1453,19 @@ class MpvWidget(QWidget):
                     url,
                     audio_files=audio_files,
                     ytdl_format=ytdl_format,
+                    live=live,
                 )
                 self._apply_extra_mpv_options(player)
                 self._apply_shader_preset(player)
                 logger.info(
-                    "MPV reload after player restart url=%s audio=%s ytdl_format=%s start=%s pause=%s profile=%s headers=%s",
+                    "MPV reload after player restart url=%s audio=%s ytdl_format=%s start=%s pause=%s profile=%s live=%s headers=%s",
                     self._summarize_media_url(url),
                     self._summarize_media_url(audio_files),
                     ytdl_format,
                     start_seconds,
                     pause,
                     profile_name,
+                    live,
                     bool(header_fields),
                 )
                 can_loadfile = hasattr(player, "loadfile")

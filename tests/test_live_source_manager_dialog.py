@@ -61,6 +61,7 @@ class FakeLiveSourceManager:
         self.update_entry_calls = []
         self.delete_entry_calls = []
         self.move_entry_calls = []
+        self.move_source_calls = []
 
     def load_epg_config(self):
         return self.epg_config
@@ -118,6 +119,9 @@ class FakeLiveSourceManager:
 
     def move_manual_entry(self, entry_id: int, direction: int):
         self.move_entry_calls.append((entry_id, direction))
+
+    def move_source(self, source_id: int, direction: int):
+        self.move_source_calls.append((source_id, direction))
 
 
 def test_live_source_manager_dialog_uses_custom_title_bar(qtbot) -> None:
@@ -591,3 +595,69 @@ def test_manual_live_source_dialog_keeps_selection_on_moved_entry(qtbot) -> None
 
     assert dialog.entry_table.currentRow() == 1
     assert dialog._selected_entry_id() == 10
+
+
+def test_live_source_manager_dialog_enables_move_buttons_by_row(qtbot) -> None:
+    manager = FakeLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    # 没选中时不能挪
+    assert dialog.up_button.isEnabled() is False
+    assert dialog.down_button.isEnabled() is False
+
+    dialog.source_table.selectRow(0)
+    assert dialog.up_button.isEnabled() is False
+    assert dialog.down_button.isEnabled() is True
+
+    dialog.source_table.selectRow(1)
+    assert dialog.up_button.isEnabled() is True
+    assert dialog.down_button.isEnabled() is False
+
+
+def test_live_source_manager_dialog_moves_selected_source_and_keeps_selection(qtbot) -> None:
+    class ReorderingLiveSourceManager(FakeLiveSourceManager):
+        def move_source(self, source_id: int, direction: int):
+            super().move_source(source_id, direction)
+            sources = self.sources
+            index = next(i for i, source in enumerate(sources) if source.id == source_id)
+            target = index + direction
+            if not (0 <= target < len(sources)):
+                return
+            sources[index], sources[target] = sources[target], sources[index]
+
+    manager = ReorderingLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.source_table.selectRow(1)
+
+    dialog._move_selected_source(-1)
+
+    # 调用透传到管理层, 表格按新顺序重排
+    assert manager.move_source_calls == [(2, -1)]
+    assert [dialog.source_table.item(row, 0).text() for row in range(dialog.source_table.rowCount())] == [
+        "手动源",
+        "远程源",
+    ]
+    # 选区跟着被移动的源走: 已在最上面, 上移按钮随之禁用, 再点上移也不会发调用
+    assert dialog.source_table.currentRow() == 0
+    assert dialog._selected_source_id() == 2
+    assert dialog.up_button.isEnabled() is False
+    assert dialog.down_button.isEnabled() is True
+    dialog.up_button.click()
+    assert manager.move_source_calls == [(2, -1)]
+
+    # 点下移: 源回到第二行, 选区仍然跟着它
+    dialog.down_button.click()
+
+    assert manager.move_source_calls == [(2, -1), (2, 1)]
+    assert [dialog.source_table.item(row, 0).text() for row in range(dialog.source_table.rowCount())] == [
+        "远程源",
+        "手动源",
+    ]
+    assert dialog.source_table.currentRow() == 1
+    assert dialog._selected_source_id() == 2
+    assert dialog.up_button.isEnabled() is True
+    assert dialog.down_button.isEnabled() is False

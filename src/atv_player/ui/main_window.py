@@ -61,7 +61,9 @@ from atv_player.controllers.browse_controller import (
     build_drive_grouped_sources,
 )
 from atv_player.controllers.media_detail_controller import MediaDetailIdentity, MediaDetailLookup
+from atv_player.controllers.live_controller import _looks_like_stream_url
 from atv_player.controllers.telegram_search_controller import build_detail_playlist
+from atv_player.custom_live_service import parse_custom_channel_vod_id
 from atv_player.danmaku.direct_parse import DirectParseDanmakuController
 from atv_player.diagnostics import SystemInfoEntry, collect_system_info_entries
 from atv_player.following_progress import resolve_following_playback_progress
@@ -79,7 +81,9 @@ from atv_player.models import (
     FavoriteRecord,
     HistoryRecord,
     OpenPlayerRequest,
+    PlaybackSource,
     PlaybackDetailFieldAction,
+    PlaybackSourceGroup,
     PlayItem,
     SpiderPluginAction,
     VodItem,
@@ -426,6 +430,20 @@ def _looks_like_drive_share_link(value: str) -> bool:
     return any(hostname == domain or hostname.endswith(f".{domain}") for domain in _SUPPORTED_DRIVE_DOMAINS)
 
 
+def _keep_stream_lines(item: PlayItem) -> bool:
+    """电视频道的线路表只留看起来是流地址的线路, 起播落到留下的第一条; 一条都不剩时返回 False。"""
+    if not item.live_lines:
+        return _looks_like_stream_url(str(item.url or ""))
+    lines = [line for line in item.live_lines if _looks_like_stream_url(str(line.url or ""))]
+    if not lines:
+        return False
+    item.live_lines = lines
+    item.live_line_index = 0
+    item.url = lines[0].url
+    item.headers = dict(lines[0].headers)
+    return True
+
+
 def load_direct_parse_detail(url: str) -> dict[str, Any]:
     response = httpx.get(
         _DIRECT_PARSE_DETAIL_API,
@@ -653,6 +671,10 @@ class _StartupPluginLoadSignals(QObject):
     loaded = Signal(int, object)
     finished = Signal(int)
     failed = Signal(int, str)
+
+
+class _TvSourcesSignals(QObject):
+    loaded = Signal(int, object, object)
 
 
 class _GlobalSearchPopupSignals(QObject):
@@ -1484,6 +1506,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     _HISTORY_ICON_PATH = _ICONS_DIR / "history.svg"
     _PLUGIN_MANAGER_ICON_PATH = _ICONS_DIR / "plugin.svg"
     _LIVE_SOURCE_MANAGER_ICON_PATH = _ICONS_DIR / "live-source.svg"
+    _TV_LIVE_ICON_PATH = _ICONS_DIR / "tv.svg"
     _ADVANCED_SETTINGS_ICON_PATH = _ICONS_DIR / "sliders.svg"
     _LOGOUT_ICON_PATH = _ICONS_DIR / "logout.svg"
     _PROFILE_ICON_PATH = _ICONS_DIR / "user.svg"
@@ -1603,6 +1626,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._can_select_vod_token = can_select_vod_token
         self._on_vod_token_changed = on_vod_token_changed
         self._live_source_manager = live_source_manager
+        self._tv_mode_request_id = 0
+        # 电视会话正在看的频道(custom-channel:…), "返回电视"和重启后都从它续播。
+        # 上次落盘的值在配置里, 冷启动一进来就按它起播。
+        self._tv_mode_last_channel = str(getattr(config, "tv_mode_last_channel", "") or "")
+        self._tv_mode_last_channel_name = str(getattr(config, "tv_mode_last_channel_name", "") or "")
+        self._tv_mode_session: object | None = None
         self._plugin_pages: list[tuple[PosterGridPage, _PluginController, str]] = []
         self._static_tab_definitions: list[_TabDefinition] = []
         self._trailing_tab_definitions: list[_TabDefinition] = []
@@ -1611,10 +1640,13 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._builtin_tab_definitions: list[_BuiltinTabDefinition] = []
         self._defer_navigation_refresh = True
         self._classic_startup_mode = (getattr(config, "home_mode", "browse") or "browse") == "classic"
+        self._tv_startup_mode = (getattr(config, "home_mode", "browse") or "browse") == "tv"
         self._startup_plugin_load_started = False
         self._startup_plugin_load_request_id = 0
         self._startup_plugin_load_state = (
-            "loading" if callable(plugin_loader_task) and not self._classic_startup_mode else "idle"
+            "loading"
+            if callable(plugin_loader_task) and not self._classic_startup_mode and not self._tv_startup_mode
+            else "idle"
         )
         self._startup_plugin_load_error = ""
         self._startup_selected_category_id = str(getattr(config, "last_selected_category_id", "") or "").strip()
@@ -1622,7 +1654,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._startup_pending_tab_restore_key = selected_tab
         self._startup_plugin_pending_tab_restore_key = (
             selected_tab
-            if callable(plugin_loader_task) and not self._classic_startup_mode and selected_tab.startswith("plugin:")
+            if callable(plugin_loader_task)
+            and not self._classic_startup_mode
+            and not self._tv_startup_mode
+            and selected_tab.startswith("plugin:")
             else ""
         )
         self._startup_plugin_pending_player_restore = False
@@ -1660,6 +1695,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.history_button = QPushButton("")
         self.plugin_manager_button = QPushButton("")
         self.live_source_manager_button = QPushButton("")
+        self.tv_live_button = QPushButton("")
         self.advanced_settings_button = QPushButton("")
         self.profile_button = QPushButton("")
         self.logout_button = QPushButton("")
@@ -1720,6 +1756,17 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             initial_category_id=self._initial_category_id_for_tab("live"),
             filter_panel_state=self._filter_panel_state,
         )
+        # 直播页顶部那个按钮: 电视模式下是"返回电视", 浏览模式下是看电视的入口
+        self.tv_mode_return_button = QPushButton("▶ 返回电视", self.live_page)
+        self.tv_mode_return_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tv_mode_return_button.clicked.connect(self._handle_live_page_tv_button_clicked)
+        self.tv_mode_return_button.setVisible(False)
+        self.live_page.set_leading_action(self.tv_mode_return_button)
+        # 经典模式的"网络直播"是经典首页自己另建的页面, 不用 live_page: 入口按钮单独做一个, 进到那一页才挪过去
+        self.classic_tv_live_button = QPushButton("▶ 电视直播", self)
+        self.classic_tv_live_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.classic_tv_live_button.clicked.connect(self._open_tv_live)
+        self.classic_tv_live_button.setVisible(False)
         self.emby_page = None
         if show_emby_tab:
             self.emby_page = PosterGridPage(
@@ -1890,6 +1937,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._startup_plugin_load_signals.failed,
             self._handle_startup_plugin_load_failed,
         )
+        self._tv_sources_signals = _TvSourcesSignals()
+        self._connect_async_signal(self._tv_sources_signals.loaded, self._handle_tv_sources_loaded)
         self._global_search_request_id = 0
         self._global_search_pending_keys: set[str] = set()
         self._global_search_results: dict[str, _GlobalSearchResult] = {}
@@ -1947,6 +1996,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._configure_header_icon_button(self.history_button, "播放记录")
         self._configure_header_icon_button(self.plugin_manager_button, "源管理")
         self._configure_header_icon_button(self.live_source_manager_button, "直播源管理")
+        self._configure_header_icon_button(self.tv_live_button, "电视直播")
         self._configure_header_icon_button(self.advanced_settings_button, "高级设置")
         self._configure_header_icon_button(self.logout_button, "退出登录")
         self._configure_header_icon_button(
@@ -2044,6 +2094,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.history_button.clicked.connect(lambda: self._open_builtin_page_from_header("history"))
         self.plugin_manager_button.clicked.connect(self._open_plugin_manager)
         self.live_source_manager_button.clicked.connect(self._open_live_source_manager)
+        self.tv_live_button.clicked.connect(self._open_tv_live)
         self.advanced_settings_button.clicked.connect(self._open_advanced_settings)
         self.global_search_button.clicked.connect(self._start_global_search)
         self.global_search_popup_button.clicked.connect(self._toggle_global_search_popup)
@@ -2079,6 +2130,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.header_layout.addWidget(self.startup_plugin_status_label)
         self.header_layout.addWidget(self.startup_plugin_retry_button)
         self.header_layout.addWidget(self.home_button)
+        # 浏览、经典模式下首页按钮是藏着的: "电视直播"就是顶栏第一个图标
+        self.header_layout.addWidget(self.tv_live_button)
         self.header_layout.addWidget(self.browse_button)
         self.header_layout.addWidget(self.favorites_button)
         self.header_layout.addWidget(self.following_button)
@@ -2350,6 +2403,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self.history_button: self._HISTORY_ICON_PATH,
             self.plugin_manager_button: self._PLUGIN_MANAGER_ICON_PATH,
             self.live_source_manager_button: self._LIVE_SOURCE_MANAGER_ICON_PATH,
+            self.tv_live_button: self._TV_LIVE_ICON_PATH,
             self.advanced_settings_button: self._ADVANCED_SETTINGS_ICON_PATH,
             self.profile_button: self._PROFILE_ICON_PATH,
             self.logout_button: self._LOGOUT_ICON_PATH,
@@ -2417,6 +2471,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def apply_home_mode(self, mode: str) -> None:
         normalized = mode if mode in {"browse", "classic", "simplified", "media", "tv"} else "browse"
         self._active_home_mode = normalized
+        # 电视模式下"首页"就是回到电视: 这个入口得让人认得出来, 不能只剩一个房子图标。
+        is_tv_mode = normalized == "tv"
+        self.home_button.setToolTip("返回电视" if is_tv_mode else "首页")
+        self.home_button.setAccessibleName("返回电视" if is_tv_mode else "首页")
+        self._sync_header_buttons_for_home_mode(is_tv_mode)
+        self._sync_tv_live_entries()
         if normalized == "browse":
             self._hide_classic_header_source_picker()
             self.nav_tabs.setNavigationVisible(True)
@@ -2435,6 +2495,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return
         if normalized == "media":
             self._apply_media_home_mode()
+            return
+        if normalized == "tv":
+            self._apply_tv_home_mode()
             return
         # Placeholder for unimplemented modes
         if not hasattr(self, "_home_mode_placeholder"):
@@ -2455,6 +2518,170 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.global_search_container.setVisible(normalized in {"classic", "simplified"})
         self.home_button.setVisible(True)
         self._hide_classic_header_source_picker()
+
+    def _sync_header_buttons_for_home_mode(self, is_tv_mode: bool) -> None:
+        """电视模式的顶栏只留: 返回电视、直播源管理、高级设置、profile、退出登录。
+
+        profile 得留: home_mode 和直播源都按 profile 存,
+        藏了它就只能改首页模式或退出登录才换得了人。
+        """
+        for button in (
+            self.browse_button,
+            self.favorites_button,
+            self.following_button,
+            self.history_button,
+            self.plugin_manager_button,
+        ):
+            button.setVisible(not is_tv_mode)
+        self.profile_button.setVisible(self._open_profile_picker is not None)
+
+    def _tv_live_entry_available(self) -> bool:
+        """有没有电视可看: 至少一个启用的直播源。没有就不摆入口, 点了也只会报错。"""
+        try:
+            return bool(self._tv_mode_ordered_sources())
+        except Exception:
+            return False
+
+    def _sync_tv_live_entries(self) -> None:
+        """看电视的入口跟着首页模式和"有没有启用的直播源"走。
+
+        顶栏图标和直播页顶部的按钮只在浏览、经典模式下出现: 电视模式的首页就是返回电视,
+        精简、媒体模式不给入口。经典模式的入口挂在经典首页的"网络直播"页里, 那个页面建好后才有。
+        """
+        mode = getattr(self, "_active_home_mode", "")
+        available = self._tv_live_entry_available()
+        self.tv_live_button.setVisible(available and mode in {"browse", "classic"})
+        is_tv_mode = mode == "tv"
+        self.tv_mode_return_button.setText("▶ 返回电视" if is_tv_mode else "▶ 电视直播")
+        self.tv_mode_return_button.setVisible(is_tv_mode or (available and mode == "browse"))
+        classic_page = getattr(self, "_classic_home_page", None)
+        if classic_page is not None:
+            classic_page.set_leading_action_visible(available and mode == "classic")
+
+    def _handle_live_page_tv_button_clicked(self) -> None:
+        if getattr(self, "_active_home_mode", "") == "tv":
+            self._return_to_configured_home()
+            return
+        self._open_tv_live()
+
+    def _open_tv_live(self) -> None:
+        """浏览、经典模式下看电视: 开的是播放窗口的电视会话(频道树、上下换台), 首页模式不变,
+        退出播放回到原来那一页; 换台照样记进"上次观看", 和电视模式共用。"""
+        self._dismiss_visible_global_search_popup()
+        self._close_plugin_overflow_drawer()
+        self._close_help_dialog()
+        self._request_tv_mode_playback(self._tv_mode_last_channel)
+
+    def _apply_tv_home_mode(self) -> None:
+        self._hide_classic_header_source_picker()
+        self.nav_tabs.setNavigationVisible(False)
+        self.nav_tabs.setVisible(True)
+        self.nav_tabs.setCurrentWidget(self.live_page)
+        self._home_stack.setCurrentWidget(self.nav_tabs)
+        self.global_search_container.setVisible(False)
+        self.home_button.setVisible(True)
+        self.live_page.status_label.setText(
+            "正在打开上次的频道…" if self._tv_mode_last_channel else "正在打开默认直播源…"
+        )
+        self._request_tv_mode_playback(self._tv_mode_last_channel)
+
+    def _request_tv_mode_playback(self, preferred_vod_id: str = "") -> None:
+        self._tv_mode_request_id += 1
+        request_id = self._tv_mode_request_id
+        QTimer.singleShot(0, lambda: self._start_tv_mode_playback(request_id, preferred_vod_id))
+
+    def _start_tv_mode_playback(self, request_id: int, preferred_vod_id: str = "") -> None:
+        # 电视模式进首页、浏览/经典模式的"电视直播"入口都从这里起播; 首页模式不跟着变
+        if request_id != self._tv_mode_request_id:
+            return
+        if self.live_controller is None or self._live_source_manager is None:
+            self.live_page.status_label.setText("没有可用的直播源")
+            return
+        self._start_open_request(lambda: self._build_tv_mode_request(preferred_vod_id))
+
+    def _build_tv_mode_request(self, preferred_vod_id: str = "") -> OpenPlayerRequest:
+        """建电视会话的起播请求: 只带起播源(默认源, 或上次看的/所点的频道所在的源), 其余的源起播后按顺序并入。
+
+        preferred_vod_id 是上次看的/所点的频道时从它起播; 它所在的源已停用或频道已不在, 就退回默认行为。
+        """
+        if self.live_controller is None or self._live_source_manager is None:
+            raise ValueError("没有配置直播源")
+        sources = self._tv_mode_ordered_sources()
+        if not sources:
+            raise ValueError("没有启用的直播源")
+        default_source = next((source for source in sources if source.is_default), sources[0])
+        ordered_sources = [default_source, *(source for source in sources if source.id != default_source.id)]
+        preferred = parse_custom_channel_vod_id(preferred_vod_id)
+        preferred_source = (
+            next((source for source in sources if source.id == preferred[0]), None) if preferred is not None else None
+        )
+        if preferred_source is not None:
+            ordered_sources = [preferred_source, *(source for source in ordered_sources if source.id != preferred_source.id)]
+        source_groups: list[PlaybackSourceGroup] = []
+        initial_request: OpenPlayerRequest | None = None
+        initial_source = default_source
+
+        for source in ordered_sources:
+            channel_id = preferred[1] if source is preferred_source else ""
+            loaded = self._load_tv_mode_source(source, channel_id)
+            if (
+                loaded is not None
+                and channel_id
+                and loaded[0].source_vod_id == preferred_vod_id
+                and not any(item.vod_id == preferred_vod_id for item in loaded[1])
+            ):
+                # 该频道被当成不可播放的滤掉了, 起播信息不能再指向它
+                loaded = self._load_tv_mode_source(source)
+            if loaded is None:
+                continue
+            source_request, playlist = loaded
+            source_groups.append(
+                PlaybackSourceGroup(
+                    label=source.display_name or f"直播源 {source.id}",
+                    sources=[PlaybackSource(label=source.display_name, playlist=playlist)],
+                )
+            )
+            if initial_request is None:
+                initial_request = source_request
+                initial_request.playlist = playlist
+                initial_source = source
+                break
+
+        if initial_request is None or not source_groups:
+            raise ValueError("启用的直播源中没有可播放频道")
+        initial_playlist = source_groups[0].sources[0].playlist
+        initial_request.playlist = initial_playlist
+        initial_request.playlists = [group.sources[0].playlist for group in source_groups]
+        initial_request.source_groups = source_groups
+        initial_request.source_group_index = 0
+        initial_request.source_index = 0
+        initial_request.clicked_index = 0
+        if preferred_vod_id:
+            initial_request.clicked_index = next(
+                (index for index, item in enumerate(initial_playlist) if item.vod_id == preferred_vod_id),
+                0,
+            )
+        initial_request.source_kind = "live"
+        initial_request.source_key = str(initial_source.id)
+        initial_request.source_display_name = initial_source.display_name
+        initial_request.source_mode = "tv"
+        initial_request.source_vod_id = initial_playlist[initial_request.clicked_index].vod_id
+        # 其余启用的源起播后才并入; 先把总数告诉播放窗口, 频道树的层级一次定型
+        initial_request.expected_source_group_count = len(sources)
+        initial_request.use_local_history = False
+        initial_request.restore_history = False
+        return initial_request
+
+    def _load_tv_mode_source(self, source, channel_id: str = "") -> tuple[OpenPlayerRequest, list[PlayItem]] | None:
+        """读一个直播源的频道表, 只留可播放的频道(线路里没有流地址的频道整个丢掉); 源读不了或没有可播放频道时返回 None。"""
+        try:
+            request = self.live_controller.build_tv_source_request(source.id, channel_id)
+        except Exception:
+            return None
+        playlist = [item for item in request.playlist if _keep_stream_lines(item)]
+        if not playlist:
+            return None
+        return request, playlist
 
     def _apply_media_home_mode(self) -> None:
         page = self._ensure_media_home_page()
@@ -2768,7 +2995,11 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return controller.load_items(category_id, page)
 
     def _start_deferred_startup_plugin_load_if_needed(self) -> None:
-        if self._startup_plugin_load_started or not callable(self._plugin_loader_task):
+        if (
+            self._active_home_mode == "tv"
+            or self._startup_plugin_load_started
+            or not callable(self._plugin_loader_task)
+        ):
             return
         self._startup_plugin_load_state = "loading"
         self._startup_plugin_load_error = ""
@@ -2863,12 +3094,16 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 initial_source_key=initial_key,
                 initial_category_id=self._initial_category_id_for_tab(initial_key),
                 filter_panel_state=self._filter_panel_state,
+                leading_action=self.classic_tv_live_button,
+                leading_action_key="live",
             )
             self._classic_home_page.item_open_requested.connect(self._handle_classic_item_open)
             self._classic_home_page.source_changed.connect(self._handle_classic_source_changed)
             self._classic_home_page.category_selected.connect(self._handle_classic_category_selected)
             self._classic_home_page.folder_breadcrumb_requested.connect(self._handle_classic_folder_breadcrumb_requested)
             self._home_stack.addWidget(self._classic_home_page)
+            # 入口按钮是跟着这个页面建的, 建好了才能按"有没有启用的直播源"决定显不显示
+            self._sync_tv_live_entries()
         else:
             self._classic_home_page.set_source_entries(entries, preferred_key=initial_key)
         self._show_classic_header_source_picker()
@@ -3338,6 +3573,14 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                     index, f"分类：{definition.categories.replace(',', '、')}"
                 )
         self.nav_tabs.blockSignals(False)
+
+        # Plugin startup can restore the previous tab after TV mode has already
+        # selected the live page. Keep the mode's page authoritative on every tab
+        # refresh, including late plugin loads and window resizes.
+        if getattr(self, "_active_home_mode", "") == "tv":
+            self.nav_tabs.setCurrentWidget(self.live_page)
+            self._sync_plugin_overflow_drawer()
+            return
 
         if not self._global_search_active and self._restore_pending_tab_selection(definitions):
             self._sync_plugin_overflow_drawer()
@@ -4484,7 +4727,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._start_global_search()
 
     def _start_startup_plugin_load(self) -> None:
-        if self._startup_plugin_load_started or not callable(self._plugin_loader_task):
+        # 记着最大化几何时窗口在 __init__ 里就会收到 show 事件, 早于 apply_home_mode 给 _active_home_mode 赋值
+        if (
+            getattr(self, "_active_home_mode", "") == "tv"
+            or self._startup_plugin_load_started
+            or not callable(self._plugin_loader_task)
+        ):
             return
         self._startup_plugin_load_started = True
         self._startup_plugin_load_request_id += 1
@@ -4635,7 +4883,19 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._open_media_folder(self.live_page, self.live_controller, item)
             return
         vod_id = item.vod_id
+        if self._opens_as_tv_mode_channel(vod_id):
+            # 电视模式下点自定义直播源的频道不算离开电视模式: 仍按电视会话打开(整个源的频道表,
+            # 其它启用的源随后并入), 回到播放器才能继续上下换台、切源。
+            self._request_tv_mode_playback(vod_id)
+            return
         self._start_open_request(lambda: self.live_controller.build_request(vod_id))
+
+    def _opens_as_tv_mode_channel(self, vod_id: str) -> bool:
+        return (
+            self._active_home_mode == "tv"
+            and self._live_source_manager is not None
+            and parse_custom_channel_vod_id(vod_id) is not None
+        )
 
     def _handle_emby_item_open_requested(self, item) -> None:
         if getattr(item, "vod_tag", "") == "folder":
@@ -5764,6 +6024,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         dialog = LiveSourceManagerDialog(self._live_source_manager, self)
         dialog.exec()
         self.live_page.reload_categories()
+        # 直播源可能增减、启停过: 看电视的入口跟着有无启用的直播源显隐
+        self._sync_tv_live_entries()
 
     def _open_advanced_settings(self) -> None:
         self._dismiss_visible_global_search_popup()
@@ -6942,6 +7204,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             source_kind=request.source_kind,
             source_key=request.source_key,
             source_display_name=request.source_display_name,
+            source_mode=getattr(request, "source_mode", ""),
+            expected_source_group_count=getattr(request, "expected_source_group_count", 0),
             detail_resolver=request.detail_resolver,
             resolved_vod_by_id=request.resolved_vod_by_id,
             use_local_history=request.use_local_history,
@@ -6952,6 +7216,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             detail_field_runner=request.detail_field_runner,
             bilibili_comments_loader=request.bilibili_comments_loader,
             spider_comments_loader=getattr(request, "spider_comments_loader", None),
+            epg_loader=getattr(request, "epg_loader", None),
             metadata_hydrator=request.metadata_hydrator,
             metadata_scrape_service=request.metadata_scrape_service,
             subtitle_search_service=self._subtitle_search_service,
@@ -7242,6 +7507,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 self.player_window.global_search_requested.connect(self._handle_favorite_global_search)
             if hasattr(self.player_window, "manga_handoff_requested"):
                 self.player_window.manga_handoff_requested.connect(self._handle_manga_handoff)
+            if hasattr(self.player_window, "item_started"):
+                # 排队连接: 等播放窗口这趟起播调用退出来再记。记频道要写库, 夹在起播过程里做会拖慢起播,
+                # 写库失败还会被播放窗口当成"换台失败"。
+                self.player_window.item_started.connect(
+                    self._handle_player_item_started, Qt.ConnectionType.QueuedConnection
+                )
         self._last_playback_window_kind = "player"
         self._close_help_dialog()
         self._close_following_prompt_dialog(already_handled=True)
@@ -7258,11 +7529,79 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._remember_main_window_state_for_player()
         self.config.main_window_geometry = self._capture_main_window_geometry()
         self._save_config()
+        if request.source_mode == "tv":
+            # 赶在 open_session 之前登记: 起播时播放窗口就发 item_started, 主窗口靠这个认出电视会话
+            self._tv_mode_session = session
         self.player_window.open_session(session, start_paused=start_paused)
         self.player_window.show()
         self.player_window.raise_()
         self.player_window.activateWindow()
         QTimer.singleShot(0, self.hide)
+        if request.source_mode == "tv":
+            self._start_tv_additional_sources(request, session)
+
+    def _tv_mode_ordered_sources(self) -> list:
+        """启用的直播源, 按直播源管理里排的顺序(从上到下)。"""
+        if self._live_source_manager is None:
+            return []
+        sources = [source for source in self._live_source_manager.list_sources() if source.enabled]
+        sources.sort(key=lambda source: (source.sort_order, source.id))
+        return sources
+
+    def _start_tv_additional_sources(self, request: OpenPlayerRequest, session: object) -> None:
+        """其余启用的直播源起播后才加载: 按直播源管理里的顺序一个一个来, 每加载好一个就并进频道树。
+
+        起播源(默认源或上次看的频道所在的源)不一定是顺序里的第一个, 并入时频道树按顺序重排, 正在播的频道不动。
+        """
+        sources = self._tv_mode_ordered_sources()
+        # 源 id → 已加载的线路组; 起播源在建请求时已经加载好了
+        groups_by_source_id: dict[str, PlaybackSourceGroup] = (
+            {str(request.source_key): request.source_groups[0]} if request.source_groups else {}
+        )
+        remaining = [source for source in sources if str(source.id) not in groups_by_source_id]
+        if not remaining:
+            return
+        self._tv_mode_request_id += 1
+        request_id = self._tv_mode_request_id
+
+        def run() -> None:
+            for source in remaining:
+                for group in self._build_tv_mode_source_groups([source]):
+                    groups_by_source_id[str(source.id)] = group
+                if not self._is_window_alive():
+                    return
+                # 发出去的是"到现在加载好的全部源"按顺序排好的新列表: 字典后台线程还要接着改, 不能交给界面线程
+                loaded = [groups_by_source_id[str(item.id)] for item in sources if str(item.id) in groups_by_source_id]
+                self._tv_sources_signals.loaded.emit(request_id, session, loaded)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _build_tv_mode_source_group(self, source) -> PlaybackSourceGroup | None:
+        """读一个直播源的频道表并包成线路组; 源读不了或没有可播放频道时返回 None。"""
+        loaded = self._load_tv_mode_source(source)
+        if loaded is None:
+            return None
+        return PlaybackSourceGroup(
+            label=source.display_name or f"直播源 {source.id}",
+            sources=[PlaybackSource(label=source.display_name, playlist=loaded[1])],
+        )
+
+    def _build_tv_mode_source_groups(self, sources) -> list[PlaybackSourceGroup]:
+        groups: list[PlaybackSourceGroup] = []
+        for source in sources:
+            group = self._build_tv_mode_source_group(source)
+            if group is not None:
+                groups.append(group)
+        return groups
+
+    def _handle_tv_sources_loaded(self, request_id: int, session: object, groups: object) -> None:
+        # groups = 到现在加载好的全部直播源(含起播源), 已按直播源管理里的顺序排好
+        if request_id != self._tv_mode_request_id or not isinstance(groups, list) or not groups:
+            return
+        player_window = self.player_window
+        if player_window is None or getattr(player_window, "session", None) is not session:
+            return
+        player_window.merge_tv_source_groups(groups)
 
     def _handle_player_window_closed(self, player_window: object) -> None:
         if self.player_window is player_window:
@@ -7370,6 +7709,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _handle_session_open_failed(self, request_id: int, message: str, restore_paused_state: bool) -> None:
         if request_id != self._player_session_request_id:
             return
+        if self._active_home_mode == "tv":
+            self.live_page.status_label.setText(message)
         if restore_paused_state:
             self._discard_restore_placeholder_and_return_to_main()
             self.config.last_active_window = "main"
@@ -7380,12 +7721,51 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return
         self.show_error(message)
 
+    def _remember_tv_mode_channel(self) -> None:
+        """记下电视会话正在看的频道并落盘: "返回电视"、重启后都从它续播。"""
+        player_window = self.player_window
+        session = getattr(player_window, "session", None) if player_window is not None else None
+        if session is None or session is not self._tv_mode_session:
+            return
+        index = getattr(player_window, "current_index", None)
+        if index is None:
+            index = getattr(session, "start_index", 0)
+        playlist = session.playlist
+        if not isinstance(index, int) or not 0 <= index < len(playlist):
+            return
+        item = playlist[index]
+        if parse_custom_channel_vod_id(str(item.vod_id or "")) is None:
+            return
+        channel = str(item.vod_id or "")
+        channel_name = str(item.title or "")
+        if channel == self._tv_mode_last_channel and channel_name == self._tv_mode_last_channel_name:
+            return
+        self._tv_mode_last_channel = channel
+        self._tv_mode_last_channel_name = channel_name
+        self.config.tv_mode_last_channel = channel
+        self.config.tv_mode_last_channel_name = channel_name
+        self._save_config()
+
+    def _handle_player_item_started(self, *_args) -> None:
+        """播放窗口起播了一个条目: 是电视会话就把正在看的频道记下来。
+
+        每换一次台都记, 不只回主窗口那一次——电视模式下多半是开着播放器直接退出, 等不到回主窗口。
+        """
+        self._remember_tv_mode_channel()
+
+    def _sync_tv_mode_return_hint(self) -> None:
+        if self._active_home_mode == "tv" and self._tv_mode_last_channel_name:
+            self.live_page.status_label.setText(
+                f"上次观看：{self._tv_mode_last_channel_name}。点「返回电视」继续播放，或点频道换台"
+            )
+
     def _show_main_again(self) -> None:
         # close() 占位窗口会触发 closeEvent 再次 emit closed_to_main,重入时直接忽略。
         if self._returning_to_main:
             return
         self._returning_to_main = True
         try:
+            self._remember_tv_mode_channel()
             placeholder_window = self._playback_placeholder_window()
             if placeholder_window is not None:
                 # 返回主窗口即放弃恢复:作废在途恢复/开会话请求,否则迟到的后台
@@ -7400,6 +7780,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._save_config()
             self._restore_main_window_after_player()
             self._refresh_media_home_if_active()
+            self._sync_tv_mode_return_hint()
             self.raise_()
             self.activateWindow()
         finally:

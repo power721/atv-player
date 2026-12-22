@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import atv_player.custom_live_service as custom_live_service_module
 from atv_player.custom_live_service import CustomLiveService
 from atv_player.live_source_repository import LiveSourceRepository
 
@@ -88,6 +89,182 @@ def test_custom_live_service_loads_group_channels_and_builds_request(tmp_path: P
     assert request.source_mode == "custom"
     assert request.source_vod_id == f"custom-channel:{source.id}:channel-0"
     assert request.use_local_history is False
+
+
+def test_custom_live_service_builds_tv_channel_list_from_one_source_parse(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repo = LiveSourceRepository(tmp_path / "app.db")
+    source = repo.add_source("remote", "https://example.com/live.m3u", "自定义远程")
+    repo.update_source(
+        source.id,
+        display_name="自定义远程",
+        enabled=True,
+        source_value=source.source_value,
+        cache_text=(
+            '#EXTM3U\n'
+            '#EXTINF:-1 group-title="央视频道",CCTV-1\nhttps://live.example/1.m3u8\n'
+            '#EXTINF:-1 group-title="央视频道",CCTV-2\nhttps://live.example/2.m3u8\n'
+        ),
+        last_error="",
+        last_refreshed_at=1,
+    )
+    service = CustomLiveService(repo, http_client=FakeHttpClient())
+    parse_calls = 0
+    parse_live_playlist = custom_live_service_module.parse_live_playlist
+
+    def count_parse_calls(text):
+        nonlocal parse_calls
+        parse_calls += 1
+        return parse_live_playlist(text)
+
+    monkeypatch.setattr(custom_live_service_module, "parse_live_playlist", count_parse_calls)
+
+    request = service.build_tv_source_request(source.id)
+
+    assert request.vod.vod_name == "CCTV-1"
+    assert [item.title for item in request.playlist] == ["CCTV-1", "CCTV-2"]
+    assert [item.url for item in request.playlist] == [
+        "https://live.example/1.m3u8",
+        "https://live.example/2.m3u8",
+    ]
+    assert all(item.vod_id.startswith(f"custom-channel:{source.id}:") for item in request.playlist)
+    assert request.source_vod_id == request.playlist[0].vod_id
+    assert parse_calls == 1
+
+
+def test_custom_live_service_tv_request_starts_at_requested_channel(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    repo = LiveSourceRepository(tmp_path / "app.db")
+    source = repo.add_source("remote", "https://example.com/live.m3u", "自定义远程")
+    repo.update_source(
+        source.id,
+        display_name="自定义远程",
+        enabled=True,
+        source_value=source.source_value,
+        cache_text=(
+            '#EXTM3U\n'
+            '#EXTINF:-1 group-title="央视频道",CCTV-1\nhttps://live.example/1.m3u8\n'
+            '#EXTINF:-1 group-title="央视频道",CCTV-2\nhttps://live.example/2.m3u8\n'
+        ),
+        last_error="",
+        last_refreshed_at=1,
+    )
+    service = CustomLiveService(repo, http_client=FakeHttpClient())
+    first = service.build_tv_source_request(source.id)
+    second_channel_id = first.playlist[1].vod_id.split(":", 2)[2]
+
+    request = service.build_tv_source_request(source.id, second_channel_id)
+
+    # 起播信息(标题/EPG)与起播下标都对准指定频道, 频道表本身不变
+    assert request.vod.vod_name == "CCTV-2"
+    assert request.clicked_index == 1
+    assert request.source_vod_id == first.playlist[1].vod_id
+    assert [item.vod_id for item in request.playlist] == [item.vod_id for item in first.playlist]
+
+    missing = service.build_tv_source_request(source.id, "no-such-channel")
+
+    assert missing.vod.vod_name == "CCTV-1"
+    assert missing.clicked_index == 0
+
+
+def test_custom_live_service_tv_request_carries_channel_groups(tmp_path: Path) -> None:
+    repo = LiveSourceRepository(tmp_path / "app.db")
+    source = repo.add_source("remote", "https://example.com/live.m3u", "自定义远程")
+    repo.update_source(
+        source.id,
+        display_name="自定义远程",
+        enabled=True,
+        source_value=source.source_value,
+        cache_text=(
+            '#EXTM3U\n'
+            '#EXTINF:-1 group-title="央视频道",CCTV-1\nhttps://live.example/1.m3u8\n'
+            '#EXTINF:-1,测试台\nhttps://live.example/9.m3u8\n'
+            '#EXTINF:-1 group-title="央视频道",CCTV-2\nhttps://live.example/2.m3u8\n'
+            '#EXTINF:-1 group-title="卫视频道",湖南卫视\nhttps://live.example/3.m3u8\n'
+        ),
+        last_error="",
+        last_refreshed_at=1,
+    )
+    service = CustomLiveService(repo, http_client=FakeHttpClient())
+
+    request = service.build_tv_source_request(source.id)
+
+    # 每个频道带着所属分组(没分组的留空), 播放窗口的频道树按它分组
+    assert [(item.title, item.live_group_name) for item in request.playlist] == [
+        ("CCTV-1", "央视频道"),
+        ("CCTV-2", "央视频道"),
+        ("湖南卫视", "卫视频道"),
+        ("测试台", ""),
+    ]
+
+
+def test_custom_live_service_tv_request_carries_every_line_of_a_channel(tmp_path: Path) -> None:
+    repo = LiveSourceRepository(tmp_path / "app.db")
+    source = repo.add_source("remote", "https://example.com/live.m3u", "自定义远程")
+    repo.update_source(
+        source.id,
+        display_name="自定义远程",
+        enabled=True,
+        source_value=source.source_value,
+        cache_text=(
+            "#EXTM3U\n"
+            "#EXTINF:-1 group-title=\"央视频道\" "
+            "http-header=\"Referer=https://origin-a.example/\",CCTV1综合\n"
+            "https://live.example/cctv1-main.m3u8\n"
+            "#EXTINF:-1 group-title=\"央视频道\" http-user-agent=\"UA-2\",CCTV1综合\n"
+            "https://live.example/cctv1-backup.m3u8\n"
+            "#EXTINF:-1 group-title=\"央视频道\" "
+            "http-header=\"Referer=https://origin-a.example/\",CCTV1综合\n"
+            "https://live.example/cctv1-main.m3u8\n"
+            "#EXTINF:-1 group-title=\"央视频道\",CCTV-2\nhttps://live.example/2.m3u8\n"
+        ),
+        last_error="",
+        last_refreshed_at=1,
+    )
+    service = CustomLiveService(repo, http_client=FakeHttpClient())
+
+    request = service.build_tv_source_request(source.id)
+
+    cctv1, cctv2 = request.playlist
+    # 频道表还是一个频道一项、播第一条线路; 同名频道的其余线路(带各自的请求头)挂在条目上
+    assert [item.title for item in request.playlist] == ["CCTV1综合", "CCTV-2"]
+    assert cctv1.url == "https://live.example/cctv1-main.m3u8"
+    assert cctv1.headers == {"Referer": "https://origin-a.example/"}
+    assert [(line.url, line.headers) for line in cctv1.live_lines] == [
+        ("https://live.example/cctv1-main.m3u8", {"Referer": "https://origin-a.example/"}),
+        ("https://live.example/cctv1-backup.m3u8", {"User-Agent": "UA-2"}),
+    ]
+    # 地址和请求头都一样的重复线路只留一条
+    assert [(line.url, line.headers) for line in cctv2.live_lines] == [("https://live.example/2.m3u8", {})]
+
+
+def test_custom_live_service_moves_source_and_lists_in_new_order(tmp_path: Path) -> None:
+    repo = LiveSourceRepository(tmp_path / "app.db")
+    service = CustomLiveService(repo, http_client=FakeHttpClient())
+    first = service.add_remote_source("https://example.com/a.m3u", "甲")
+    second = service.add_local_source("/tmp/b.m3u", "乙")
+    assert [source.id for source in service.list_sources()][-2:] == [first.id, second.id]
+
+    # 直播源管理里的上移/下移: 新顺序落库, 之后都按它列(电视模式也按它加载)
+    service.move_source(second.id, -1)
+
+    assert [source.id for source in service.list_sources()][-2:] == [second.id, first.id]
+    assert [
+        source.id
+        for source in LiveSourceRepository(tmp_path / "app.db").list_sources()
+    ][-2:] == [second.id, first.id]
+
+
+def test_parse_custom_channel_vod_id() -> None:
+    assert custom_live_service_module.parse_custom_channel_vod_id("custom-channel:12:cctv-1") == (12, "cctv-1")
+    assert custom_live_service_module.parse_custom_channel_vod_id("custom-channel:12:a:b") == (12, "a:b")
+    assert custom_live_service_module.parse_custom_channel_vod_id("custom-folder:12:group") is None
+    assert custom_live_service_module.parse_custom_channel_vod_id("custom-channel:12") is None
+    assert custom_live_service_module.parse_custom_channel_vod_id("") is None
 
 
 def test_custom_live_service_refresh_failure_preserves_old_cache(tmp_path: Path) -> None:
@@ -347,7 +524,7 @@ def test_custom_live_service_merges_duplicate_manual_entries_into_switchable_lin
     ]
 
 
-def test_custom_live_service_build_request_adds_epg_summary_for_matching_channel(tmp_path: Path) -> None:
+def test_custom_live_service_build_request_defers_epg_lookup_to_player(tmp_path: Path) -> None:
     repo = LiveSourceRepository(tmp_path / "app.db")
     source = repo.add_source("manual", "", "手动源")
     entry = repo.add_manual_entry(
@@ -358,8 +535,11 @@ def test_custom_live_service_build_request_adds_epg_summary_for_matching_channel
     )
 
     class FakeEpgService:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
         def get_schedule(self, channel_name: str):
-            assert channel_name == "CCTV-1"
+            self.calls.append(channel_name)
             return type(
                 "Schedule",
                 (),
@@ -369,12 +549,18 @@ def test_custom_live_service_build_request_adds_epg_summary_for_matching_channel
                 },
             )()
 
-    service = CustomLiveService(repo, http_client=FakeHttpClient(), epg_service=FakeEpgService())
+    epg_service = FakeEpgService()
+    service = CustomLiveService(repo, http_client=FakeHttpClient(), epg_service=epg_service)
 
     request = service.build_request(f"custom-channel:{source.id}:manual-{entry.id}")
 
-    assert request.vod.epg_current == "09:00-10:00 朝闻天下"
-    assert request.vod.epg_schedule == "10:00-11:00 新闻30分\n11:00-12:00 今日说法"
+    # 建请求时不查节目单(起播不等它), 只把查询器和频道名交给播放窗口
+    assert epg_service.calls == []
+    assert request.vod.epg_current == ""
+    assert request.epg_loader == epg_service.get_schedule
+    assert [item.live_channel_name for item in request.playlist] == ["CCTV-1"]
+    schedule = request.epg_loader(request.playlist[0].live_channel_name)
+    assert schedule.current == "09:00-10:00 朝闻天下"
 
 
 def test_custom_live_service_loads_local_txt_source_and_lists_groups(tmp_path: Path) -> None:

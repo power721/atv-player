@@ -372,6 +372,10 @@ class FakePlayerController:
         is_placeholder=False,
         drive_resource_id: str = "",
         drive_files_loader=None,
+        spider_comments_loader=None,
+        epg_loader=None,
+        source_mode: str = "",
+        expected_source_group_count: int = 0,
     ):
         return {
             "vod": vod,
@@ -8462,6 +8466,7 @@ def test_advanced_settings_dialog_keeps_home_mode_in_separate_appearance_area(qt
     assert dialog.appearance_group.layout().labelForField(dialog.theme_mode_combo).text() == "界面主题"
     assert dialog.appearance_group.layout().labelForField(dialog.home_mode_combo) is None
     assert dialog.homepage_group.layout().labelForField(dialog.home_mode_combo).text() == "模式"
+    assert dialog.home_mode_combo.findData("tv") >= 0
 
 
 def test_advanced_settings_dialog_applies_branded_line_edit_styles(qtbot) -> None:
@@ -9504,6 +9509,10 @@ def test_main_window_open_player_creates_session_without_blocking_ui(qtbot, monk
             is_placeholder=False,
             drive_resource_id: str = "",
             drive_files_loader=None,
+            spider_comments_loader=None,
+            epg_loader=None,
+            source_mode: str = "",
+            expected_source_group_count: int = 0,
         ):
             time.sleep(0.15)
             return super().create_session(
@@ -11775,6 +11784,10 @@ def test_main_window_async_restore_session_creation_failure_resets_last_active_w
             is_placeholder=False,
             drive_resource_id: str = "",
             drive_files_loader=None,
+            spider_comments_loader=None,
+            epg_loader=None,
+            source_mode: str = "",
+            expected_source_group_count: int = 0,
         ):
             del (
                 vod,

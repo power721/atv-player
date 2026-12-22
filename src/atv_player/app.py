@@ -2818,7 +2818,7 @@ class AppCoordinator(QObject):
         if self.login_window is not None:
             self.login_window.close()
             self.login_window = None
-        if config.last_active_window in {"player", "manga"}:
+        if config.last_active_window in {"player", "manga"} and config.home_mode != "tv":
             start_restore_last_player = getattr(self.main_window, "_start_restore_last_player", None)
             if callable(start_restore_last_player):
                 start_restore_last_player()

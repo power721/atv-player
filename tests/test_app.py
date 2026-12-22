@@ -6,7 +6,7 @@ import pytest
 import threading
 import time
 from types import SimpleNamespace
-from PySide6.QtCore import QRect, Qt, QUrl
+from PySide6.QtCore import QObject, QRect, Qt, QUrl
 from PySide6.QtGui import QIcon, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit, QPushButton, QTableWidget, QToolButton
@@ -575,6 +575,10 @@ class FakePlayerController:
         is_placeholder=False,
         drive_resource_id: str = "",
         drive_files_loader=None,
+        spider_comments_loader=None,
+        epg_loader=None,
+        source_mode: str = "",
+        expected_source_group_count: int = 0,
     ):
         return {
             "vod": vod,
@@ -5973,7 +5977,12 @@ def test_app_coordinator_closes_m3u8_filter_when_shutting_down() -> None:
     assert coordinator._m3u8_ad_filter.closed is True
 
 
-def test_app_coordinator_show_main_starts_async_player_restore_when_supported(monkeypatch) -> None:
+@pytest.mark.parametrize(("home_mode", "restore_expected"), [("browse", 1), ("tv", 0)])
+def test_app_coordinator_show_main_starts_async_player_restore_when_supported(
+    monkeypatch,
+    home_mode,
+    restore_expected,
+) -> None:
     class FakeRepo(_FakeRepoBase):
         def __init__(self) -> None:
             self.config = AppConfig(
@@ -5984,6 +5993,7 @@ def test_app_coordinator_show_main_starts_async_player_restore_when_supported(mo
                 last_active_window="player",
                 last_playback_mode="detail",
                 last_playback_vod_id="vod-1",
+                home_mode=home_mode,
             )
 
         def load_config(self) -> AppConfig:
@@ -6005,10 +6015,11 @@ def test_app_coordinator_show_main_starts_async_player_restore_when_supported(mo
         def set_vod_token(self, vod_token: str) -> None:
             self.vod_token = vod_token
 
-    class FakeMainWindow:
+    class FakeMainWindow(QObject):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__()
             self.kwargs = kwargs
             self.async_restore_calls = 0
 
@@ -6028,7 +6039,7 @@ def test_app_coordinator_show_main_starts_async_player_restore_when_supported(mo
     widget = coordinator._show_main()
 
     assert isinstance(widget, FakeMainWindow)
-    assert widget.async_restore_calls == 1
+    assert widget.async_restore_calls == restore_expected
 
 
 def test_app_coordinator_show_main_uses_capabilities_to_toggle_media_tabs(monkeypatch) -> None:

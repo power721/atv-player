@@ -1,10 +1,12 @@
 import gzip
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 from atv_player.live_epg_repository import LiveEpgRepository
-from atv_player.live_epg_service import LiveEpgService
+from atv_player.live_epg_service import EpgSchedule, LiveEpgService
 
 
 class FakeHttpBytesClient:
@@ -313,3 +315,82 @@ def test_live_epg_service_refresh_records_partial_failure_without_raising(tmp_pa
     assert config.last_error == "https://example.com/one.xml: boom-one"
     assert schedule is not None
     assert schedule.current == "09:00-10:00 成功节目"
+
+
+def test_live_epg_service_parses_cached_xmltv_once_per_refresh(tmp_path: Path, monkeypatch) -> None:
+    repo = LiveEpgRepository(tmp_path / "app.db")
+    text = (
+        "<tv>"
+        '<channel id="c1"><display-name>CCTV-1</display-name></channel>'
+        '<programme start="20260418090000 +0800" stop="20260418100000 +0800" channel="c1"><title>朝闻天下</title></programme>'
+        '<programme start="20260418100000 +0800" stop="20260418110000 +0800" channel="c1"><title>新闻30分</title></programme>'
+        "</tv>"
+    )
+    repo.save_refresh_result(cache_text=text, last_refreshed_at=1, last_error="")
+    service = LiveEpgService(repo, FakeHttpBytesClient())
+    real_parse = service._parse_xmltv
+    parse_calls: list[str] = []
+
+    def counting_parse(xmltv: str):
+        parse_calls.append(xmltv)
+        return real_parse(xmltv)
+
+    monkeypatch.setattr(service, "_parse_xmltv", counting_parse)
+
+    first = service.get_schedule("CCTV-1", now_text="2026-04-18T09:30:00+08:00")
+    second = service.get_schedule("CCTV-1", now_text="2026-04-18T10:30:00+08:00")
+
+    # 十几 MB 的 XMLTV 解析一次要两秒, 同一份缓存只解析一次
+    assert (first.current, second.current) == ("09:00-10:00 朝闻天下", "10:00-11:00 新闻30分")
+    assert len(parse_calls) == 1
+
+    # 节目单刷新后才重新解析
+    repo.save_refresh_result(cache_text=text + "<!-- refreshed -->", last_refreshed_at=2, last_error="")
+    refreshed = service.get_schedule("CCTV-1", now_text="2026-04-18T09:30:00+08:00")
+
+    assert refreshed.current == "09:00-10:00 朝闻天下"
+    assert len(parse_calls) == 2
+
+
+def test_live_epg_service_concurrent_first_lookups_parse_once(tmp_path: Path, monkeypatch) -> None:
+    repo = LiveEpgRepository(tmp_path / "app.db")
+    repo.save_refresh_result(
+        cache_text=(
+            "<tv>"
+            '<channel id="c1"><display-name>CCTV-1</display-name></channel>'
+            '<programme start="20260418090000 +0800" stop="20260418100000 +0800" channel="c1"><title>朝闻天下</title></programme>'
+            "</tv>"
+        ),
+        last_refreshed_at=1,
+        last_error="",
+    )
+    service = LiveEpgService(repo, FakeHttpBytesClient())
+    real_parse = service._parse_xmltv
+    parse_calls: list[str] = []
+    parse_started = threading.Event()
+    release_parse = threading.Event()
+
+    def slow_parse(xmltv: str):
+        parse_calls.append(xmltv)
+        parse_started.set()
+        release_parse.wait(5)
+        return real_parse(xmltv)
+
+    monkeypatch.setattr(service, "_parse_xmltv", slow_parse)
+    results: list[EpgSchedule | None] = []
+
+    def lookup() -> None:
+        results.append(service.get_schedule("CCTV-1", now_text="2026-04-18T09:30:00+08:00"))
+
+    threads = [threading.Thread(target=lookup) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    assert parse_started.wait(5)
+    time.sleep(0.1)
+    release_parse.set()
+    for thread in threads:
+        thread.join(5)
+
+    # 后来的查询等第一次解析的结果, 不各自再解析一遍
+    assert parse_calls == [repo.load().cache_text]
+    assert [schedule.current if schedule else None for schedule in results] == ["09:00-10:00 朝闻天下"] * 3

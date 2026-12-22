@@ -626,7 +626,9 @@ class SettingsRepository:
                     home_mode TEXT NOT NULL DEFAULT 'browse',
                     manga_reading_layout TEXT NOT NULL DEFAULT 'continuous',
                     manga_scale_mode TEXT NOT NULL DEFAULT 'auto',
-                    manga_zoom REAL NOT NULL DEFAULT 1.0
+                    manga_zoom REAL NOT NULL DEFAULT 1.0,
+                    tv_mode_last_channel TEXT NOT NULL DEFAULT '',
+                    tv_mode_last_channel_name TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -1079,6 +1081,14 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN manga_zoom REAL NOT NULL DEFAULT 1.0"
                 )
+            if "tv_mode_last_channel" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN tv_mode_last_channel TEXT NOT NULL DEFAULT ''"
+                )
+            if "tv_mode_last_channel_name" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN tv_mode_last_channel_name TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 """
                 INSERT INTO app_config (
@@ -1357,7 +1367,9 @@ class SettingsRepository:
                     disabled_subtitle_provider_ids,
                     manga_reading_layout,
                     manga_scale_mode,
-                    manga_zoom
+                    manga_zoom,
+                    tv_mode_last_channel,
+                    tv_mode_last_channel_name
                 FROM app_config
                 WHERE id = 1
                 """
@@ -1476,6 +1488,8 @@ class SettingsRepository:
             manga_reading_layout,
             manga_scale_mode,
             manga_zoom,
+            tv_mode_last_channel,
+            tv_mode_last_channel_name,
         ) = row
         return AppConfig(
             base_url=base_url,
@@ -1642,6 +1656,8 @@ class SettingsRepository:
             manga_reading_layout=_normalize_manga_reading_layout(manga_reading_layout),
             manga_scale_mode=_normalize_manga_scale_mode(manga_scale_mode),
             manga_zoom=_normalize_manga_zoom(manga_zoom),
+            tv_mode_last_channel=str(tv_mode_last_channel or ""),
+            tv_mode_last_channel_name=str(tv_mode_last_channel_name or ""),
         )
 
     def save_config(self, config: AppConfig) -> None:
@@ -1761,7 +1777,9 @@ class SettingsRepository:
                     disabled_subtitle_provider_ids = ?,
                     manga_reading_layout = ?,
                     manga_scale_mode = ?,
-                    manga_zoom = ?
+                    manga_zoom = ?,
+                    tv_mode_last_channel = ?,
+                    tv_mode_last_channel_name = ?
                 WHERE id = 1
                 """,
                 (
@@ -1911,6 +1929,8 @@ class SettingsRepository:
                     _normalize_manga_reading_layout(config.manga_reading_layout),
                     _normalize_manga_scale_mode(config.manga_scale_mode),
                     _normalize_manga_zoom(config.manga_zoom),
+                    str(config.tv_mode_last_channel or ""),
+                    str(config.tv_mode_last_channel_name or ""),
                 ),
             )
 

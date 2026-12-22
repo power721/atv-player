@@ -74,6 +74,31 @@ def test_player_controller_create_session_preserves_source_context() -> None:
     assert session.source_key == "bilibili"
 
 
+def test_player_controller_create_session_preserves_tv_mode_and_expected_source_count() -> None:
+    controller = PlayerController(FakeApiClient())
+    session = controller.create_session(
+        VodItem(vod_id="c1", vod_name="CCTV-1", detail_style="live"),
+        [PlayItem(title="CCTV-1", url="http://live.example/1.m3u8")],
+        clicked_index=0,
+        source_kind="live",
+        source_mode="tv",
+        expected_source_group_count=3,
+    )
+
+    # 播放窗口凭 source_mode 认出电视频道表, 凭预期源数定频道树的层级
+    assert session.source_mode == "tv"
+    assert session.expected_source_group_count == 3
+
+
+def test_player_controller_create_session_defaults_tv_fields_to_off() -> None:
+    controller = PlayerController(FakeApiClient())
+
+    session = controller.create_session(VodItem(vod_id="movie-1", vod_name="Movie"), [PlayItem(title="第1集", url="1.m3u8")], 0)
+
+    assert session.source_mode == ""
+    assert session.expected_source_group_count == 0
+
+
 def test_player_controller_builds_history_payload() -> None:
     api = FakeApiClient()
     controller = PlayerController(api)

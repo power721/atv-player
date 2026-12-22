@@ -804,6 +804,29 @@ class _MetadataHydrationSignals(QObject):
     failed = Signal(int, str)
 
 
+class _LiveEpgSignals(QObject):
+    loaded = Signal(int, object, object)
+
+
+# 直播源里没分组的频道, 在电视频道树里归到这个分组
+_LIVE_CHANNEL_UNGROUPED_LABEL = "未分组"
+
+
+@dataclass(slots=True)
+class _LiveChannelNode:
+    """电视频道树的一个节点: 源或分组(带 children), 或者直接挂频道的那一层(带 leaves)。"""
+
+    label: str
+    # 这一层底下的频道数(含下级分组里的), 显示在名字后面
+    channel_count: int
+    # 所属线路(直播源)在 session.playlists 里的下标, 及该线路第一项的扁平下标
+    playlist_index: int
+    offset: int
+    # 叶子: (线路内下标, 条目)
+    leaves: list[tuple[int, PlayItem]]
+    children: list["_LiveChannelNode"]
+
+
 class _MetadataScrapeSignals(QObject):
     search_succeeded = Signal(int, object)
     apply_succeeded = Signal(int, object)
@@ -1028,6 +1051,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     _DASH_DATA_URI_PREFIX = "data:application/dash+xml;base64,"
     closed_to_main = Signal()
     global_search_requested = Signal(str)
+    # 起播了一个条目(会话, 当前下标): 宿主据此知道"现在在看哪个", 电视模式拿它把正在看的频道落盘。
+    item_started = Signal(object, int)
     # 当前章节解析出的是漫画图片页(插件没声明、只在 playerContent 返回 pics://):
     # 播放器接不了,请宿主把本会话移交给漫画阅读窗口。
     manga_handoff_requested = Signal()
@@ -1198,6 +1223,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._play_item_request_id = 0
         self._playback_loader_request_id = 0
         self._metadata_request_id = 0
+        self._live_epg_request_id = 0
+        self._live_epg_channel = ""
         self._metadata_scrape_request_id = 0
         self._subtitle_search_request_id = 0
         self._episode_title_request_id = 0
@@ -1206,6 +1233,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._bilibili_tree_flat_index_by_item_id: dict[int, int] = {}
         self._bilibili_tree_flat_index_by_group_item: dict[tuple[int, int], int] = {}
         self._bilibili_tree_group_item_by_flat_index: dict[int, tuple[int, int]] = {}
+        # 电视频道表(源 → 分组 → 频道)的叶子: 扁平下标 → 叶子节点; 换台只改旧/新两个节点的高亮
+        self._live_channel_tree_leaf_by_flat_index: dict[int, QTreeWidgetItem] = {}
+        self._live_channel_tree_highlighted_leaf: QTreeWidgetItem | None = None
         self._restore_saved_splitter_on_next_wide_exit = False
         self._pending_play_item_load: _PendingPlayItemLoad | None = None
         self._pending_playback_loader: _PendingPlaybackLoader | None = None
@@ -1320,6 +1350,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._ignore_playback_finished_until = 0.0
         self._recent_user_seek_target_seconds: int | None = None
         self._auto_switched_failure_sources: set[tuple[int, int]] = set()
+        # 这一轮起播里播不了的电视频道线路: (频道 vod_id, 线路下标), 自动换线路时每条只试一次
+        self._failed_live_lines: set[tuple[str, int]] = set()
         self._ytdlp_full_resolve_recovery_item: PlayItem | None = None
         self._danmaku_track_id: int | None = None
         self._danmaku_temp_path: Path | None = None
@@ -1352,6 +1384,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._metadata_hydration_signals = _MetadataHydrationSignals()
         self._connect_async_signal(self._metadata_hydration_signals.succeeded, self._handle_metadata_hydration_succeeded)
         self._connect_async_signal(self._metadata_hydration_signals.failed, self._handle_metadata_hydration_failed)
+        self._live_epg_signals = _LiveEpgSignals()
+        self._connect_async_signal(self._live_epg_signals.loaded, self._handle_live_epg_loaded)
         self._metadata_scrape_signals = _MetadataScrapeSignals()
         self._subtitle_search_signals = _SubtitleSearchSignals()
         self._subtitle_search_signals.search_succeeded.connect(
@@ -1799,6 +1833,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._cursor_hide_timer = QTimer(self)
         self._cursor_hide_timer.setInterval(100)
         self._cursor_hide_timer.timeout.connect(self._poll_cursor_idle_state)
+        # 直播节目单的定时重查: 每次查完排到下一个整分, 节目换的时候面板跟着换
+        self._live_epg_refresh_timer = QTimer(self)
+        self._live_epg_refresh_timer.setSingleShot(True)
+        self._live_epg_refresh_timer.timeout.connect(self._refresh_live_epg)
         self._slider_dragging = False
 
         self.sidebar_actions_widget = QWidget()
@@ -2396,6 +2434,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.progress.setStyleSheet(build_slider_qss(player_tokens, groove_height=4, handle_diameter=12))
         self.volume_slider.setStyleSheet(build_slider_qss(player_tokens, groove_height=4, handle_diameter=10))
         self._sync_playlist_item_styles()
+        # 树里当前项的高亮色是按主题取的, 换主题要重刷
+        self._sync_bilibili_tree_item_styles()
         for button in self._control_buttons():
             role = str(button.property("control_role") or "secondary")
             border_radius = 20 if role == "primary" else 16
@@ -2874,6 +2914,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return self._default_window_title()
         current_item = self.session.playlist[self.current_index]
         episode_title = playlist_item_display_title(current_item, "episode").strip()
+        item_source = str(current_item.play_source or "").strip()
+        if getattr(self.session.vod, "detail_style", "") == "live" and item_source:
+            # 电视模式的频道表: 一条一个频道, 自带所属直播源。标题按 当前频道 - 直播源 - 电视直播 拼,
+            # 频道名取当前条目(会话的 vod_name 是开会话时的频道, 换台后不会变)。
+            channel = str(getattr(current_item, "live_channel_name", "") or "").strip() or episode_title
+            return " - ".join(part for part in (channel, item_source, "电视直播") if part)
         if getattr(self.session, "drive_resource_id", ""):
             # Drive share collection: 合集标题 - 子目录(剧名) - 文件名
             # Use the group label (directory name) directly — current_item.media_title gets
@@ -3000,13 +3046,38 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             and len(self.session.playlists) > 1
         )
 
+    def _supports_live_channel_tree(self) -> bool:
+        """电视模式的频道表(一个直播源整个当播放列表)按 源 → 分组 → 频道 显示成分组树。
+
+        只有一个源、且源里的频道分不出两个以上的分组时, 树跟平铺列表没区别, 不启用。
+        """
+        session = self.session
+        if session is None or getattr(session, "source_mode", "") != "tv":
+            return False
+        if self._live_channel_source_count(session) > 1:
+            return True
+        playlist = session.playlists[0] if session.playlists else session.playlist
+        return len({self._live_channel_group_label(item) for item in playlist}) >= 2
+
+    @staticmethod
+    def _live_channel_source_count(session: PlayerSession) -> int:
+        # 起播只带一个源, 其余的稍后并入: 层级按并入后的源数定, 树不用在并入时换一层
+        return max(int(getattr(session, "expected_source_group_count", 0) or 0), len(session.playlists))
+
+    @staticmethod
+    def _live_channel_group_label(item: PlayItem) -> str:
+        return str(getattr(item, "live_group_name", "") or "").strip() or _LIVE_CHANNEL_UNGROUPED_LABEL
+
+    def _supports_grouped_playlist_tree(self) -> bool:
+        return self._supports_bilibili_grouped_playlist_tree() or self._supports_live_channel_tree()
+
     def _effective_playlist_panel_mode(self) -> str:
         if self._playlist_panel_mode == "hidden":
             return self._playlist_panel_resume_mode
         return self._playlist_panel_mode
 
     def _allowed_playlist_panel_modes(self) -> tuple[str, ...]:
-        if self._supports_bilibili_grouped_playlist_tree():
+        if self._supports_grouped_playlist_tree():
             return ("list", "tree", "hidden")
         return ("list", "hidden")
 
@@ -3039,14 +3110,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             and self._playlist_panel_mode != "hidden"
         )
 
-    def _bilibili_grouped_playlist_tree_enabled(self) -> bool:
+    def _grouped_playlist_tree_enabled(self) -> bool:
         return bool(
-            self._supports_bilibili_grouped_playlist_tree()
+            self._supports_grouped_playlist_tree()
             and self._effective_playlist_panel_mode() == "tree"
         )
 
     def _restore_bilibili_standard_playlist(self) -> None:
-        if self.session is None or not self._supports_bilibili_grouped_playlist_tree():
+        if self.session is None or not self._supports_grouped_playlist_tree():
             return
         current_item = self.session.playlist[self.current_index] if 0 <= self.current_index < len(self.session.playlist) else None
         group_index = self.session.playlist_index
@@ -3078,7 +3149,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if normalized_mode in {"list", "tree"}:
             resume_mode = normalized_mode
         next_effective_mode = resume_mode if normalized_mode == "hidden" else normalized_mode
-        if self._supports_bilibili_grouped_playlist_tree() and previous_effective_mode != next_effective_mode:
+        if self._supports_grouped_playlist_tree() and previous_effective_mode != next_effective_mode:
             if next_effective_mode == "tree":
                 self._activate_bilibili_tree_playlist(
                     preferred_group_item=(self.session.playlist_index, self.current_index) if self.session is not None else None
@@ -3137,7 +3208,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return flat_playlist, flat_index_by_item_id, flat_index_by_group_item, group_item_by_flat_index
 
     def _sync_bilibili_tree_active_group_from_current_index(self) -> None:
-        if self.session is None or not self._supports_bilibili_grouped_playlist_tree():
+        if self.session is None or not self._supports_grouped_playlist_tree():
             return
         group_item = self._bilibili_tree_group_item_by_flat_index.get(self.current_index)
         if group_item is None:
@@ -3152,7 +3223,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         *,
         preferred_group_item: tuple[int, int] | None = None,
     ) -> None:
-        if self.session is None or not self._supports_bilibili_grouped_playlist_tree():
+        if self.session is None or not self._supports_grouped_playlist_tree():
             return
         current_item = self.session.playlist[self.current_index] if 0 <= self.current_index < len(self.session.playlist) else None
         (
@@ -3175,7 +3246,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _render_playlist_title_tabs(self) -> None:
         playlist = list(self.session.playlist if self.session is not None else [])
-        visible = self._playlist_panel_visible() and not self._bilibili_grouped_playlist_tree_enabled() and playlist_has_title_variants(playlist)
+        visible = self._playlist_panel_visible() and not self._grouped_playlist_tree_enabled() and playlist_has_title_variants(playlist)
         self.playlist_title_tabs.setHidden(not visible)
         self.playlist_title_tabs.blockSignals(True)
         self.playlist_title_tabs.setCurrentIndex(0 if self.playlist_title_mode == "episode" else 1)
@@ -3196,7 +3267,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.playlist_sort_combo.blockSignals(False)
         visible = (
             self._playlist_panel_visible()
-            and not self._bilibili_grouped_playlist_tree_enabled()
+            and not self._grouped_playlist_tree_enabled()
             and len(options) > 1
         )
         self.playlist_sort_combo.setHidden(not visible)
@@ -3265,11 +3336,23 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             and normalize_episode_title_text(original_title) != normalize_episode_title_text(episode_title)
         ):
             tooltip = original_title
+        if len(item.live_lines) > 1:
+            # 多线路的电视频道: 频道列表里只有一行, 悬停列出每条线路的地址
+            tooltip = "\n".join(
+                [tooltip, *(f"线路 {index + 1}: {line.url}" for index, line in enumerate(item.live_lines))]
+            )
         return tooltip
 
     def _render_bilibili_playlist_tree(self) -> None:
         self.bilibili_playlist_tree.clear()
-        if self.session is None or not self._supports_bilibili_grouped_playlist_tree():
+        self._live_channel_tree_leaf_by_flat_index = {}
+        self._live_channel_tree_highlighted_leaf = None
+        if self.session is None or not self._supports_grouped_playlist_tree():
+            return
+        if self._supports_live_channel_tree():
+            # 平铺列表模式下 current_index 是线路内下标, 对不上树的扁平下标: 树等切回树模式再画
+            if self._grouped_playlist_tree_enabled():
+                self._render_live_channel_tree()
             return
         for group_index, playlist in enumerate(self.session.playlists):
             if not playlist:
@@ -3286,8 +3369,91 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 group_item.addChild(leaf)
         self._sync_bilibili_tree_item_styles()
 
+    def _build_live_channel_tree(self) -> list[_LiveChannelNode]:
+        """电视频道表的树骨架: 源 → 分组 → 频道, 分组按直播源里的顺序。
+
+        只有一个源时省掉源这一层(同 B站的分组树); 一个源里只分得出一个分组时省掉分组这一层,
+        没分组的频道归到「未分组」。
+        """
+        session = self.session
+        if session is None:
+            return []
+        source_groups = self._session_source_groups()
+        _, mapping = self._flatten_source_groups(source_groups)
+        source_label_by_index = {
+            playlist_index: source_groups[group_index].label
+            for (group_index, _source_index), playlist_index in mapping.items()
+        }
+        show_sources = self._live_channel_source_count(session) > 1
+        nodes: list[_LiveChannelNode] = []
+        offset = 0
+        for playlist_index, playlist in enumerate(session.playlists):
+            grouped: dict[str, list[tuple[int, PlayItem]]] = {}
+            for item_index, play_item in enumerate(playlist):
+                grouped.setdefault(self._live_channel_group_label(play_item), []).append((item_index, play_item))
+            if grouped:
+                channel_groups = [
+                    _LiveChannelNode(
+                        label=label,
+                        channel_count=len(leaves),
+                        playlist_index=playlist_index,
+                        offset=offset,
+                        leaves=leaves,
+                        children=[],
+                    )
+                    for label, leaves in grouped.items()
+                ]
+                if not show_sources:
+                    nodes.extend(channel_groups)
+                else:
+                    # 只分得出一个分组时不再多套一层: 频道直接挂在源下面
+                    only_group = channel_groups[0] if len(channel_groups) == 1 else None
+                    nodes.append(
+                        _LiveChannelNode(
+                            label=source_label_by_index.get(playlist_index) or self._playlist_group_label(playlist, playlist_index),
+                            channel_count=len(playlist),
+                            playlist_index=playlist_index,
+                            offset=offset,
+                            leaves=only_group.leaves if only_group is not None else [],
+                            children=[] if only_group is not None else channel_groups,
+                        )
+                    )
+            offset += len(playlist)
+        return nodes
+
+    def _render_live_channel_tree(self) -> None:
+        leaf_by_flat_index = self._live_channel_tree_leaf_by_flat_index
+        branch_items: list[QTreeWidgetItem] = []
+
+        def build_node(node: _LiveChannelNode) -> QTreeWidgetItem:
+            label = f"{node.label}({node.channel_count})" if node.channel_count > 1 else node.label
+            item = QTreeWidgetItem([label])
+            item.setData(0, Qt.ItemDataRole.UserRole, ("group", node.playlist_index, -1))
+            for child in node.children:
+                item.addChild(build_node(child))
+            for item_index, play_item in node.leaves:
+                display_title = playlist_item_display_title(play_item, self.playlist_title_mode)
+                leaf = QTreeWidgetItem([self._playlist_item_display_text(play_item, display_title)])
+                leaf.setData(0, Qt.ItemDataRole.UserRole, ("leaf", node.playlist_index, item_index))
+                leaf.setToolTip(0, self._playlist_item_tooltip(play_item, display_title))
+                leaf_by_flat_index[node.offset + item_index] = leaf
+                item.addChild(leaf)
+            if node.children:
+                branch_items.append(item)
+            return item
+
+        # 整棵树建好再一次挂上去(几千个频道也只是一次插入); 展开要等挂上去之后才生效
+        top_items = [build_node(node) for node in self._build_live_channel_tree()]
+        self.bilibili_playlist_tree.addTopLevelItems(top_items)
+        for branch_item in branch_items:
+            branch_item.setExpanded(True)
+        self._sync_bilibili_tree_item_styles()
+
     def _sync_bilibili_tree_item_styles(self) -> None:
-        if self.session is None or not self._supports_bilibili_grouped_playlist_tree():
+        if self.session is None or not self._supports_grouped_playlist_tree():
+            return
+        if self._supports_live_channel_tree():
+            self._sync_live_channel_tree_item_styles()
             return
         tokens = current_theme_manager().tokens_for(current_resolved_theme())
         for flat_index, group_item_key in self._bilibili_tree_group_item_by_flat_index.items():
@@ -3334,6 +3500,68 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.report_progress(force_remote_report=True)
         self._stop_current_playback()
         self._play_item_at_index(flat_index, preserve_primary_external_subtitle_selection=True)
+
+    def _sync_live_channel_tree_item_styles(self) -> None:
+        # 频道没有"看过/没看过"之分: 只高亮当前频道, 其余保持默认样式
+        tokens = current_theme_manager().tokens_for(current_resolved_theme())
+        previous_leaf = self._live_channel_tree_highlighted_leaf
+        self._live_channel_tree_highlighted_leaf = None
+        if previous_leaf is not None:
+            font = previous_leaf.font(0)
+            font.setBold(False)
+            previous_leaf.setFont(0, font)
+            previous_leaf.setForeground(0, QBrush(QColor(tokens.text_primary)))
+        leaf = self._live_channel_tree_leaf_by_flat_index.get(self.current_index)
+        if leaf is None:
+            return
+        self._live_channel_tree_highlighted_leaf = leaf
+        leaf.setForeground(0, QBrush(QColor(tokens.accent)))
+        font = leaf.font(0)
+        font.setBold(True)
+        leaf.setFont(0, font)
+        # 频道可能落在被折起来的源/分组里: 把它所在的路径展开再选中
+        branch = leaf.parent()
+        while branch is not None:
+            branch.setExpanded(True)
+            branch = branch.parent()
+        self.bilibili_playlist_tree.setCurrentItem(leaf)
+
+    def merge_tv_source_groups(self, groups: list[PlaybackSourceGroup]) -> None:
+        """电视会话起播后直播源到齐一批: 换成这份(已按直播源管理里的顺序排好的)完整列表。
+
+        起播源不一定排在顺序的第一位, 摊平后的下标会跟着变: 正在播的频道不动, 频道树按新顺序重排。
+        """
+        session = self.session
+        if session is None or not groups:
+            return
+        current_playlist = session.playlist
+        session.source_groups = [group for group in groups if group.sources]
+        session.playlists, mapping = self._flatten_source_groups(session.source_groups)
+        if self._grouped_playlist_tree_enabled():
+            # 树模式下 session.playlist 是跨源摊平的: 按新顺序重新摊一遍, 落回正在播的那一项
+            self._activate_bilibili_tree_playlist()
+            self._render_bilibili_playlist_tree()
+            return
+        # 平铺列表模式: 列表还是当前源的那一份, 只是这个源在源列表里的位置可能变了
+        current_item = (
+            current_playlist[self.current_index]
+            if current_playlist and 0 <= self.current_index < len(current_playlist)
+            else None
+        )
+        pair = next(
+            (
+                (group_index, source_index)
+                for (group_index, source_index), index in mapping.items()
+                if session.playlists[index] is current_playlist
+                or (current_item is not None and any(item is current_item for item in session.playlists[index]))
+            ),
+            (0, 0),
+        )
+        session.source_group_index, session.source_index = pair
+        session.playlist_index = mapping[pair]
+        session.playlist = session.playlists[session.playlist_index]
+        self.current_index = find_playlist_item_index(session.playlist, current_item, max(0, min(self.current_index, len(session.playlist) - 1)))
+        self._render_playlist_source_combos()
 
     def _sync_playlist_item_styles(self) -> None:
         if self.session is None:
@@ -4201,12 +4429,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._startup_coordinator.failed(
                 message=message,
                 parse_required=self._current_item_requires_parse(),
-                has_multiple_sources=self._has_multiple_playback_sources(),
+                # 多线路的频道换的是同一频道的下一条线路, 单源的电视会话也有得换
+                has_multiple_sources=self._has_multiple_playback_sources() or self._current_item_has_live_lines(),
             )
         )
 
     def _reset_auto_switched_failure_sources(self) -> None:
         self._auto_switched_failure_sources.clear()
+        self._failed_live_lines.clear()
 
     def _current_source_attempt_key(self) -> tuple[int, int] | None:
         if self.session is None:
@@ -4291,7 +4521,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return bool(getattr(self.config, "playback_auto_switch_source_on_failure", False))
 
     def _try_auto_switch_source_after_failure(self) -> bool:
-        if self.session is None or not self._should_auto_switch_source_after_failure():
+        if self.session is None:
+            return False
+        if (
+            self._startup_state.stage is not PlaybackStartupStage.PLAYING
+            and self._try_switch_live_channel_line_after_failure()
+        ):
+            return True
+        if not self._should_auto_switch_source_after_failure():
             return False
         if self._startup_state.stage is PlaybackStartupStage.PLAYING:
             return False
@@ -4306,11 +4543,86 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._switch_active_source(*next_key, reset_auto_switch_state=False)
         return True
 
+    @staticmethod
+    def _live_line_option_id(line_index: int) -> str:
+        return f"live-line-{line_index}"
+
+    def _current_item_has_live_lines(self) -> bool:
+        """当前条目是多线路的电视频道: 清晰度下拉框拿它当线路选择器。"""
+        item = self._current_play_item()
+        return item is not None and len(item.live_lines) > 1
+
+    @staticmethod
+    def _apply_live_channel_line(item: PlayItem, line_index: int) -> bool:
+        if not 0 <= line_index < len(item.live_lines):
+            return False
+        item.live_line_index = line_index
+        line = item.live_lines[line_index]
+        item.url = line.url
+        item.headers = dict(line.headers)
+        # 上一条线路起播时 m3u8 预处理会把它的地址记在 original_url 上, 再起播会拿去预处理: 清掉
+        item.original_url = ""
+        return True
+
+    def _select_live_channel_line(self, line_index: int) -> None:
+        """当前频道换到指定线路从头播: 清晰度下拉框/右键菜单里选的, 或失败后点的"换线路"。"""
+        if self.session is None:
+            return
+        item = self.session.playlist[self.current_index]
+        if line_index == item.live_line_index or not self._apply_live_channel_line(item, line_index):
+            return
+        # 手动换线路算新一轮尝试: 之前自动换线路时记下的失败线路作废
+        self._reset_auto_switched_failure_sources()
+        self._refresh_video_quality_state()
+        try:
+            self._replay_current_item()
+        except Exception as exc:
+            self._append_log(f"播放失败: {exc}")
+
+    def _try_switch_live_channel_line_after_failure(self) -> bool:
+        """多线路的电视频道起播失败: 换同一频道的下一条线路重播, 每条线路这一轮只试一次。
+
+        同一频道的另一条线路不算换源(频道没换), 所以先于换源、也不受"播放失败自动切换线路"开关管;
+        这个频道的线路都试过了返回 False, 交给调用方换源或报失败。
+        """
+        session = self.session
+        if session is None or not 0 <= self.current_index < len(session.playlist):
+            return False
+        item = session.playlist[self.current_index]
+        if len(item.live_lines) <= 1:
+            return False
+        self._failed_live_lines.add((str(item.vod_id or ""), item.live_line_index))
+        next_line = self._next_untried_live_channel_line(item)
+        if next_line is None:
+            return False
+        self._append_log(f"线路 {item.live_line_index + 1} 播放失败，切换线路 {next_line + 1}")
+        self._apply_live_channel_line(item, next_line)
+        try:
+            self._replay_current_item()
+        except Exception as exc:
+            self._show_failed_startup_state(f"播放失败: {exc}")
+            self._mark_playback_stopped()
+            self._append_log(f"播放失败: {exc}")
+        return True
+
+    def _next_untried_live_channel_line(self, item: PlayItem) -> int | None:
+        """当前线路往后数第一条这一轮还没试过的线路(绕回开头); 都试过了返回 None。"""
+        for step in range(1, len(item.live_lines)):
+            line_index = (item.live_line_index + step) % len(item.live_lines)
+            if (str(item.vod_id or ""), line_index) not in self._failed_live_lines:
+                return line_index
+        return None
+
     def _retry_failed_startup(self) -> None:
         self._reset_auto_switched_failure_sources()
         self._replay_current_item()
 
     def _switch_line_after_failure(self) -> None:
+        # 多线路的电视频道换的是同一频道的下一条线路(绕回开头), 不跳去别的源
+        item = self._current_play_item()
+        if item is not None and len(item.live_lines) > 1:
+            self._select_live_channel_line((item.live_line_index + 1) % len(item.live_lines))
+            return
         next_source = self._next_source_after_failure()
         if next_source is None:
             return
@@ -4813,6 +5125,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             session.source_index = 0
             session.playlist = session.playlists[session.playlist_index]
         self.session = session
+        self._live_epg_channel = ""
+        self._live_epg_refresh_timer.stop()
         # 关注列表随会话重开重新拉取(web 管理端/其他端可能已改),换线路重开会话也会刷新
         self._followed_live_rooms = None
         self._live_follow_failed = False
@@ -4843,10 +5157,13 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             and getattr(self.config, "bilibili_grouped_playlist_tree_enabled", False)
         ):
             default_playlist_mode = "tree"
+        elif self._supports_live_channel_tree():
+            # 电视频道表一打开就是分组树; 想看平铺列表用播放列表按钮切, 不记忆
+            default_playlist_mode = "tree"
         self._playlist_panel_mode = default_playlist_mode
         self._playlist_panel_resume_mode = default_playlist_mode
         self.current_index = session.start_index
-        if self._bilibili_grouped_playlist_tree_enabled():
+        if self._grouped_playlist_tree_enabled():
             self._activate_bilibili_tree_playlist()
         current_title = (
             session.playlist[self.current_index].title
@@ -4899,6 +5216,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._sync_playlist_panel_mode()
         self._render_detail_actions()
         self._refresh_danmaku_source_entry_points()
+        self._sync_live_session_control_visibility()
         self.progress.setValue(0)
         self.progress.set_buffer_value(0)
         self.telemetry_label.setText("")
@@ -5021,6 +5339,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         poster_image_path: str | None = None,
         audio_files: str = "",
         ytdl_format: str = "",
+        live: bool = False,
+        async_initialize: bool = False,
     ) -> None:
         extra_kwargs: dict[str, object] = {}
         normalized_headers = normalize_media_request_headers(url, headers)
@@ -5032,6 +5352,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             extra_kwargs["audio_files"] = audio_files
         if ytdl_format:
             extra_kwargs["ytdl_format"] = ytdl_format
+        if live:
+            # 直播不等初始缓冲, 起播更快
+            extra_kwargs["live"] = True
+        if async_initialize:
+            extra_kwargs["async_initialize"] = True
         while True:
             try:
                 self.video.load(url, pause=pause, start_seconds=start_seconds, **extra_kwargs)
@@ -5064,7 +5389,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if callable(reset_prefetch):
             reset_prefetch(self.session)
         self._clear_next_episode_preload()
-        if self._bilibili_grouped_playlist_tree_enabled():
+        if self._grouped_playlist_tree_enabled():
             group_index, _item_index = self._bilibili_tree_group_item_by_flat_index.get(
                 self.current_index,
                 (self.session.playlist_index, 0),
@@ -5090,7 +5415,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.current_index,
         )
         self.session.start_index = self.current_index
-        if self._bilibili_grouped_playlist_tree_enabled():
+        if self._grouped_playlist_tree_enabled():
             self._activate_bilibili_tree_playlist(
                 preferred_group_item=(self.session.playlist_index, self.current_index)
             )
@@ -5594,9 +5919,13 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _start_current_item_playback(self, start_position_seconds: int = 0, pause: bool = False) -> None:
         if self.session is None:
             return
+        self._sync_live_epg()
         self._set_startup_state(self._startup_coordinator.connecting())
         current_item = self.session.playlist[self.current_index]
-        defer_post_load_configuration = self._should_defer_post_load_player_configuration()
+        defer_post_load_configuration = (
+            self._should_defer_post_load_player_configuration()
+            or self._is_tv_mode_session()
+        )
         self._append_log(f"当前播放: {playlist_item_display_title(current_item, 'episode')}")
         self._append_log(f"播放地址: {current_item.url}")
         if start_position_seconds > self.opening_spin.value():
@@ -5649,6 +5978,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 poster_image_path=poster_image_path,
                 audio_files=current_item.audio_url,
                 ytdl_format=playback_ytdl_format,
+                live=self._is_live_session(),
+                async_initialize=self._is_tv_mode_session(),
             )
         except Exception:
             if self._pending_file_loaded_danmaku_item is current_item:
@@ -5665,10 +5996,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if defer_post_load_configuration:
             self._reset_subtitle_combo()
             self._reset_audio_combo()
+            # 电视频道的线路是现成的, 不依赖播放器: 线路下拉框起播时就能用, 不用等到出画
+            if self._current_item_has_live_lines():
+                self._refresh_video_quality_state()
         else:
             self._apply_post_load_player_configuration(current_item)
         if self.session is not None:
             self.controller.on_item_started(self.session, self.current_index)
+            self.item_started.emit(self.session, self.current_index)
         self._schedule_window_single_shot(
             self._NEXT_EPISODE_PRELOAD_DELAY_MS,
             self._maybe_schedule_next_episode_preload,
@@ -5820,6 +6155,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 live=True,
                 current_index=0 if live_danmaku_active else 1,
             )
+        # 直播会话收不收弹幕下拉框取决于是不是直播间(随会话身份定),每次起播都按现状对一遍
+        self._sync_live_session_control_visibility()
         self._video_quality_options = []
         self._reset_video_quality_combo()
         self._refresh_parse_combo_enabled_state()
@@ -6002,6 +6339,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             reset_prefetch = getattr(self.controller, "reset_next_episode_danmaku_prefetch_state", None)
             if callable(reset_prefetch):
                 reset_prefetch(self.session)
+            # 换了条目: 上一个电视频道这一轮的线路失败记录作废, 回到它时重新挨条试
+            self._failed_live_lines.clear()
         self.current_index = index
         self._sync_danmaku_offset_controls(self.session.playlist[self.current_index])
         self._sync_bilibili_tree_active_group_from_current_index()
@@ -6010,6 +6349,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._sync_playlist_item_styles()
             self._sync_bilibili_tree_item_styles()
             self._refresh_danmaku_source_entry_points()
+            # 换台这一刻就把节目单对到新频道: 直播流起播前还有异步准备, 不能等到那时才换掉旧频道的节目单
+            self._sync_live_epg()
             self._render_metadata()
             self._render_detail_fields()
             if previous_index != index:
@@ -6722,6 +7063,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         source_url = self._playback_prepare_source_url(current_item)
         if source_url.startswith(self._DASH_DATA_URI_PREFIX) and not current_item.original_url:
             current_item.original_url = source_url
+        # 请求头先拷一份: 预处理在后台线程里跑, 期间条目的请求头可能被换线路改掉
+        source_headers = dict(current_item.headers)
         should_prepare = getattr(self._m3u8_ad_filter, "should_prepare", None)
         if callable(should_prepare):
             if not should_prepare(source_url):
@@ -6773,15 +7116,15 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                     try:
                         prepared_url = self._m3u8_ad_filter.prepare(
                             source_url,
-                            current_item.headers,
+                            source_headers,
                             dash_video_id=requested_dash_video_id,
                         )
                     except TypeError as exc:
                         if "dash_video_id" not in str(exc):
                             raise
-                        prepared_url = self._m3u8_ad_filter.prepare(source_url, current_item.headers)
+                        prepared_url = self._m3u8_ad_filter.prepare(source_url, source_headers)
                 else:
-                    prepared_url = self._m3u8_ad_filter.prepare(source_url, current_item.headers)
+                    prepared_url = self._m3u8_ad_filter.prepare(source_url, source_headers)
             except Exception as exc:
                 if self._is_window_alive():
                     self._playback_prepare_signals.failed.emit(request_id, str(exc))
@@ -7131,6 +7474,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.current_index = previous_index
         self.playlist.setCurrentRow(previous_index)
         self._sync_playlist_item_styles()
+        self._sync_bilibili_tree_item_styles()
         self._refresh_window_title()
         self._refresh_parse_combo_enabled_state()
 
@@ -7337,6 +7681,89 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._mark_playback_stopped()
         self._restore_or_keep_current_index_after_failure(pending_loader.previous_index)
         self._append_log(f"播放失败: {message}")
+
+    def _is_live_session(self) -> bool:
+        return self.session is not None and getattr(self.session.vod, "detail_style", "") == "live"
+
+    def _is_tv_mode_session(self) -> bool:
+        return self.session is not None and getattr(self.session, "source_mode", "") == "tv"
+
+    def _live_epg_channel_name(self) -> str:
+        session = self.session
+        if session is None:
+            return ""
+        playlist = session.playlist
+        item = playlist[self.current_index] if 0 <= self.current_index < len(playlist) else None
+        return str(getattr(item, "live_channel_name", "") or session.vod.vod_name or "").strip()
+
+    def _sync_live_epg(self, *, refresh: bool = False) -> None:
+        """直播节目单不挡起播: 起播后才在后台查当前频道的节目单, 查到再补进信息面板。
+
+        refresh=True 跳过"同一个频道不重复查", 给定时重查和从主窗口回来用。
+        """
+        session = self.session
+        if session is None or getattr(session.vod, "detail_style", "") != "live" or session.epg_loader is None:
+            self._live_epg_refresh_timer.stop()
+            return
+        channel_name = self._live_epg_channel_name()
+        channel_changed = channel_name != self._live_epg_channel
+        if not refresh and not channel_changed:
+            return
+        self._live_epg_channel = channel_name
+        self._live_epg_request_id += 1
+        request_id = self._live_epg_request_id
+        # 换台后, 上一频道的节目单不能继续挂在面板上; 定时重查的还是同一个台, 旧的先留着等新结果
+        if channel_changed:
+            vods = [vod for vod in (session.vod, session.original_vod) if vod is not None]
+            if any(vod.epg_current or vod.epg_schedule for vod in vods):
+                for vod in vods:
+                    vod.epg_current = ""
+                    vod.epg_schedule = ""
+                self._render_metadata()
+        loader = session.epg_loader
+
+        def run() -> None:
+            try:
+                schedule = loader(channel_name)
+            except Exception:
+                logger.warning("live epg lookup failed channel=%s", channel_name, exc_info=True)
+                schedule = None
+            if self._is_window_alive():
+                self._live_epg_signals.loaded.emit(request_id, session, schedule)
+
+        threading.Thread(target=run, daemon=True).start()
+        # 节目都在整分上换: 排到下一个整分再查, 一直停在这个台, "当前节目"也跟着换
+        self._live_epg_refresh_timer.start(self._live_epg_refresh_delay_ms())
+
+    def _live_epg_refresh_delay_ms(self) -> int:
+        now = datetime.now()
+        elapsed_ms = now.second * 1000 + now.microsecond // 1000
+        # 多等的一秒留给本机和节目单两边的时钟差
+        return 60000 - elapsed_ms + 1000
+
+    def _refresh_live_epg(self) -> None:
+        self._sync_live_epg(refresh=True)
+
+    def _handle_live_epg_loaded(self, request_id: int, session: object, schedule: object) -> None:
+        # 期间换过台或换过会话: 这份节目单已经不属于正在播的频道
+        if request_id != self._live_epg_request_id or self.session is not session:
+            return
+        epg_current = str(getattr(schedule, "current", "") or "")
+        epg_schedule = "\n".join(getattr(schedule, "upcoming", None) or [])
+        changed = False
+        for vod in (session.vod, session.original_vod):
+            if vod is None or (vod.epg_current == epg_current and vod.epg_schedule == epg_schedule):
+                continue
+            # 查不到(这个时段没有节目/节目单刚被清空)就把过期的"当前节目"撤下来, 不让它一直挂着
+            vod.epg_current = epg_current
+            vod.epg_schedule = epg_schedule
+            changed = True
+        if not changed:
+            return
+        # 重查时用户可能正翻着今日节目单: 重绘后留在原来的位置
+        scroll = self.metadata_view.verticalScrollBar().value()
+        self._render_metadata()
+        self.metadata_view.verticalScrollBar().setValue(scroll)
 
     def _start_metadata_hydration(self) -> None:
         if self.session is None or self.session.metadata_hydrator is None or self.session.metadata_hydrated:
@@ -8005,8 +8432,13 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._sync_playlist_panel_mode()
             return
         previous_index = self.current_index
+        tree_mode = self._grouped_playlist_tree_enabled()
         if target_index is None:
-            target_index = min(previous_index, len(target_playlist) - 1)
+            previous_item_index = previous_index
+            if tree_mode:
+                # 树模式下 current_index 是跨线路摊平的扁平下标: 先换算回线路内的下标, 再对到目标线路的同一位
+                previous_item_index = self._bilibili_tree_group_item_by_flat_index.get(previous_index, (0, previous_index))[1]
+            target_index = min(previous_item_index, len(target_playlist) - 1)
         else:
             target_index = max(0, min(target_index, len(target_playlist) - 1))
         _, mapping = self._flatten_source_groups(source_groups)
@@ -8030,6 +8462,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._clear_next_episode_preload()
         self.current_index = target_index
         self.session.start_index = self.current_index
+        if tree_mode:
+            # 树模式下 session.playlist 得一直是摊平的(树上点频道、上下换台都用扁平下标): 重新摊一遍, 落到目标线路的那一项
+            self._activate_bilibili_tree_playlist(
+                preferred_group_item=(self.session.playlist_index, target_index)
+            )
         self.playlist_title_mode = "episode"
         self._render_playlist_source_combos()
         self._render_playlist_sort_combo()
@@ -10023,6 +10460,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._video_quality_options = []
             self._reset_video_quality_combo()
             return
+        if self._populate_live_channel_line_options(current_item):
+            return
         if current_item.playback_qualities:
             self._video_quality_options = list(current_item.playback_qualities)
             selected_quality_id = current_item.selected_playback_quality_id or current_item.playback_qualities[0].id
@@ -10107,12 +10546,30 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._clear_active_danmaku()
             self._reset_danmaku_combo(enabled=True, current_index=1)
 
+    def _populate_live_channel_line_options(self, item: PlayItem) -> bool:
+        """多线路的电视频道: 清晰度下拉框(和右键菜单)里列的是这个频道的线路, 当视轨用, 选中哪条播哪条。"""
+        if len(item.live_lines) <= 1:
+            return False
+        options = [
+            VideoQualityOption(id=self._live_line_option_id(index), label=f"线路 {index + 1}", url=line.url)
+            for index, line in enumerate(item.live_lines)
+        ]
+        self._video_quality_options = options
+        self._populate_video_quality_combo(options, self._live_line_option_id(max(0, item.live_line_index)))
+        # 悬停能看到每条线路的地址
+        for index, option in enumerate(options):
+            self.video_quality_combo.setItemData(index, option.url, Qt.ItemDataRole.ToolTipRole)
+        return True
+
     def _change_video_quality_selection(self, index: int) -> None:
         if index < 0 or self.session is None:
             return
         current_item = self.session.playlist[self.current_index]
         target_quality_id = self.video_quality_combo.itemData(index)
         if not isinstance(target_quality_id, str) or not target_quality_id:
+            return
+        if target_quality_id.startswith("live-line-"):
+            self._select_live_channel_line(int(target_quality_id[len("live-line-") :]))
             return
         if current_item.playback_qualities:
             if target_quality_id == current_item.selected_playback_quality_id:
@@ -10422,6 +10879,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return getattr(self.session, "subtitle_search_service", None)
 
     def _open_subtitle_search_dialog(self) -> None:
+        if self._is_live_session():
+            return
         if self._subtitle_search_service() is None:
             self._append_log("字幕搜索不可用")
             return
@@ -11273,6 +11732,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._reload_active_danmaku_for_render_settings()
 
     def _open_danmaku_settings_dialog(self) -> None:
+        if self._is_live_session():
+            return
         dialog = self._ensure_danmaku_settings_dialog()
         self._refresh_danmaku_settings_dialog_controls()
         dialog.show()
@@ -11391,6 +11852,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._metadata_scrape_provider_combo.setCurrentIndex(provider_index)
 
     def _open_metadata_scrape_dialog(self) -> None:
+        if self._is_live_session():
+            return
         if self.session is None or self.session.metadata_scrape_service is None:
             return
         self._metadata_scrape_default_title, self._metadata_scrape_default_year = self._metadata_scrape_current_query()
@@ -12188,6 +12651,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return str(preference.search_title or "").strip()
 
     def _open_danmaku_source_dialog(self) -> None:
+        # 直播会话收起了弹幕源按钮, 快捷键 D 也不开(其余被收起的控件同理, 见 _live_session_hidden_controls)
+        if self._is_live_session():
+            return
         current_item = self._current_play_item()
         if current_item is None:
             return
@@ -12782,7 +13248,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return menu
 
     def _build_video_quality_menu(self, parent: QWidget) -> QMenu:
-        menu = QMenu("清晰度", parent)
+        menu = QMenu("线路" if self._current_item_has_live_lines() else "清晰度", parent)
         if not self._video_quality_options:
             menu.setEnabled(False)
             return menu
@@ -13383,7 +13849,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         )
 
     def _step_speed(self, delta: int) -> None:
-        if self.speed_combo.count() == 0:
+        # 直播会话收起了倍速: 快捷键 -/+/= 也不动
+        if self._is_live_session() or self.speed_combo.count() == 0:
             return
         current_index = self._current_speed_index()
         new_index = max(0, min(current_index + delta, self.speed_combo.count() - 1))
@@ -13393,6 +13860,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.speed_combo.setCurrentIndex(new_index)
 
     def _reset_speed(self) -> None:
+        if self._is_live_session():
+            return
         speed_index = self.speed_combo.findText("1.0x")
         if speed_index < 0:
             return
@@ -13647,6 +14116,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _toggle_danmaku_input(self) -> None:
         if not self.danmaku_input_bar.isHidden():
             self._close_danmaku_input()
+            return
+        if self._is_live_session():
             return
         loader = getattr(self.session, "bilibili_comments_loader", None)
         if self.session is None or loader is None:
@@ -14075,7 +14546,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         log_visible = self.toggle_log_button.isChecked()
         playlist_visible = self._playlist_panel_visible()
         playlist_panel_visible = playlist_visible and not sidebar_hidden
-        tree_mode = self._bilibili_grouped_playlist_tree_enabled()
+        tree_mode = self._grouped_playlist_tree_enabled()
         self._update_log_section_host_layout()
         self.refresh_bottom_area_visibility()
         self.sidebar_actions_widget.setHidden(is_fullscreen)
@@ -14137,11 +14608,49 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             getattr(self.config, "player_hide_controls_during_playback", False)
         )
 
+    def _vod_only_control_widgets(self) -> tuple[QWidget, ...]:
+        """点播才用得上的那批播放控件: 直播会话按 _live_session_hidden_controls 收起, 其余会话一律显示。"""
+        return (
+            self.subtitle_combo,
+            self.danmaku_combo,
+            self.danmaku_source_button,
+            self.danmaku_settings_button,
+            self.metadata_scrape_button,
+            self.parse_combo,
+            self.opening_spin,
+            self.ending_spin,
+            self.speed_combo,
+            self.video_quality_combo,
+        )
+
+    def _live_session_hidden_controls(self) -> tuple[QWidget, ...]:
+        """直播会话收起的播放控件: 字幕/弹幕源/弹幕设置/刮削/解析/片头片尾/倍速/清晰度都是点播概念,
+        取舍同视频右键菜单。弹幕下拉框另算: 直播间拿它开关实时弹幕, 没有实时弹幕的直播(比如电视频道)才收起;
+        清晰度下拉框也另算: 多线路的电视频道拿它选线路。"""
+        hidden = [
+            widget
+            for widget in self._vod_only_control_widgets()
+            if widget is not self.danmaku_combo and not (widget is self.video_quality_combo and self._current_item_has_live_lines())
+        ]
+        if self._live_danmaku_room_for_current_session() is None:
+            hidden.append(self.danmaku_combo)
+        return tuple(hidden)
+
+    def _sync_live_session_control_visibility(self) -> None:
+        hidden = self._live_session_hidden_controls() if self._is_live_session() else ()
+        for widget in self._vod_only_control_widgets():
+            widget.setHidden(any(widget is candidate for candidate in hidden))
+        self._refresh_width_adaptive_control_visibility()
+
     def _refresh_width_adaptive_control_visibility(self) -> None:
         if not hasattr(self, "_width_adaptive_control_combos"):
             return
+        # 直播会话收起的下拉框不归这里管, 免得窗口拉宽又给放出来
+        live_hidden = self._live_session_hidden_controls() if self._is_live_session() else ()
         compact = self.width() <= self._COMPACT_CONTROLS_WIDTH_THRESHOLD
         for combo in self._width_adaptive_control_combos:
+            if any(combo is widget for widget in live_hidden):
+                continue
             combo.setHidden(compact and not combo.isEnabled())
 
     def _should_dock_log_to_sidebar_bottom(self) -> bool:
@@ -14607,6 +15116,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._close_danmaku_input()
         self._stop_self_danmaku_preview()
         self._stop_live_danmaku()
+        # 回主窗口后窗口是藏着的, 节目单不用再按时查; 回来时 resume_from_main 会按当下重查
+        self._live_epg_refresh_timer.stop()
         self._remember_restore_state()
         try:
             self.controls.pause()
@@ -14624,8 +15135,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if self.config is not None:
             self.config.last_active_window = "main"
         self._persist_geometry()
+        # 直播/电视会在主窗口和播放器之间来回, 而重建 mpv 核心要好几秒(日志里 ensure 1.4~5.6s):
+        # 这类会话回主窗口时只停流、留着核心, 再进来直接换台。Windows 仍一律销毁。
         if sys.platform.startswith("win") or (
-            self.config is not None and _render_profile_requires_shutdown(getattr(self.config, "mpv_render_profile", "auto"))
+            self.config is not None
+            and _render_profile_requires_shutdown(getattr(self.config, "mpv_render_profile", "auto"))
+            and not self._is_live_session()
         ):
             self.video_widget.shutdown()
         else:
@@ -14662,6 +15177,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.is_playing = False
             self._set_last_player_paused(True)
             self._append_log(f"恢复播放失败: {exc}")
+        # 在主窗口待了多久不知道, 回来时节目单按现在重查: 还是同一个频道, 换台那套去重会把它跳过
+        self._refresh_live_epg()
         self._sync_native_always_on_top(failure_message="播放时置顶同步失败")
         self._update_play_button_icon()
         self._refresh_window_title()
@@ -14996,6 +15513,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.report_timer.stop()
             self.progress_timer.stop()
             self.telemetry_timer.stop()
+            self._live_epg_refresh_timer.stop()
             self._restore_video_cursor()
             self.video_widget.shutdown()
             app = QApplication.instance()

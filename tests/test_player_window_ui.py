@@ -571,7 +571,7 @@ def test_player_window_hides_playlist_sort_in_bilibili_tree_mode(qtbot) -> None:
 
     window.open_session(session)
 
-    assert window._bilibili_grouped_playlist_tree_enabled()
+    assert window._grouped_playlist_tree_enabled()
     assert window.playlist_sort_combo.isHidden()
 
 
@@ -24217,6 +24217,41 @@ def test_player_window_logs_episode_title_mapping_with_source(qtbot, monkeypatch
     assert any("S01E01.mkv → 第1集 星门初启 [来源: tmdb]" in message for message in captured)
 
 
+def test_player_window_tv_mode_uses_async_mpv_initialization(qtbot, monkeypatch) -> None:
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    session = PlayerSession(
+        vod=VodItem(vod_id="tv-1", vod_name="CCTV1", detail_style="live"),
+        playlist=[PlayItem(title="CCTV1", url="https://live.example/cctv1.m3u8")],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        source_mode="tv",
+    )
+    window.session = session
+    calls: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        window.video,
+        "load",
+        lambda url, **kwargs: calls.append((url, kwargs)),
+    )
+
+    assert window._is_tv_mode_session()
+    window._video_load(session.playlist[0].url, live=True, async_initialize=True)
+
+    assert calls == [
+        (
+            "https://live.example/cctv1.m3u8",
+            {
+                "pause": False,
+                "start_seconds": 0,
+                "live": True,
+                "async_initialize": True,
+            },
+        )
+    ]
+
+
 def test_player_window_async_episode_title_enhancer_preserves_existing_play_item_object(qtbot) -> None:
     class FakeVideo:
         def load(self, url: str, pause: bool = False, start_seconds: int = 0, headers: dict[str, str] | None = None) -> None:
@@ -25910,6 +25945,64 @@ def test_player_window_return_to_main_shuts_down_video_backend_for_gpu_render_pr
     assert emitted["count"] == 1
     assert window.isHidden() is True
     assert pauses["count"] == 1
+    assert shutdowns["count"] == 1
+
+
+def test_player_window_return_to_main_keeps_video_backend_warm_for_live_session_on_gpu_render_profile(
+    qtbot, monkeypatch
+) -> None:
+    # 直播/电视会在主窗口和播放器之间来回, 而重建 mpv 核心要好几秒: 这类会话只停流
+    config = AppConfig(last_active_window="player", mpv_render_profile="quality")
+    window = PlayerWindow(FakePlayerController(), config=config, save_config=lambda: None)
+    qtbot.addWidget(window)
+    shutdowns = {"count": 0}
+    stop_media_calls = {"count": 0}
+    session = make_player_session(start_index=0)
+    session.vod.detail_style = "live"
+    window.session = session
+
+    class FakeVideo:
+        def pause(self) -> None:
+            return None
+
+    window.video = FakeVideo()
+    monkeypatch.setattr(window.video_widget, "shutdown", lambda: shutdowns.__setitem__("count", shutdowns["count"] + 1))
+    monkeypatch.setattr(
+        window.video_widget,
+        "stop_media",
+        lambda: stop_media_calls.__setitem__("count", stop_media_calls["count"] + 1),
+    )
+    monkeypatch.setattr(player_window_module.sys, "platform", "linux")
+    window.show()
+
+    window._return_to_main()
+
+    assert window.isHidden() is True
+    assert stop_media_calls["count"] == 1
+    assert shutdowns["count"] == 0
+
+
+def test_player_window_return_to_main_still_shuts_down_live_session_on_windows(qtbot, monkeypatch) -> None:
+    config = AppConfig(last_active_window="player", mpv_render_profile="auto")
+    window = PlayerWindow(FakePlayerController(), config=config, save_config=lambda: None)
+    qtbot.addWidget(window)
+    shutdowns = {"count": 0}
+    session = make_player_session(start_index=0)
+    session.vod.detail_style = "live"
+    window.session = session
+
+    class FakeVideo:
+        def pause(self) -> None:
+            return None
+
+    window.video = FakeVideo()
+    monkeypatch.setattr(window.video_widget, "shutdown", lambda: shutdowns.__setitem__("count", shutdowns["count"] + 1))
+    monkeypatch.setattr(player_window_module.sys, "platform", "win32")
+    window.show()
+
+    window._return_to_main()
+
+    assert window.isHidden() is True
     assert shutdowns["count"] == 1
 
 

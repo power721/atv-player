@@ -4,6 +4,7 @@ import time
 import types
 
 import pytest
+from PySide6.QtCore import QTimer
 
 from atv_player.player import mpv_widget as mpv_widget_module
 from atv_player.models import AppConfig
@@ -125,6 +126,59 @@ def test_mpv_widget_position_seconds_returns_none_without_cache(qtbot) -> None:
     widget._observed_properties["time-pos"] = None
 
     assert widget.position_seconds() is None
+
+
+def test_mpv_widget_load_does_not_block_while_player_initializes(qtbot, monkeypatch) -> None:
+    widget = MpvWidget()
+    qtbot.addWidget(widget)
+    initialization_release = threading.Event()
+    loaded_urls: list[str] = []
+
+    class FakeLoadPlayer:
+        core_shutdown = False
+        pause = False
+
+        def event_callback(self, *event_types):
+            del event_types
+
+            def register(callback):
+                return callback
+
+            return register
+
+        def observe_property(self, name: str, handler) -> None:
+            del name, handler
+
+        def loadfile(self, url: str, mode: str = "replace", **options) -> None:
+            del mode, options
+            loaded_urls.append(url)
+
+        def __setitem__(self, key: str, value: object) -> None:
+            del key, value
+
+    player = FakeLoadPlayer()
+
+    def slow_create_player(_options=None):
+        assert initialization_release.wait(timeout=2)
+        return player
+
+    monkeypatch.setattr(widget, "_create_player", slow_create_player)
+    timer_ticks: list[bool] = []
+    timer = QTimer(widget)
+    timer.setInterval(10)
+    timer.timeout.connect(lambda: timer_ticks.append(True))
+    timer.start()
+
+    widget.load("https://live.example/channel.m3u8", live=True, async_initialize=True)
+
+    # Release initialization only after the GUI event loop has processed a timer.
+    qtbot.waitUntil(lambda: bool(timer_ticks), timeout=1000)
+    initialization_release.set()
+    qtbot.waitUntil(lambda: loaded_urls == ["https://live.example/channel.m3u8"], timeout=1000)
+
+    assert timer_ticks
+    assert loaded_urls == ["https://live.example/channel.m3u8"]
+    timer.stop()
 
 
 def test_mpv_widget_runtime_property_cache_cleared_on_load(qtbot, monkeypatch) -> None:
@@ -1540,6 +1594,27 @@ def test_mpv_widget_keeps_dash_proxy_profile_for_manifest_without_external_audio
 
     assert profile_name == "dash-proxy"
     assert player.options["demuxer-readahead-secs"] == 120
+
+
+def test_mpv_widget_uses_live_profile_without_initial_cache_pause_for_live_streams(qtbot) -> None:
+    widget = MpvWidget(config=AppConfig(mpv_default_readahead_secs=25))
+    qtbot.addWidget(widget)
+    player = FakeAlivePlayer()
+    widget._player = player
+
+    profile_name = widget._apply_stream_profile(player, "http://127.0.0.1:2323/m3u/test-token", live=True)
+
+    # 直播起播不等初始缓冲, 卡顿后的恢复等待缩短; 前向缓冲仍按配置
+    assert profile_name == "live"
+    assert player.options["cache-pause"] == "yes"
+    assert player.options["cache-pause-initial"] == "no"
+    assert player.options["cache-pause-wait"] == 1
+    assert player.options["demuxer-readahead-secs"] == 25
+
+    # 不标 live 的普通流不受影响
+    widget._apply_stream_profile(player, "http://127.0.0.1:2323/m3u/test-token")
+    assert player.options["cache-pause-initial"] == "yes"
+    assert player.options["cache-pause-wait"] == 3
 
 
 def test_mpv_widget_extra_options_override_profile_values(qtbot) -> None:

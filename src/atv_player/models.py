@@ -142,6 +142,9 @@ class AppConfig:
     following_backend_enabled: bool = False
     following_backend_auto_subscribe: bool = False
     home_mode: str = "browse"
+    # 电视模式上次看的频道(custom-channel:<直播源 id>:<频道 id>)及其名称: 重启后、返回电视时从它续播
+    tv_mode_last_channel: str = ""
+    tv_mode_last_channel_name: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -243,6 +246,14 @@ class SpiderDanmakuDirectSource:
 
 
 @dataclass(slots=True)
+class LiveChannelLine:
+    """直播频道的一条线路: 同一频道名下的一个播放地址, 带它自己的请求头。"""
+
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class PlayItem:
     title: str
     url: str
@@ -274,6 +285,14 @@ class PlayItem:
     play_source: str = ""
     media_title: str = ""
     is_live: bool = False
+    # 直播条目对应的频道名: 播放窗口用它查节目单(电视模式的频道表里一条就是一个频道)
+    live_channel_name: str = ""
+    # 频道在直播源里所属的分组名(空=源里没给它分组): 电视模式的频道树按它分组
+    live_group_name: str = ""
+    # 同一频道的全部线路(只有电视模式的频道表条目带): 本条目播的是第 live_line_index 条,
+    # url/headers 与它保持一致; 播不了时依次换下一条, 清晰度下拉框里也能手动选
+    live_lines: list[LiveChannelLine] = field(default_factory=list)
+    live_line_index: int = 0
     parse_required: bool = False
     danmaku_title_only: bool = False
     danmaku_xml: str = ""
@@ -634,6 +653,9 @@ class OpenPlayerRequest:
     source_path: str = ""
     source_vod_id: str = ""
     source_clicked_vod_id: str = ""
+    # 这个会话最终会有几个线路组(0=不适用): 电视模式起播只带一个直播源, 其余的稍后并入,
+    # 播放窗口靠它提前定下频道树的层级, 免得并入后树换一层
+    expected_source_group_count: int = 0
     detail_resolver: Callable[[PlayItem], VodItem | None] | None = None
     resolved_vod_by_id: dict[str, VodItem] = field(default_factory=dict)
     use_local_history: bool = True
@@ -646,6 +668,8 @@ class OpenPlayerRequest:
     bilibili_comments_loader: Callable[[dict[str, object]], dict[str, object]] | None = None
     # 爬虫本集评论(SpiderPluginController.load_spider_comments 包装,协议同上;None=插件不支持)
     spider_comments_loader: Callable[..., dict | None] | None = None
+    # 直播节目单查询(入参频道名, 返回 EpgSchedule 或 None): 不在建请求时查, 由播放窗口起播后在后台调用
+    epg_loader: Callable[[str], object | None] | None = None
     metadata_hydrator: Callable[[object], VodItem | None] | None = None
     metadata_scrape_service: object | None = None
     metadata_binding_repository: object | None = None
