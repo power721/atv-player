@@ -1,7 +1,12 @@
 import threading
 from datetime import datetime
 
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QContextMenuEvent, QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QMenu, QTableWidget
+
 from atv_player.models import LiveSourceConfig, LiveSourceEntry
+from atv_player.ui import live_source_manager_dialog
 from atv_player.ui.live_source_manager_dialog import LiveSourceManagerDialog
 from atv_player.ui.manual_live_source_dialog import ManualLiveSourceDialog, _ManualEntryFormDialog
 
@@ -441,6 +446,291 @@ def test_live_source_manager_dialog_deletes_selected_source_after_confirmation(q
     dialog._delete_selected()
 
     assert manager.delete_calls == [1]
+
+
+def _cell_center(table: QTableWidget, row: int, column: int) -> QPoint:
+    return table.visualItemRect(table.item(row, column)).center()
+
+
+def _right_click_cell(table: QTableWidget, pos: QPoint) -> None:
+    """把右键菜单事件直接投给表格视口(pos 相对视口)。"""
+    viewport = table.viewport()
+    QApplication.sendEvent(
+        viewport,
+        QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, pos, viewport.mapToGlobal(pos)
+        ),
+    )
+
+
+def _right_click_in_window(widget, pos: QPoint) -> None:
+    """走真实路径: 右键按下/抬起投到窗口句柄, 由 Qt 自己分派并生成右键菜单事件。"""
+    window = widget.window()
+    window_pos = widget.mapTo(window, pos)
+    global_pos = QPointF(window.mapToGlobal(window_pos))
+    for event_type, buttons in (
+        (QEvent.Type.MouseButtonPress, Qt.MouseButton.RightButton),
+        (QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+    ):
+        QApplication.sendEvent(
+            window.windowHandle(),
+            QMouseEvent(
+                event_type,
+                QPointF(window_pos),
+                global_pos,
+                Qt.MouseButton.RightButton,
+                buttons,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+
+
+def _press_ctrl_c(window) -> None:
+    # 按键事件投到窗口句柄上, 和真实输入走同一条路(先到窗口, 再转给焦点控件)
+    for event_type in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QApplication.sendEvent(
+            window.windowHandle(),
+            QKeyEvent(event_type, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier),
+        )
+
+
+def _stub_source_menu(monkeypatch, popups: list) -> None:
+    """菜单的 exec 会阻塞: 换成只记录弹出位置和菜单项, 并照用户选中那样触发可用项。"""
+
+    class StubMenu(QMenu):
+        def exec(self, pos=None):
+            items = [(action.text(), action.isEnabled()) for action in self.actions()]
+            popups.append(((pos.x(), pos.y()), items))
+            for action in self.actions():
+                action.trigger()
+            return None
+
+    monkeypatch.setattr(live_source_manager_dialog, "QMenu", StubMenu)
+
+
+def test_live_source_manager_dialog_copy_button_tracks_selection_and_address(
+    qtbot,
+) -> None:
+    manager = FakeLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+
+    assert dialog.copy_address_button.isEnabled() is False
+    dialog.source_table.selectRow(0)
+    assert dialog.copy_address_button.isEnabled() is True
+    # 手动源没有地址
+    dialog.source_table.selectRow(1)
+    assert dialog.copy_address_button.isEnabled() is False
+
+
+def test_live_source_manager_dialog_copy_button_copies_selected_source_address(
+    qtbot,
+) -> None:
+    manager = FakeLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.source_table.selectRow(0)
+
+    dialog.copy_address_button.click()
+
+    assert QApplication.clipboard().text() == "https://example.com/live.m3u"
+    assert dialog.copy_address_button.text() == "已复制"
+    qtbot.waitUntil(
+        lambda: dialog.copy_address_button.text() == "复制地址", timeout=3000
+    )
+
+
+def test_live_source_manager_dialog_copy_button_copies_local_source_path(qtbot) -> None:
+    manager = FakeLiveSourceManager()
+    manager.sources.append(
+        LiveSourceConfig(
+            id=3,
+            source_type="local",
+            source_value="/home/user/直播/iptv.m3u",
+            display_name="本地源",
+            enabled=True,
+            sort_order=2,
+        )
+    )
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.source_table.selectRow(2)
+
+    dialog.copy_address_button.click()
+
+    assert QApplication.clipboard().text() == "/home/user/直播/iptv.m3u"
+
+
+def test_live_source_manager_dialog_copy_does_nothing_for_manual_source_without_address(
+    qtbot,
+) -> None:
+    manager = FakeLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.activateWindow()
+    dialog.source_table.selectRow(1)
+    dialog.source_table.setFocus()
+    qtbot.waitUntil(dialog.source_table.hasFocus)
+    QApplication.clipboard().setText("剪贴板原有内容")
+
+    dialog._copy_selected_address()
+    _press_ctrl_c(dialog)
+
+    assert QApplication.clipboard().text() == "剪贴板原有内容"
+    assert dialog.copy_address_button.text() == "复制地址"
+
+
+def test_live_source_manager_dialog_ctrl_c_in_table_copies_selected_source_address(
+    qtbot,
+) -> None:
+    manager = FakeLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.activateWindow()
+    dialog.source_table.selectRow(0)
+    dialog.source_table.setFocus()
+    qtbot.waitUntil(dialog.source_table.hasFocus)
+
+    _press_ctrl_c(dialog)
+
+    assert QApplication.clipboard().text() == "https://example.com/live.m3u"
+    assert dialog.copy_address_button.text() == "已复制"
+
+
+def test_live_source_manager_dialog_ctrl_c_in_epg_editor_copies_selected_text(
+    qtbot,
+) -> None:
+    manager = FakeLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.activateWindow()
+    dialog.source_table.selectRow(0)
+    dialog.epg_url_edit.selectAll()
+    dialog.epg_url_edit.setFocus()
+    qtbot.waitUntil(dialog.epg_url_edit.hasFocus)
+
+    _press_ctrl_c(dialog)
+
+    expected = "https://example.com/epg-1.xml\nhttps://example.com/epg-2.xml"
+    assert QApplication.clipboard().text() == expected
+    assert dialog.copy_address_button.text() == "复制地址"
+
+
+def test_live_source_manager_dialog_ctrl_c_copies_selected_source_with_button_focus(
+    qtbot,
+) -> None:
+    # 快捷键挂在对话框上: 点过别的按钮、焦点不在表格里也照样能复制
+    manager = FakeLiveSourceManager()
+    dialog = LiveSourceManagerDialog(manager)
+    qtbot.addWidget(dialog)
+    dialog.show()
+    dialog.activateWindow()
+    dialog.source_table.selectRow(0)
+    dialog.refresh_button.setFocus()
+    qtbot.waitUntil(dialog.refresh_button.hasFocus)
+
+    _press_ctrl_c(dialog)
+
+    assert QApplication.clipboard().text() == "https://example.com/live.m3u"
+    assert manager.refresh_calls == []
+
+
+def _global_xy(widget, pos: QPoint) -> tuple[int, int]:
+    global_pos = widget.mapToGlobal(pos)
+    return global_pos.x(), global_pos.y()
+
+
+def _dialog_with_stubbed_menu(qtbot, monkeypatch, popups: list):
+    _stub_source_menu(monkeypatch, popups)
+    dialog = LiveSourceManagerDialog(FakeLiveSourceManager())
+    qtbot.addWidget(dialog)
+    dialog.show()
+    return dialog
+
+
+def test_live_source_manager_dialog_right_click_copies_address_of_clicked_row(
+    qtbot,
+    monkeypatch,
+) -> None:
+    popups: list = []
+    dialog = _dialog_with_stubbed_menu(qtbot, monkeypatch, popups)
+    # 选区原本在手动源上: 右键哪一行就该作用在哪一行
+    dialog.source_table.selectRow(1)
+    pos = _cell_center(dialog.source_table, 0, 2)
+
+    _right_click_cell(dialog.source_table, pos)
+
+    expected = _global_xy(dialog.source_table.viewport(), pos)
+    assert popups == [(expected, [("复制地址", True)])]
+    assert dialog.source_table.currentRow() == 0
+    assert QApplication.clipboard().text() == "https://example.com/live.m3u"
+
+
+def test_live_source_manager_dialog_right_click_on_manual_source_offers_disabled_copy(
+    qtbot,
+    monkeypatch,
+) -> None:
+    popups: list = []
+    dialog = _dialog_with_stubbed_menu(qtbot, monkeypatch, popups)
+    QApplication.clipboard().setText("剪贴板原有内容")
+    pos = _cell_center(dialog.source_table, 1, 2)
+
+    _right_click_cell(dialog.source_table, pos)
+
+    expected = _global_xy(dialog.source_table.viewport(), pos)
+    assert popups == [(expected, [("复制地址", False)])]
+    assert QApplication.clipboard().text() == "剪贴板原有内容"
+    assert dialog.copy_address_button.text() == "复制地址"
+
+
+def test_live_source_manager_dialog_right_click_below_rows_shows_no_menu(
+    qtbot,
+    monkeypatch,
+) -> None:
+    popups: list = []
+    dialog = _dialog_with_stubbed_menu(qtbot, monkeypatch, popups)
+    dialog.source_table.selectRow(0)
+    viewport = dialog.source_table.viewport()
+
+    _right_click_cell(dialog.source_table, QPoint(5, viewport.height() - 2))
+
+    assert popups == []
+    assert dialog.source_table.currentRow() == 0
+
+
+def test_live_source_manager_dialog_real_right_click_targets_row_under_cursor_only(
+    qtbot,
+    monkeypatch,
+) -> None:
+    popups: list = []
+    dialog = _dialog_with_stubbed_menu(qtbot, monkeypatch, popups)
+    dialog.activateWindow()
+    table = dialog.source_table
+    # 刚显示的窗口里第一次点击不产生右键菜单事件(纯 Qt 离屏下亦然),
+    # 先在表格下方的空白处点一下; 顺带确认空白处右键不弹菜单
+    _right_click_in_window(table.viewport(), QPoint(5, table.viewport().height() - 2))
+    assert popups == []
+
+    table.selectRow(1)
+    pos = _cell_center(table, 0, 2)
+    _right_click_in_window(table.viewport(), pos)
+
+    expected = _global_xy(table.viewport(), pos)
+    assert popups == [(expected, [("复制地址", True)])]
+    assert table.currentRow() == 0
+    assert QApplication.clipboard().text() == "https://example.com/live.m3u"
+
+    # 表头上右键: 不弹菜单, 选区不动
+    _right_click_in_window(table.horizontalHeader(), QPoint(40, 8))
+
+    assert len(popups) == 1
+    assert table.currentRow() == 0
 
 
 def test_manual_live_source_dialog_renders_existing_channels(qtbot) -> None:

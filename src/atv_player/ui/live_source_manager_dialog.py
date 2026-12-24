@@ -2,15 +2,18 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFileDialog,
     QHeaderView,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -82,6 +85,7 @@ class LiveSourceManagerDialog(ThemedDialogBase):
         self.add_local_button = QPushButton("添加本地源")
         self.add_manual_button = QPushButton("添加手动源")
         self.rename_button = QPushButton("重命名")
+        self.copy_address_button = QPushButton("复制地址")
         self.delete_button = QPushButton("删除")
         self.toggle_button = QPushButton("启用/禁用")
         self.manage_channels_button = QPushButton("管理频道")
@@ -92,12 +96,20 @@ class LiveSourceManagerDialog(ThemedDialogBase):
         order_tooltip = "调整直播源的加载顺序（从上到下）；电视模式的频道树按这个顺序排列"
         self.up_button.setToolTip(order_tooltip)
         self.down_button.setToolTip(order_tooltip)
+        self.copy_address_button.setToolTip(
+            "复制选中直播源的地址；也可以在表格里右键或按 Ctrl+C"
+        )
+        # 复制之后按钮文字短暂变成“已复制”, 到点改回来
+        self._copy_feedback_timer = QTimer(self)
+        self._copy_feedback_timer.setSingleShot(True)
+        self._copy_feedback_timer.timeout.connect(self._reset_copy_feedback)
         actions = QHBoxLayout()
         for button in (
             self.add_remote_button,
             self.add_local_button,
             self.add_manual_button,
             self.rename_button,
+            self.copy_address_button,
             self.up_button,
             self.down_button,
             self.delete_button,
@@ -122,12 +134,19 @@ class LiveSourceManagerDialog(ThemedDialogBase):
         self.add_local_button.clicked.connect(self._add_local_source)
         self.add_manual_button.clicked.connect(self._add_manual_source)
         self.rename_button.clicked.connect(self._rename_selected)
+        self.copy_address_button.clicked.connect(self._copy_selected_address)
         self.delete_button.clicked.connect(self._delete_selected)
         self.toggle_button.clicked.connect(self._toggle_selected_enabled)
         self.manage_channels_button.clicked.connect(self._manage_selected_channels)
         self.refresh_button.clicked.connect(self._refresh_selected)
         self.up_button.clicked.connect(lambda: self._move_selected_source(-1))
         self.down_button.clicked.connect(lambda: self._move_selected_source(1))
+        # 表格只读, 自带没有 Ctrl+C: 挂在对话框上, 选中一行后焦点在哪儿都能按;
+        # 焦点在 EPG 输入框里时文本框自己接管 Ctrl+C, 轮不到这里
+        self.copy_address_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self)
+        self.copy_address_shortcut.activated.connect(self._copy_selected_address)
+        self.source_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.source_table.customContextMenuRequested.connect(self._show_source_context_menu)
         self.source_table.itemSelectionChanged.connect(self._sync_action_state)
         self._load_epg_config()
         self.reload_sources()
@@ -196,6 +215,15 @@ class LiveSourceManagerDialog(ThemedDialogBase):
         item = self.source_table.item(row, 0)
         return item.text() if item is not None else ""
 
+    def _selected_source_value(self) -> str:
+        if not self._has_selection():
+            return ""
+        row = self.source_table.currentRow()
+        if row < 0:
+            return ""
+        item = self.source_table.item(row, 2)
+        return item.text() if item is not None else ""
+
     def _has_selection(self) -> bool:
         selection_model = self.source_table.selectionModel()
         return bool(selection_model is not None and selection_model.hasSelection())
@@ -206,6 +234,10 @@ class LiveSourceManagerDialog(ThemedDialogBase):
         row = self.source_table.currentRow()
         last_row = self.source_table.rowCount() - 1
         self.rename_button.setEnabled(has_selection)
+        # 手动源没有地址(频道逐条录入), 没东西可复制
+        self.copy_address_button.setEnabled(
+            has_selection and bool(self._selected_source_value())
+        )
         self.delete_button.setEnabled(has_selection)
         self.toggle_button.setEnabled(has_selection)
         self.refresh_button.setEnabled(has_selection)
@@ -286,6 +318,33 @@ class LiveSourceManagerDialog(ThemedDialogBase):
             return
         self.manager.rename_source(source_id, display_name)
         self.reload_sources()
+
+    def _copy_selected_address(self) -> None:
+        address = self._selected_source_value()
+        if not address:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is None:
+            return
+        clipboard.setText(address)
+        self.copy_address_button.setText("已复制")
+        self._copy_feedback_timer.start(1500)
+
+    def _reset_copy_feedback(self) -> None:
+        self.copy_address_button.setText("复制地址")
+
+    def _show_source_context_menu(self, pos) -> None:
+        # pos 是视口坐标: 表头、滚动条上右键要么不发信号, 要么落在行区域之外
+        row = self.source_table.rowAt(pos.y())
+        if row < 0:
+            return
+        # 右键点在哪一行就作用在哪一行: 选区挪过去, 其余按钮的状态也对得上
+        self.source_table.selectRow(row)
+        menu = QMenu(self)
+        copy_action = menu.addAction("复制地址")
+        copy_action.setEnabled(bool(self._selected_source_value()))
+        copy_action.triggered.connect(self._copy_selected_address)
+        menu.exec(self.source_table.viewport().mapToGlobal(pos))
 
     def _delete_selected(self) -> None:
         source_id = self._selected_source_id()
