@@ -17,6 +17,7 @@ import atv_player.ui.main_window as main_window_module
 from atv_player.api import ApiClient
 from atv_player.ai.openai_compatible import OpenAICompatibleError
 from atv_player.app import AppCoordinator, decide_start_view
+from atv_player.controllers.player_controller import PlayerSession
 from atv_player.diagnostics import SystemInfoEntry
 from atv_player.log_store import AppLogEvent
 from atv_player.metadata.bindings import MetadataBindingRepository
@@ -112,7 +113,7 @@ class FakeDoubanController:
 
 
 class FakeTelegramController(FakeDoubanController):
-    def build_request(self, vod_id: str):
+    def build_request(self, vod_id: str, title: str = ""):
         return OpenPlayerRequest(
             vod=VodItem(vod_id=vod_id, vod_name="Telegram Movie"),
             playlist=[PlayItem(title="Episode 1", url="", vod_id="ep-1")],
@@ -127,7 +128,7 @@ class FakeTelegramChannelController(FakeDoubanController):
         super().__init__()
         self.build_calls: list[str] = []
 
-    def build_request(self, vod_id: str):
+    def build_request(self, vod_id: str, title: str = ""):
         self.build_calls.append(vod_id)
         return OpenPlayerRequest(
             vod=VodItem(vod_id=vod_id, vod_name="Telegram Channel Movie"),
@@ -172,9 +173,50 @@ class FakeLiveSourceManager:
         return []
 
 
-class FakePluginManager:
+class StubPluginManager:
+    """插件管理器替身的公共部分: AppCoordinator 一建出来就调 backfill_source_metadata(),
+    给本地代理接线时还要取 handle_spider_proxy_request(测试里不会有代理请求进来)。"""
+
+    def backfill_source_metadata(self) -> int:
+        return 0
+
+    def handle_spider_proxy_request(self, params: dict[str, str]):
+        del params
+        return None
+
+
+class StubPlaybackHistoryRepository:
+    """播放记录仓库替身: _show_main 会按当前登录身份切账号, 并把它包成各来源读写播放记录的回调。"""
+
+    def set_active_account(self, identity: str) -> None:
+        del identity
+
+    def get_history(self, source: str, vod_id: str):
+        del source, vod_id
+        return None
+
+    def save_history(self, *args, **kwargs) -> None:
+        del args, kwargs
+
+
+class StubPluginRepository:
+    """插件仓库替身: 播放同步要列出启用的插件拿 manifest id。"""
+
+    def list_plugins(self) -> list:
+        return []
+
+
+class FakePluginManager(StubPluginManager):
     def load_enabled_plugins(self):
         return []
+
+
+class FakeMainWindowBase(QObject):
+    """主窗口替身的公共部分: AppCoordinator._show_main 会给它装事件过滤器、拿它当过滤器的父对象,
+    所以替身得是个 QObject(各测试里的 FakeMainWindow 继承这里, 自己的 __init__ 里先调 super())。"""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__()
 
 
 class FakeEmbyController(FakeDoubanController):
@@ -367,7 +409,7 @@ class AsyncHistoryBrowseController(FakeBrowseController):
         self._results_by_vod_id: dict[str, list[OpenPlayerRequest]] = {}
         self._errors_by_vod_id: dict[str, list[Exception]] = {}
 
-    def build_request_from_detail(self, vod_id: str):
+    def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
         self.detail_calls.append(vod_id)
         assert threading.get_ident() != self._main_thread_id
         event = threading.Event()
@@ -580,39 +622,58 @@ class FakePlayerController:
         source_mode: str = "",
         expected_source_group_count: int = 0,
     ):
-        return {
-            "vod": vod,
-            "playlist": playlist,
-            "clicked_index": clicked_index,
-            "playlists": playlists,
-            "playlist_index": playlist_index,
-            "source_groups": source_groups,
-            "source_group_index": source_group_index,
-            "source_index": source_index,
-            "source_kind": source_kind,
-            "source_key": source_key,
-            "source_display_name": source_display_name,
-            "detail_resolver": detail_resolver,
-            "resolved_vod_by_id": resolved_vod_by_id or {},
-            "use_local_history": use_local_history,
-            "restore_history": restore_history,
-            "playback_loader": playback_loader,
-            "detail_action_runner": detail_action_runner,
-            "detail_field_runner": detail_field_runner,
-            "bilibili_comments_loader": bilibili_comments_loader,
-            "metadata_hydrator": metadata_hydrator,
-            "metadata_scrape_service": metadata_scrape_service,
-            "metadata_binding_repository": metadata_binding_repository,
-            "episode_title_enhancer": episode_title_enhancer,
-            "danmaku_controller": danmaku_controller,
-            "playback_progress_reporter": playback_progress_reporter,
-            "playback_stopper": playback_stopper,
-            "playback_history_loader": playback_history_loader,
-            "playback_history_saver": playback_history_saver,
-            "async_playback_loader": async_playback_loader,
-            "initial_log_message": initial_log_message,
-            "is_placeholder": is_placeholder,
-        }
+        # 真的会话对象: 有的测试走真播放窗口, 它按属性读会话(source_groups 等), 不认字典
+        session = FakeSession(
+            vod=vod,
+            playlist=playlist,
+            start_index=clicked_index,
+            start_position_seconds=0,
+            speed=1.0,
+            playlists=playlists or [],
+            playlist_index=playlist_index,
+            source_groups=source_groups or [],
+            source_group_index=source_group_index,
+            source_index=source_index,
+            source_kind=source_kind,
+            source_key=source_key,
+            source_display_name=source_display_name,
+            source_mode=source_mode,
+            expected_source_group_count=expected_source_group_count,
+            detail_resolver=detail_resolver,
+            resolved_vod_by_id=dict(resolved_vod_by_id or {}),
+            use_local_history=use_local_history,
+            playback_loader=playback_loader,
+            async_playback_loader=async_playback_loader,
+            detail_action_runner=detail_action_runner,
+            detail_field_runner=detail_field_runner,
+            bilibili_comments_loader=bilibili_comments_loader,
+            spider_comments_loader=spider_comments_loader,
+            epg_loader=epg_loader,
+            metadata_hydrator=metadata_hydrator,
+            metadata_scrape_service=metadata_scrape_service,
+            subtitle_search_service=subtitle_search_service,
+            metadata_binding_repository=metadata_binding_repository,
+            episode_title_override_repository=episode_title_override_repository,
+            episode_title_enhancer=episode_title_enhancer,
+            danmaku_controller=danmaku_controller,
+            playback_progress_reporter=playback_progress_reporter,
+            playback_stopper=playback_stopper,
+            playback_history_saver=playback_history_saver,
+            initial_log_message=initial_log_message,
+            initial_vod_name=str(getattr(vod, "vod_name", "") or ""),
+            is_placeholder=is_placeholder,
+            drive_resource_id=drive_resource_id,
+            drive_files_loader=drive_files_loader,
+        )
+        session.playback_history_loader = playback_history_loader
+        return session
+
+
+class FakeSession(PlayerSession):
+    """假控制器造的会话: 就是真的会话对象(走真播放窗口的测试按属性读它), 只多带一个
+    playback_history_loader——真控制器只拿它查续播记录、不存到会话上, 这里留着给测试核对接线。"""
+
+    playback_history_loader = None
 
 
 def test_main_window_starts_on_douban_tab(qtbot) -> None:
@@ -937,7 +998,7 @@ def test_app_coordinator_passes_loaded_spider_plugins_into_main_window(qtbot, mo
     ]
     captured_loader = {"drive": None, "offline": None}
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def load_enabled_plugins(self, drive_detail_loader=None, offline_download_detail_loader=None):
             captured_loader["drive"] = drive_detail_loader
             captured_loader["offline"] = offline_download_detail_loader
@@ -955,7 +1016,7 @@ def test_app_coordinator_passes_loaded_spider_plugins_into_main_window(qtbot, mo
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
 
     coordinator = AppCoordinator(repo)
@@ -986,7 +1047,7 @@ def test_app_coordinator_shows_main_window_before_startup_plugins_finish_loading
     load_started = threading.Event()
     release_load = threading.Event()
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def load_enabled_plugins(self, drive_detail_loader=None, offline_download_detail_loader=None):
             load_started.set()
             assert release_load.wait(timeout=5), "plugin load was never released"
@@ -1004,7 +1065,7 @@ def test_app_coordinator_shows_main_window_before_startup_plugins_finish_loading
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
 
     coordinator = AppCoordinator(repo)
@@ -1028,13 +1089,14 @@ def test_app_coordinator_passes_playback_parser_service_into_main_window(qtbot, 
         def connect(self, callback) -> None:
             return None
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
             captured["parser_service"] = kwargs.get("playback_parser_service")
             captured["offline_loader"] = kwargs.get("offline_download_detail_loader")
             self.logout_requested = FakeSignal()
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def load_enabled_plugins(self, drive_detail_loader=None, offline_download_detail_loader=None):
             return []
 
@@ -1051,9 +1113,9 @@ def test_app_coordinator_passes_playback_parser_service_into_main_window(qtbot, 
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
-    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: StubPlaybackHistoryRepository())
 
     coordinator = AppCoordinator(repo)
     coordinator._show_main()
@@ -1071,12 +1133,13 @@ def test_app_coordinator_passes_startup_plugin_loader_task_into_main_window(monk
         def connect(self, callback) -> None:
             return None
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
             captured["plugin_loader_task"] = kwargs.get("plugin_loader_task")
             self.logout_requested = FakeSignal()
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def load_enabled_plugins(self, drive_detail_loader=None, offline_download_detail_loader=None):
             return []
 
@@ -1093,9 +1156,9 @@ def test_app_coordinator_passes_startup_plugin_loader_task_into_main_window(monk
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
-    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: StubPlaybackHistoryRepository())
 
     coordinator = AppCoordinator(repo)
     coordinator._show_main()
@@ -1113,8 +1176,9 @@ def test_app_coordinator_wires_fixed_heat_controller_into_main_window(monkeypatc
         def connect(self, callback) -> None:
             return None
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
             captured["heat_controller"] = kwargs.get("heat_controller")
             self.logout_requested = FakeSignal()
 
@@ -1128,7 +1192,7 @@ def test_app_coordinator_wires_fixed_heat_controller_into_main_window(monkeypatc
             self.installation_id = installation_id
             captured["installation_id"] = installation_id
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def load_enabled_plugins(self, drive_detail_loader=None, offline_download_detail_loader=None):
             return []
 
@@ -1147,9 +1211,9 @@ def test_app_coordinator_wires_fixed_heat_controller_into_main_window(monkeypatc
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
-    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: StubPlaybackHistoryRepository())
 
     coordinator = AppCoordinator(repo)
     coordinator._show_main()
@@ -1179,12 +1243,13 @@ def test_app_coordinator_startup_plugin_loader_prioritizes_last_plugin_restore_t
         def connect(self, callback) -> None:
             return None
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
             captured["plugin_loader_task"] = kwargs.get("plugin_loader_task")
             self.logout_requested = FakeSignal()
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def iter_enabled_plugins(
             self,
             drive_detail_loader=None,
@@ -1209,9 +1274,9 @@ def test_app_coordinator_startup_plugin_loader_prioritizes_last_plugin_restore_t
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
-    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: StubPlaybackHistoryRepository())
 
     coordinator = AppCoordinator(repo)
     coordinator._show_main()
@@ -1242,12 +1307,13 @@ def test_app_coordinator_classic_mode_startup_plugin_loader_only_loads_selected_
         def connect(self, callback) -> None:
             return None
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
             captured["plugin_loader_task"] = kwargs.get("plugin_loader_task")
             self.logout_requested = FakeSignal()
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def load_plugins(self, plugin_ids, drive_detail_loader=None, offline_download_detail_loader=None):
             del drive_detail_loader, offline_download_detail_loader
             captured["plugin_ids"] = tuple(plugin_ids)
@@ -1266,9 +1332,9 @@ def test_app_coordinator_classic_mode_startup_plugin_loader_only_loads_selected_
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
-    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: StubPlaybackHistoryRepository())
 
     coordinator = AppCoordinator(repo)
     coordinator._show_main()
@@ -1283,7 +1349,7 @@ def test_app_coordinator_wires_danmaku_service_into_plugin_manager(monkeypatch, 
     repo.save_config(AppConfig(base_url="http://127.0.0.1:4567", token="token-123", vod_token="vod-123"))
     captured = {"manager": None, "preference_store": None}
 
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def __init__(self) -> None:
             captured["manager"] = self
 
@@ -1301,9 +1367,9 @@ def test_app_coordinator_wires_danmaku_service_into_plugin_manager(monkeypatch, 
         "SpiderPluginManager",
         plugin_manager_factory,
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
-    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: StubPlaybackHistoryRepository())
 
     coordinator = app_module.AppCoordinator(repo)
 
@@ -1982,7 +2048,7 @@ def test_main_window_opens_player_from_telegram_card_signal(qtbot, monkeypatch) 
 
 def test_main_window_telegram_item_open_prefers_card_title_over_obfuscated_detail_title(qtbot, monkeypatch) -> None:
     class ObfuscatedTelegramController(FakeTelegramController):
-        def build_request(self, vod_id: str):
+        def build_request(self, vod_id: str, title: str = ""):
             return OpenPlayerRequest(
                 vod=VodItem(vod_id=vod_id, vod_name="8@swf2fkq3zrk@t58d"),
                 playlist=[PlayItem(title="查看", url="", vod_id="detail-ep-1", media_title="8@swf2fkq3zrk@t58d")],
@@ -2011,6 +2077,8 @@ def test_main_window_telegram_item_open_prefers_card_title_over_obfuscated_detai
         "open_player",
         lambda request, restore_paused_state=False: opened.append((request, restore_paused_state)),
     )
+    # 点卡片会先开一个占位播放窗口: 这里只看后来解析出来的正式请求
+    monkeypatch.setattr(window, "_open_player_immediately", lambda request, restore_paused_state=False: None)
 
     window.telegram_page.item_open_requested.emit(
         VodItem(vod_id="detail-1", vod_name="📺 电视剧：良陈美锦 (2026) S01E25", type_name="电视剧")
@@ -2698,7 +2766,7 @@ def test_main_window_help_payload_diagnostics_text_excludes_shortcuts(qtbot, mon
 
 
 def test_main_window_help_payload_builds_detailed_diagnostics_text(qtbot, monkeypatch, tmp_path) -> None:
-    class FakePluginManager:
+    class FakePluginManager(StubPluginManager):
         def list_plugins(self):
             return [
                 SimpleNamespace(display_name="插件一", enabled=True),
@@ -3112,6 +3180,8 @@ def test_main_window_opens_player_from_telegram_channel_card_signal(qtbot, monke
         "open_player",
         lambda request, restore_paused_state=False: opened.append((request, restore_paused_state)),
     )
+    # 点卡片会先开一个占位播放窗口: 这里只看后来解析出来的正式请求
+    monkeypatch.setattr(window, "_open_player_immediately", lambda request, restore_paused_state=False: None)
 
     window.telegram_channel_page.item_open_requested.emit(
         VodItem(vod_id="tg-channel-vod-1", vod_name="频道视频", vod_tag="file")
@@ -3172,7 +3242,7 @@ def test_main_window_youtube_card_opens_fast_request_without_waiting_for_detail(
         def open_session(self, session, start_paused: bool = False) -> None:
             self.session = session
             self.opened.append((session, start_paused))
-            message = session.get("initial_log_message", "")
+            message = session.initial_log_message
             if message:
                 self.logs.append(message)
 
@@ -3210,11 +3280,14 @@ def test_main_window_youtube_card_opens_fast_request_without_waiting_for_detail(
         VodItem(vod_id="yt:video:abc123", vod_name="卡片标题", vod_pic="card-poster")
     )
 
-    qtbot.waitUntil(lambda: window.player_window is not None and len(window.player_window.opened) == 1, timeout=1000)
-    assert window.player_window.opened[0][0]["vod"].vod_name == "卡片标题"
-    assert window.player_window.opened[0][0]["playlist"][0].title == "卡片标题"
-    assert window.player_window.opened[0][0]["playback_loader"] is not None
-    assert window.player_window.opened[0][0]["async_playback_loader"] is True
+    # 点卡片先开一个占位会话(标题、封面取自卡片), 快请求建好后在同一个窗口里换上正式会话
+    qtbot.waitUntil(lambda: window.player_window is not None and len(window.player_window.opened) == 2, timeout=1000)
+    placeholder, session = (opened[0] for opened in window.player_window.opened)
+    assert placeholder.vod.vod_name == "卡片标题"
+    assert session.vod.vod_name == "卡片标题"
+    assert session.playlist[0].title == "卡片标题"
+    assert session.playback_loader is not None
+    assert session.async_playback_loader is True
     assert controller.fast_calls == ["yt:video:abc123"]
     assert controller.detail_calls == []
 
@@ -3242,13 +3315,16 @@ def test_main_window_youtube_card_does_not_start_slow_detail_request(qtbot, monk
         "open_player",
         lambda request, restore_paused_state=False: None,
     )
+    # 占位播放窗口与这里无关(不拦下会去建真的播放窗口), 只看发出去的是哪种请求
+    monkeypatch.setattr(window, "_open_player_immediately", lambda request, restore_paused_state=False: None)
 
     item = VodItem(vod_id="yt:video:abc123", vod_name="卡片标题", vod_tag="file")
     window.youtube_page.item_open_requested.emit(item)
+    # 同一张卡片还在加载时又点一次: 不重复发请求, 更不会去发慢的详情请求
     window.youtube_page.item_open_requested.emit(item)
     qtbot.wait(50)
 
-    assert controller.fast_calls == ["yt:video:abc123", "yt:video:abc123"]
+    assert controller.fast_calls == ["yt:video:abc123"]
     assert controller.detail_calls == []
 
 
@@ -3787,7 +3863,7 @@ def test_main_window_plugin_card_opens_placeholder_player_immediately_and_hydrat
         def open_session(self, session, start_paused: bool = False) -> None:
             self.session = session
             self.opened.append((session, start_paused))
-            message = session.get("initial_log_message", "")
+            message = session.initial_log_message
             if message:
                 self.logs.append(message)
 
@@ -3826,9 +3902,9 @@ def test_main_window_plugin_card_opens_placeholder_player_immediately_and_hydrat
     )
 
     qtbot.waitUntil(lambda: window.player_window is not None and len(window.player_window.opened) == 1, timeout=1000)
-    assert window.player_window.opened[0][0]["vod"].vod_name == "占位电影"
-    assert window.player_window.opened[0][0]["vod"].vod_pic == "poster-card"
-    assert window.player_window.opened[0][0]["playlist"] == []
+    assert window.player_window.opened[0][0].vod.vod_name == "占位电影"
+    assert window.player_window.opened[0][0].vod.vod_pic == "poster-card"
+    assert window.player_window.opened[0][0].playlist == []
     assert window.player_window.logs == ["正在加载详情..."]
 
     _wait_for_request_call(qtbot, controller, "plugin-vod-1")
@@ -3837,8 +3913,8 @@ def test_main_window_plugin_card_opens_placeholder_player_immediately_and_hydrat
     controller.finish_request("plugin-vod-1", request=_make_telegram_request("plugin-vod-1", vod_name="插件电影"))
 
     qtbot.waitUntil(lambda: len(window.player_window.opened) == 2, timeout=1000)
-    assert window.player_window.opened[1][0]["vod"].vod_name == "插件电影"
-    assert window.player_window.opened[1][0]["playlist"][0].title == "Episode 1"
+    assert window.player_window.opened[1][0].vod.vod_name == "插件电影"
+    assert window.player_window.opened[1][0].playlist[0].title == "Episode 1"
 
 
 def test_main_window_plugin_card_preserves_card_category_name_when_request_detail_omits_it(qtbot, monkeypatch) -> None:
@@ -3894,7 +3970,7 @@ def test_main_window_plugin_card_failure_keeps_placeholder_player_open_and_logs_
         def open_session(self, session, start_paused: bool = False) -> None:
             self.session = session
             self.opened.append((session, start_paused))
-            message = session.get("initial_log_message", "")
+            message = session.initial_log_message
             if message:
                 self.logs.append(message)
 
@@ -3997,7 +4073,7 @@ def test_main_window_opens_telegram_history_detail_asynchronously(qtbot, monkeyp
         def __init__(self) -> None:
             self.calls: list[str] = []
 
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             self.calls.append(vod_id)
             return _make_telegram_request(vod_id, vod_name="不应走到这里")
 
@@ -4055,7 +4131,7 @@ def test_main_window_opens_telegram_channel_history_detail_asynchronously(qtbot,
         def __init__(self) -> None:
             self.calls: list[str] = []
 
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             self.calls.append(vod_id)
             return _make_telegram_request(vod_id, vod_name="不应走到这里")
 
@@ -5079,6 +5155,34 @@ def test_apply_saved_theme_ignores_advanced_settings_callback_storage(qtbot, tmp
     assert app.property("resolved_theme") == "dark"
 
 
+def test_advanced_settings_dialog_background_thread_does_not_keep_dialog_alive(qtbot, monkeypatch) -> None:
+    from atv_player.ui import advanced_settings_dialog as dialog_module
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_worker(*_args) -> None:
+        started.set()
+        release.wait(5)
+
+    monkeypatch.setattr(dialog_module, "_load_initial_content_in_background", blocking_worker)
+
+    # 故意不给 parent, 也不交给 qtbot 保管: 后台线程若强引用对话框, 最后一个引用就会在工作线程里
+    # 放掉, 整棵控件树跟着销毁在非 GUI 线程(控件的定时器注销不掉, 留下悬空定时器)。
+    dialog = dialog_module.AdvancedSettingsDialog(AppConfig(), save_config=lambda: None)
+    destroyed_on: list[int] = []
+    dialog.destroyed.connect(lambda: destroyed_on.append(threading.get_ident()))
+    dialog.show()
+    try:
+        qtbot.waitUntil(started.is_set)
+        del dialog
+        qtbot.waitUntil(lambda: bool(destroyed_on))
+    finally:
+        release.set()
+
+    assert destroyed_on == [threading.get_ident()]
+
+
 def test_advanced_settings_dialog_saves_youtube_max_height(qtbot) -> None:
     from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
 
@@ -5361,8 +5465,9 @@ def test_app_coordinator_injects_smart_search_controller_when_ai_enabled(monkeyp
         def connect(self, callback) -> None:
             del callback
 
-    class CapturingMainWindow:
+    class CapturingMainWindow(FakeMainWindowBase):
         def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
             captured.update(kwargs)
             self.logout_requested = FakeSignal()
 
@@ -5378,14 +5483,14 @@ def test_app_coordinator_injects_smart_search_controller_when_ai_enabled(monkeyp
             transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"token": "vod-123"})),
         ),
     )
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
     monkeypatch.setattr(
         app_module,
         "SpiderPluginManager",
         lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
     )
-    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: StubPlaybackHistoryRepository())
     repo = app_module.SettingsRepository(tmp_path / "app.db")
     repo.save_config(
         AppConfig(
@@ -5488,7 +5593,8 @@ def test_app_coordinator_reconfigures_logging_with_structured_handler(monkeypatc
             del event
 
     monkeypatch.setattr(app_module, "configure_logging", record_configure, raising=False)
-    monkeypatch.setattr(app_module.AppCoordinator, "_show_login", lambda self, error_message="": QDialog())
+    # 这个测试不建 QApplication: 替身不能返回真的 Qt 窗口部件, 没有 QApplication 就建 QWidget 会被 Qt 直接 abort
+    monkeypatch.setattr(app_module.AppCoordinator, "_show_login", lambda self, error_message="": object())
 
     coordinator = app_module.AppCoordinator(repo, app_log_service=FakeService())
     coordinator.start()
@@ -5519,10 +5625,11 @@ def test_app_coordinator_show_main_passes_app_log_service_to_main_window(monkeyp
 
     captured_services: list[object] = []
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured_services.append(kwargs["app_log_service"])
 
     service = object()
@@ -5829,10 +5936,11 @@ def test_app_coordinator_falls_back_to_main_when_player_restore_fails(monkeypatc
             del url
             return ""
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             self.kwargs = kwargs
 
         def restore_last_player(self):
@@ -5873,10 +5981,11 @@ def test_app_coordinator_passes_shared_m3u8_filter_into_main_window(monkeypatch)
 
     captured_filters: list[object] = []
 
-    class DummyMainWindow:
+    class DummyMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured_filters.append(kwargs["m3u8_ad_filter"])
 
     repo = FakeRepo()
@@ -5936,10 +6045,11 @@ def test_app_coordinator_show_main_save_config_updates_live_proxy_prefetch_size(
             self.config.token = ""
             self.config.vod_token = ""
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             config = kwargs["config"]
             config.m3u_proxy_segment_prefetch_size = 6
             kwargs["save_config"]()
@@ -6074,10 +6184,11 @@ def test_app_coordinator_show_main_uses_capabilities_to_toggle_media_tabs(monkey
         def get_capabilities(self) -> dict[str, bool]:
             return {"emby": False, "jellyfin": True, "bilibili": True, "pansou": False}
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             self.kwargs = kwargs
 
     repo = FakeRepo()
@@ -6138,10 +6249,11 @@ def test_app_coordinator_show_main_injects_pansou_controller_when_capability_ena
         def get_capabilities(self) -> dict[str, bool]:
             return {"emby": False, "jellyfin": False, "feiniu": False, "pansou": True}
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             self.kwargs = kwargs
 
     repo = FakeRepo()
@@ -6195,7 +6307,7 @@ def test_app_coordinator_show_main_injects_shared_local_playback_history_reposit
 
     captured: dict[str, object] = {}
 
-    class RecordingSpiderPluginManager:
+    class RecordingSpiderPluginManager(StubPluginManager):
         def __init__(
             self,
             repository,
@@ -6209,27 +6321,37 @@ def test_app_coordinator_show_main_injects_shared_local_playback_history_reposit
             return []
 
     class RecordingEmbyController:
-        def __init__(self, api_client, playback_history_loader=None, playback_history_saver=None) -> None:
+        def __init__(
+            self, api_client, playback_history_loader=None, playback_history_saver=None, **_kwargs
+        ) -> None:
             captured["emby_loader"] = playback_history_loader
             captured["emby_saver"] = playback_history_saver
 
     class RecordingTelegramController:
-        def __init__(self, api_client, playback_history_loader=None, playback_history_saver=None) -> None:
+        def __init__(
+            self, api_client, playback_history_loader=None, playback_history_saver=None, **_kwargs
+        ) -> None:
             captured["telegram_loader"] = playback_history_loader
             captured["telegram_saver"] = playback_history_saver
 
     class RecordingJellyfinController:
-        def __init__(self, api_client, playback_history_loader=None, playback_history_saver=None) -> None:
+        def __init__(
+            self, api_client, playback_history_loader=None, playback_history_saver=None, **_kwargs
+        ) -> None:
             captured["jellyfin_loader"] = playback_history_loader
             captured["jellyfin_saver"] = playback_history_saver
 
     class RecordingFeiniuController:
-        def __init__(self, api_client, playback_history_loader=None, playback_history_saver=None) -> None:
+        def __init__(
+            self, api_client, playback_history_loader=None, playback_history_saver=None, **_kwargs
+        ) -> None:
             captured["feiniu_loader"] = playback_history_loader
             captured["feiniu_saver"] = playback_history_saver
 
     class RecordingBilibiliController:
-        def __init__(self, api_client, playback_history_loader=None, playback_history_saver=None) -> None:
+        def __init__(
+            self, api_client, playback_history_loader=None, playback_history_saver=None, **_kwargs
+        ) -> None:
             captured["bilibili_loader"] = playback_history_loader
             captured["bilibili_saver"] = playback_history_saver
 
@@ -6239,14 +6361,15 @@ def test_app_coordinator_show_main_injects_shared_local_playback_history_reposit
         ) -> None:
             captured["history_repository"] = playback_history_repository
 
-    class DummyMainWindow:
+    class DummyMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured["window_kwargs"] = kwargs
 
     monkeypatch.setattr(app_module, "ApiClient", FakeApiClient)
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
     monkeypatch.setattr(app_module, "SpiderPluginManager", RecordingSpiderPluginManager)
     monkeypatch.setattr(app_module, "TelegramSearchController", RecordingTelegramController)
@@ -6316,10 +6439,11 @@ def test_app_coordinator_show_main_wires_metadata_hydrator_factory(monkeypatch) 
 
     captured: dict[str, object] = {}
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured["window_kwargs"] = kwargs
 
     repo = FakeRepo()
@@ -6382,10 +6506,11 @@ def test_app_coordinator_show_main_wires_favorites_controller(monkeypatch) -> No
 
     captured: dict[str, object] = {}
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured["window_kwargs"] = kwargs
 
     repo = FakeRepo()
@@ -6439,10 +6564,11 @@ def test_app_coordinator_show_main_wires_following_controller(monkeypatch) -> No
 
     captured: dict[str, object] = {}
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured["window_kwargs"] = kwargs
 
     repo = FakeRepo()
@@ -6520,10 +6646,11 @@ def test_app_coordinator_show_main_wires_danmaku_controller_factory(monkeypatch)
 
     captured: dict[str, object] = {}
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured["window_kwargs"] = kwargs
 
     repo = FakeRepo()
@@ -6574,10 +6701,11 @@ def test_app_coordinator_show_main_wires_episode_title_enhancer_factory(monkeypa
 
     captured: dict[str, object] = {}
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             captured["window_kwargs"] = kwargs
 
     repo = FakeRepo()
@@ -9915,7 +10043,7 @@ def test_app_coordinator_builds_iqiyi_metadata_provider(monkeypatch, tmp_path) -
 
 def test_main_window_restore_last_player_routes_bilibili_detail_to_bilibili_controller(qtbot, monkeypatch) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
     class RecordingPlayerWindow:
@@ -9957,13 +10085,13 @@ def test_main_window_restore_last_player_routes_bilibili_detail_to_bilibili_cont
     restored = window.restore_last_player()
 
     assert restored is window.player_window
-    assert window.player_window.opened[0][0]["vod"].vod_name == "B站视频"
+    assert window.player_window.opened[0][0].vod.vod_name == "B站视频"
     assert window.player_window.opened[0][1] is True
 
 
 def test_main_window_restore_last_player_routes_youtube_detail_to_youtube_controller(qtbot, monkeypatch) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
     class RecordingYoutubeController(FakeYoutubeController):
@@ -10018,8 +10146,8 @@ def test_main_window_restore_last_player_routes_youtube_detail_to_youtube_contro
 
     assert restored is window.player_window
     assert controller.calls == ["yt:video:abc123"]
-    assert window.player_window.opened[0][0]["vod"].vod_name == "YouTube视频"
-    assert window.player_window.opened[0][0]["use_local_history"] is False
+    assert window.player_window.opened[0][0].vod.vod_name == "YouTube视频"
+    assert window.player_window.opened[0][0].use_local_history is False
     assert window.player_window.opened[0][1] is True
 
 
@@ -10028,7 +10156,7 @@ def test_main_window_restore_last_player_routes_msub_detail_to_msub_controller(q
         def __init__(self) -> None:
             self.calls: list[str] = []
 
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             self.calls.append(vod_id)
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
@@ -10088,7 +10216,7 @@ def test_main_window_restore_last_player_routes_msub_detail_to_msub_controller(q
     assert restored is window.player_window
     assert msub_controller.calls == ["msub:67"]
     assert browse_controller.calls == []
-    assert window.player_window.opened[0][0]["vod"].vod_name == "服务端追剧"
+    assert window.player_window.opened[0][0].vod.vod_name == "服务端追剧"
     assert window.player_window.opened[0][1] is True
 
 
@@ -10122,10 +10250,11 @@ def test_app_coordinator_starts_epg_and_remote_live_refresh_in_background(monkey
         def set_vod_token(self, vod_token: str) -> None:
             self.vod_token = vod_token
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         logout_requested = type("SignalStub", (), {"connect": lambda self, cb: None})()
 
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             self.kwargs = kwargs
 
     class FakeEpgService:
@@ -10162,7 +10291,7 @@ def test_app_coordinator_starts_epg_and_remote_live_refresh_in_background(monkey
 
     monkeypatch.setattr(app_module, "LiveSourceRepository", lambda db_path: object())
     monkeypatch.setattr(app_module, "LiveEpgRepository", lambda db_path: object())
-    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: object())
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
     monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
     monkeypatch.setattr(
         app_module,
@@ -10377,13 +10506,22 @@ def test_app_coordinator_show_main_keeps_window_open_when_initial_browse_times_o
             self.config.token = ""
             self.config.vod_token = ""
 
+    class BrowseTimeoutTransport(httpx.BaseTransport):
+        """只有列目录的请求超时: 进主窗口前还得拿 vod token, 这类启动必需的请求照常应答。"""
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            params = request.url.params
+            if request.url.path.startswith("/vod/") and params.get("ac") == "gui" and "t" in params:
+                raise httpx.ReadTimeout("timed out")
+            return httpx.Response(200, json={"token": "vod-123"})
+
     class TimeoutApiClient(ApiClient):
         def __init__(self, base_url: str, token: str = "", vod_token: str = "") -> None:
             super().__init__(
                 base_url,
                 token=token,
                 vod_token=vod_token,
-                transport=RaisingTransport(httpx.ReadTimeout("timed out")),
+                transport=BrowseTimeoutTransport(),
             )
 
     coordinator = AppCoordinator(FakeRepo())
@@ -10435,8 +10573,9 @@ def test_app_coordinator_logout_clears_tokens_and_shows_login(monkeypatch) -> No
             for callback in list(self._callbacks):
                 callback()
 
-    class FakeMainWindow:
+    class FakeMainWindow(FakeMainWindowBase):
         def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
             self.kwargs = kwargs
             self.logout_requested = SignalStub()
             self.closed = False
@@ -10798,7 +10937,7 @@ def test_main_window_ctrl_p_restores_last_player_when_missing(qtbot, monkeypatch
     qtbot.waitUntil(lambda: window.player_window is not None and len(window.player_window.opened) == 1, timeout=1000)
 
     assert window.player_window.opened[0][1] is True
-    assert window.player_window.opened[0][0]["vod"].vod_name == "Restored Movie"
+    assert window.player_window.opened[0][0].vod.vod_name == "Restored Movie"
 
 
 def test_main_window_show_or_restore_player_uses_latest_async_restore_result(qtbot, monkeypatch) -> None:
@@ -10845,7 +10984,7 @@ def test_main_window_show_or_restore_player_uses_latest_async_restore_result(qtb
 
     assert len(window.player_window.opened) == 1
     assert window.player_window.opened[0][1] is True
-    assert window.player_window.opened[0][0]["vod"].vod_name == "Second Restore"
+    assert window.player_window.opened[0][0].vod.vod_name == "Second Restore"
 
 
 def test_main_window_show_or_restore_player_loads_folder_restore_off_main_thread(qtbot, monkeypatch) -> None:
@@ -10899,12 +11038,12 @@ def test_main_window_show_or_restore_player_loads_folder_restore_off_main_thread
 
     assert controller.request_calls == ["target-vod"]
     assert window.player_window.opened[0][1] is True
-    assert window.player_window.opened[0][0]["vod"].vod_name == "Episode 1"
+    assert window.player_window.opened[0][0].vod.vod_name == "Episode 1"
 
 
 def test_main_window_restore_last_player_opens_paused_from_config(qtbot, monkeypatch) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             return OpenPlayerRequest(
                 vod=VodItem(vod_id=vod_id, vod_name="Movie"),
                 playlist=[PlayItem(title="Episode 1", url="1.m3u8")],
@@ -11019,7 +11158,7 @@ def test_main_window_restore_last_player_rebuilds_folder_request_with_detail_res
         main_window_module_local.PlayerWindow = original
 
     assert restored is window.player_window
-    assert window.player_window.opened_session["detail_resolver"] is not None
+    assert window.player_window.opened_session.detail_resolver is not None
 
 
 def test_main_window_restore_last_player_searches_later_folder_pages(qtbot) -> None:
@@ -11097,7 +11236,7 @@ def test_main_window_restore_last_player_searches_later_folder_pages(qtbot) -> N
 
 def test_main_window_restore_last_player_routes_emby_detail_to_emby_controller(qtbot, monkeypatch) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
     class RecordingPlayerWindow:
@@ -11138,7 +11277,7 @@ def test_main_window_restore_last_player_routes_emby_detail_to_emby_controller(q
     restored = window.restore_last_player()
 
     assert restored is window.player_window
-    assert window.player_window.opened[0][0]["vod"].vod_name == "Emby Movie"
+    assert window.player_window.opened[0][0].vod.vod_name == "Emby Movie"
     assert window.player_window.opened[0][1] is True
 
 
@@ -11147,7 +11286,7 @@ def test_main_window_restore_last_player_routes_telegram_detail_with_playback_hi
     monkeypatch,
 ) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
     class RecordingPlayerWindow:
@@ -11214,10 +11353,10 @@ def test_main_window_restore_last_player_routes_telegram_detail_with_playback_hi
 
     assert restored is window.player_window
     session = window.player_window.opened[0][0]
-    assert session["vod"].vod_name == "电报影视剧"
-    assert session["use_local_history"] is False
-    assert session["playback_history_loader"] is not None
-    assert session["playback_history_loader"]().position == 45000
+    assert session.vod.vod_name == "电报影视剧"
+    assert session.use_local_history is False
+    assert session.playback_history_loader is not None
+    assert session.playback_history_loader().position == 45000
     assert window.player_window.opened[0][1] is True
 
 
@@ -11226,7 +11365,7 @@ def test_main_window_restore_last_player_routes_telegram_channel_detail_to_chann
     monkeypatch,
 ) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
     class RecordingPlayerWindow:
@@ -11268,14 +11407,14 @@ def test_main_window_restore_last_player_routes_telegram_channel_detail_to_chann
 
     assert restored is window.player_window
     assert controller.build_calls == ["tg-channel-vod-1"]
-    assert window.player_window.opened[0][0]["vod"].vod_name == "Telegram Channel Movie"
-    assert window.player_window.opened[0][0]["source_kind"] == "telegram_channel"
+    assert window.player_window.opened[0][0].vod.vod_name == "Telegram Channel Movie"
+    assert window.player_window.opened[0][0].source_kind == "telegram_channel"
     assert window.player_window.opened[0][1] is True
 
 
 def test_main_window_restore_last_player_routes_jellyfin_detail_to_jellyfin_controller(qtbot, monkeypatch) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
     class RecordingPlayerWindow:
@@ -11316,7 +11455,7 @@ def test_main_window_restore_last_player_routes_jellyfin_detail_to_jellyfin_cont
     restored = window.restore_last_player()
 
     assert restored is window.player_window
-    assert window.player_window.opened[0][0]["vod"].vod_name == "Jellyfin Movie"
+    assert window.player_window.opened[0][0].vod.vod_name == "Jellyfin Movie"
     assert window.player_window.opened[0][1] is True
 
 
@@ -11325,7 +11464,7 @@ def test_main_window_restore_last_player_routes_plugin_detail_to_plugin_controll
     monkeypatch,
 ) -> None:
     class RestoreBrowseController:
-        def build_request_from_detail(self, vod_id: str):
+        def build_request_from_detail(self, vod_id: str, source_key: str = "csp_AList"):
             raise AssertionError(f"browse restore should not be used for {vod_id}")
 
     class RecordingPlayerWindow:
@@ -11400,10 +11539,10 @@ def test_main_window_restore_last_player_routes_plugin_detail_to_plugin_controll
 
     assert restored is window.player_window
     session = window.player_window.opened[0][0]
-    assert session["vod"].vod_name == "插件电影"
-    assert session["use_local_history"] is False
-    assert session["playback_history_loader"] is not None
-    assert session["playback_history_loader"]().position == 45000
+    assert session.vod.vod_name == "插件电影"
+    assert session.use_local_history is False
+    assert session.playback_history_loader is not None
+    assert session.playback_history_loader().position == 45000
     assert window.player_window.opened[0][1] is True
 
 

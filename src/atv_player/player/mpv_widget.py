@@ -135,6 +135,8 @@ _RUNTIME_OBSERVED_PROPERTIES = (
     "audio-pts",
     "frame-drop-count",
     "cache-buffering-state",
+    # 直播看门狗靠它判断"卡在缓冲上"(播放窗口只读缓存)
+    "paused-for-cache",
     "video-bitrate",
     "audio-bitrate",
     "audio-codec",
@@ -423,6 +425,11 @@ class MpvWidget(QWidget):
         self._player_init_signals.failed.connect(self._handle_player_initialization_failed)
         self._video_picture_state = "idle"
         self._video_out_params: dict[str, object] = {}
+        # force-window 下 mpv 一有 VO(核心一创建)就按窗口大小的假图配置好, 媒体还没加载
+        # video-out-params 就非空: 参数非空不等于出画, 要等当前这次加载的 file-loaded
+        # 之后才算。在 mpv 事件线程上读写(与 file-loaded、video-out-params 回调同一线程,
+        # 先后有序)。
+        self._file_loaded_for_current_load = False
         self._telemetry: dict[str, object] = {}
         self._telemetry_handlers: list[object] = []
         # 播放期间持续变化的运行时属性,由 observe_property 在 mpv 事件线程回写,
@@ -897,6 +904,9 @@ class MpvWidget(QWidget):
             eof_reason = getattr(type(event_data), "EOF", 0)
             error_reason = getattr(type(event_data), "ERROR", 4)
             error_text = self._format_mpv_error(getattr(event_data, "error", ""))
+            # 这个文件播完了/被卸掉: 随后 VO 回到 force-window 的假图, video-out-params
+            # 又会变非空, 那不是画面(不然会把刚报出来的失败提示盖回"播放中")
+            self._file_loaded_for_current_load = False
 
             def emit_event() -> None:
                 self._audio_starvation_timer.stop()
@@ -916,6 +926,9 @@ class MpvWidget(QWidget):
 
         @event_callback("file-loaded")
         def handle_file_loaded(*_args) -> None:
+            # 先置位再派发: 出画的 video-out-params 推送排在这个事件之后、
+            # 同在 mpv 事件线程上回调
+            self._file_loaded_for_current_load = True
             self._telemetry.clear()
             self._post_to_widget_thread(self.file_loaded.emit)
             self._post_to_widget_thread(self._retry_pending_external_audio)
@@ -951,11 +964,16 @@ class MpvWidget(QWidget):
 
         def handle_video_out_params(_property_name, params) -> None:
             self._video_out_params = dict(params) if isinstance(params, dict) else {}
-            if params:
-                if self._audio_cover_active:
-                    self._set_video_picture_state("audio-cover")
-                    return
-                self._set_video_picture_state("visible")
+            if not params:
+                return
+            # 加载前/换台卸掉上一个视频时, VO 回到 force-window 的假图:
+            # 现在还没有画面可看
+            if not self._file_loaded_for_current_load:
+                return
+            if self._audio_cover_active:
+                self._set_video_picture_state("audio-cover")
+                return
+            self._set_video_picture_state("visible")
 
         observe_property("video-out-params", handle_video_out_params)
         self._video_out_params_handler = handle_video_out_params
@@ -1367,6 +1385,8 @@ class MpvWidget(QWidget):
         load_started_at = time.monotonic()
         self._set_video_picture_state("loading")
         self._video_out_params = {}
+        # 新的一次加载: 上一个文件的 file-loaded 不再作数, 出画重新等这次加载
+        self._file_loaded_for_current_load = False
         self._audio_cover_active = False
         self._audio_cover_mode = bool(poster_image_path)
         self._playback_finished_emitted = False

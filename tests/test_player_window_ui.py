@@ -17611,6 +17611,9 @@ def test_player_window_auto_loads_configured_zh_cn_when_ytdlp_returns_zh_hans(qt
 
     window.open_session(session)
 
+    # 字幕文件在后台线程下载, 下完才挂到播放器、选中并同步下拉框
+    qtbot.waitUntil(lambda: bool(window.video.subtitle_apply_calls))
+
     assert window.video.loaded_external_subtitles == [(window.video.loaded_external_subtitles[0][0], False)]
     assert window.video.subtitle_apply_calls == [("track", 91)]
     assert window.subtitle_combo.currentText() == "简体中文 [yt-dlp]"
@@ -24302,7 +24305,8 @@ def test_player_window_async_episode_title_enhancer_preserves_existing_play_item
 
     window.open_session(session)
 
-    qtbot.waitUntil(lambda: window.playlist.item(0).text() == "第11集 真相逼近", timeout=1000)
+    # 改写后的标题后面保留原文件名里的大小标注
+    qtbot.waitUntil(lambda: window.playlist.item(0).text() == "第11集 真相逼近 (1.21 GB)", timeout=1000)
     assert session.playlist[0] is original_item
     assert session.playlist[0].danmaku_pending is True
     assert session.playlist[0].episode_display_title == "第11集 真相逼近"
@@ -24460,7 +24464,7 @@ def test_player_window_async_route_replacement_delays_episode_title_enhancement_
     ready.set()
 
     qtbot.waitUntil(lambda: window.playlist.count() == 2, timeout=1000)
-    qtbot.waitUntil(lambda: window.playlist.item(0).text() == "第1集 超能路人甲", timeout=1000)
+    qtbot.waitUntil(lambda: window.playlist.item(0).text() == "第1集 超能路人甲 (2.49 GB)", timeout=1000)
 
     assert enhancement_inputs == [["01(2.49 GB)", "02(2.51 GB)"]]
 

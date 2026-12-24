@@ -623,6 +623,12 @@ def strip_season_suffix(name: str) -> str:
         value = stripped
 
 
+_VARIETY_DATE_ISSUE_PATTERN = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}[\s._/-]?(?:0[1-9]|1[0-2])[\s._/-]?(?:0[1-9]|[12]\d|3[01])\s*期",
+    re.IGNORECASE,
+)
+
+
 def _extract_variety_date_key(name: str) -> str | None:
     value = normalize_name(name)
     match = re.search(
@@ -701,7 +707,9 @@ def extract_variety_episode_label(title: str) -> str:
     part = extract_variety_part(title)
     segments: list[str] = []
     if date_key is not None:
-        segments.append(date_key)
+        # 「20250104期」的日期自己就是期号, 期号带上「期」; 没写「期」的裸日期不带
+        date_is_issue = issue is None and _VARIETY_DATE_ISSUE_PATTERN.search(_match_text(title)) is not None
+        segments.append(f"{date_key}期" if date_is_issue else date_key)
     if issue is not None:
         segments.append(f"第{issue}期")
     label = " ".join(segments)
@@ -757,6 +765,9 @@ def has_variety_issue_marker(name: str) -> bool:
     if re.search(r"第\s*[0-9零一二两三四五六七八九十百]+\s*期", value, re.IGNORECASE) is not None:
         return True
     if re.search(r"(?<!\d)0*[0-9]{1,4}\s*期", value, re.IGNORECASE) is not None:
+        return True
+    # 「20250104期」「2025-01-04期」: 日期当期号, 位数超过上一条能吃的 4 位; 必须带「期」才算
+    if _VARIETY_DATE_ISSUE_PATTERN.search(value) is not None:
         return True
     lowered = value.casefold()
     return any(token in lowered for token in _VARIETY_HINT_TOKENS)

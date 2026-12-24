@@ -9039,9 +9039,11 @@ def test_advanced_settings_dialog_adds_cache_management_tab_and_summary(
     assert labels == [
         "插件缓存",
         "海报缓存",
+        "漫画页缓存",
         "元数据缓存",
         "弹幕缓存",
         "播放缓存",
+        "媒体缓存",
         "其他缓存",
     ]
 

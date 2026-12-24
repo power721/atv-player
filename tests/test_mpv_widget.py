@@ -926,40 +926,158 @@ def test_mpv_widget_reregisters_player_events_after_recreating_during_load_failu
     assert audio_changes["count"] == 1
 
 
+class _PictureStatePlayer:
+    """记下 end-file/file-loaded 回调和画面观察者的假播放器。"""
+
+    def __init__(self) -> None:
+        self.pause = False
+        self._track_list_observer = None
+        self._video_out_observer = None
+        self._file_loaded_callback = None
+        self._end_file_callback = None
+
+    def event_callback(self, *event_types):
+        def register(callback):
+            if event_types == ("file-loaded",):
+                self._file_loaded_callback = callback
+            elif event_types == ("end-file",):
+                self._end_file_callback = callback
+            return callback
+
+        return register
+
+    def observe_property(self, name: str, handler) -> None:
+        if name == "track-list":
+            self._track_list_observer = handler
+        elif name == "video-out-params":
+            self._video_out_observer = handler
+
+    def command(self, *_args, **_kwargs) -> None:
+        return None
+
+    def __setitem__(self, key: str, value: object) -> None:
+        return None
+
+    def __getitem__(self, key: str) -> None:
+        return None
+
+    def play(self, url: str) -> None:
+        return None
+
+    def file_loaded(self) -> None:
+        self._file_loaded_callback()
+
+    def end_file_error(self, error: int) -> None:
+        data = types.SimpleNamespace(reason=4, error=error)
+        self._end_file_callback(types.SimpleNamespace(data=data))
+
+    def end_file_eof(self) -> None:
+        data = types.SimpleNamespace(reason=0, error=0)
+        self._end_file_callback(types.SimpleNamespace(data=data))
+
+    def video_params(self, params: object) -> None:
+        self._video_out_observer("video-out-params", params)
+
+    def track_list(self, tracks: object) -> None:
+        self._track_list_observer("track-list", tracks)
+
+
+# force-window 的假图: mpv 核心一创建(或卸掉上一个视频时)VO 就按窗口大小配好,
+# 媒体还没加载
+_FORCE_WINDOW_DUMMY_PARAMS = {"pixelformat": "rgba", "w": 960, "h": 540}
+
+
 def test_mpv_widget_emits_loading_and_visible_picture_states(qtbot) -> None:
     widget = MpvWidget()
     qtbot.addWidget(widget)
 
-    class FakePlayer:
-        def __init__(self) -> None:
-            self.pause = False
-            self._track_list_observer = None
-            self._video_out_observer = None
-
-        def event_callback(self, *event_types):
-            def register(callback):
-                return callback
-
-            return register
-
-        def observe_property(self, name: str, handler) -> None:
-            if name == "track-list":
-                self._track_list_observer = handler
-            elif name == "video-out-params":
-                self._video_out_observer = handler
-
-        def play(self, url: str) -> None:
-            return None
-
-    widget._player = FakePlayer()
+    widget._player = _PictureStatePlayer()
     widget._register_player_events()
     states: list[str] = []
     widget.video_picture_state_changed.connect(states.append)
 
     widget.load("http://m/1.m3u8")
-    widget._player._video_out_observer("video-out-params", {"w": 1920, "h": 1080})
+    widget._player.file_loaded()
+    widget._player.video_params({"w": 1920, "h": 1080})
 
     assert states == ["loading", "visible"]
+
+
+def test_mpv_widget_does_not_treat_force_window_dummy_params_as_visible(qtbot) -> None:
+    widget = MpvWidget()
+    qtbot.addWidget(widget)
+
+    widget._player = _PictureStatePlayer()
+    widget._register_player_events()
+    states: list[str] = []
+    widget.video_picture_state_changed.connect(states.append)
+
+    # 媒体还没加载, video-out-params 已经非空: 不算出画
+    # (否则起播失败会被当成"出画后断流", 播放窗口就不再自动换线路/换源)
+    widget.load("http://m/1.m3u8")
+    widget._player.video_params(_FORCE_WINDOW_DUMMY_PARAMS)
+    assert states == ["loading"]
+
+    # 加载成功后视频真正配上 VO 才算出画
+    widget._player.file_loaded()
+    widget._player.video_params({"pixelformat": "yuv420p", "w": 1920, "h": 1080})
+    assert states == ["loading", "visible"]
+
+
+def test_mpv_widget_reload_waits_for_the_new_file_before_visible_again(qtbot) -> None:
+    widget = MpvWidget()
+    qtbot.addWidget(widget)
+
+    widget._player = _PictureStatePlayer()
+    widget._register_player_events()
+    states: list[str] = []
+    widget.video_picture_state_changed.connect(states.append)
+
+    widget.load("http://m/1.m3u8")
+    widget._player.file_loaded()
+    widget._player.video_params({"w": 1920, "h": 1080})
+    assert states == ["loading", "visible"]
+
+    # 换台: 上一个视频卸掉时 VO 回到假图, 新文件还没加载, 不算新条目出画
+    widget.load("http://m/2.m3u8")
+    widget._player.video_params(_FORCE_WINDOW_DUMMY_PARAMS)
+    assert states == ["loading", "visible", "loading"]
+
+    widget._player.video_params({"w": 1280, "h": 720})
+    assert states == ["loading", "visible", "loading"]
+
+    widget._player.file_loaded()
+    widget._player.video_params({"w": 1280, "h": 720})
+    assert states == ["loading", "visible", "loading", "visible"]
+
+
+def test_mpv_widget_ignores_dummy_params_after_playback_ends(qtbot) -> None:
+    widget = MpvWidget()
+    qtbot.addWidget(widget)
+
+    widget._player = _PictureStatePlayer()
+    widget._register_player_events()
+    states: list[str] = []
+    widget.video_picture_state_changed.connect(states.append)
+
+    widget.load("http://m/1.m3u8")
+    widget._player.file_loaded()
+    widget._player.video_params({"w": 1920, "h": 1080})
+    assert states == ["loading", "visible"]
+
+    # 播完了(直播流断了多半是这种): 文件一卸掉轨道清空、VO 回到 force-window 的假图,
+    # video-out-params 又变非空——那不是画面, 不然会把刚报出来的失败提示盖回"播放中"
+    widget._player.end_file_eof()
+    widget._player.video_params({})
+    widget._player.track_list([])
+    widget._player.video_params(_FORCE_WINDOW_DUMMY_PARAMS)
+    assert states == ["loading", "visible", "unavailable"]
+
+    # 重新加载: 新文件加载成功才重新出画
+    widget.load("http://m/2.m3u8")
+    widget._player.file_loaded()
+    widget._player.video_params({"w": 1280, "h": 720})
+    assert states == ["loading", "visible", "unavailable", "loading", "visible"]
 
 
 def test_mpv_widget_emits_unavailable_picture_state_when_track_list_has_no_video(qtbot) -> None:

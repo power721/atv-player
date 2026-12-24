@@ -94,6 +94,106 @@ class _InitialContentSignals(QObject):
     dandan_test_finished = Signal(object)
 
 
+def _emit_initial_content_signal(signal, *args) -> None:
+    try:
+        signal.emit(*args)
+    except RuntimeError:
+        return
+
+
+# 下面的后台函数跑在 threading.Thread 里, 第一个参数是 _InitialContentSignals 而不是对话框:
+# 对话框见 AdvancedSettingsDialog._start_background_thread 的说明。
+def _load_initial_content_in_background(signals: _InitialContentSignals, app_log_service, log_filter) -> None:
+    try:
+        cache_summary = cache_management.build_cache_summary()
+    except OSError as exc:
+        _emit_initial_content_signal(signals.cache_failed, str(exc))
+    else:
+        _emit_initial_content_signal(signals.cache_loaded, cache_summary)
+
+    if app_log_service is None:
+        _emit_initial_content_signal(signals.logs_failed, "日志服务不可用")
+        return
+    try:
+        records = app_log_service.load_records(limit=2000, log_filter=log_filter)
+    except Exception as exc:
+        _emit_initial_content_signal(signals.logs_failed, f"日志读取失败: {exc}")
+        return
+    _emit_initial_content_signal(signals.logs_loaded, records)
+
+
+def _test_dandan_server_in_background(signals: _InitialContentSignals, base_url: str) -> None:
+    ok, message = probe_dandan_server(get=httpx.get, base_url=base_url)
+    _emit_initial_content_signal(signals.dandan_test_finished, (ok, message))
+
+
+def _test_tmdb_endpoints_in_background(signals: _InitialContentSignals, api_key: str) -> None:
+    results: list[dict[str, object]] = []
+    for label, value, speed_base_url in _TMDB_ENDPOINT_OPTIONS:
+        if value == WORKER_POOL_VALUE:
+            worker_results = [
+                _probe_tmdb_endpoint(api_key, host, label=label, value=value)
+                for host in BUILTIN_WORKER_POOL
+            ]
+            ok_results = [result for result in worker_results if result["status"] == "OK"]
+            if ok_results:
+                results.append(
+                    {
+                        "label": label,
+                        "value": value,
+                        "elapsed_ms": min(int(result["elapsed_ms"]) for result in ok_results),
+                        "status": f"{len(ok_results)}/{len(worker_results)} 可用",
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "label": label,
+                        "value": value,
+                        "elapsed_ms": 0,
+                        "status": "全部失败",
+                    }
+                )
+            continue
+        results.append(
+            _probe_tmdb_endpoint(api_key, speed_base_url, label=label, value=value)
+        )
+    _emit_initial_content_signal(signals.tmdb_speed_test_finished, results)
+
+
+def _probe_tmdb_endpoint(
+    api_key: str,
+    speed_base_url: str,
+    *,
+    label: str,
+    value: str,
+) -> dict[str, object]:
+    started_at = time.perf_counter()
+    status_text = ""
+    elapsed_ms = 0
+    try:
+        params = {"language": "zh-CN"}
+        if api_key:
+            params["api_key"] = api_key
+        response = httpx.get(
+            f"{speed_base_url.rstrip('/')}/3/configuration",
+            params=params,
+            headers=tmdb_auth_headers(api_key),
+            timeout=5.0,
+        )
+        elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+        status_text = "OK" if response.status_code < 500 else str(response.status_code)
+    except Exception as exc:
+        elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
+        status_text = f"失败: {exc.__class__.__name__}"
+    return {
+        "label": label,
+        "value": value,
+        "elapsed_ms": elapsed_ms,
+        "status": status_text,
+    }
+
+
 class AdvancedSettingsDialog(ThemedDialogBase):
     def __init__(
         self,
@@ -792,35 +892,20 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.cache_root_label.setText("缓存统计加载中...")
         self.log_console.set_status_message("日志加载中...")
         log_filter = self.log_console.current_filter()
+        self._start_background_thread(
+            _load_initial_content_in_background, self._app_log_service, log_filter
+        )
+
+    def _start_background_thread(self, worker: Callable[..., None], *args) -> None:
+        # 后台线程不能拿绑定方法当 target: 那会强引用对话框, 线程结束时在自己的线程里放掉
+        # 最后一个引用, 没有 parent 的对话框就会连同整棵控件树销毁在非 GUI 线程(控件的
+        # 定时器注销不掉, 留下悬空定时器)。只传挂在对话框下的信号对象和普通数据: 信号
+        # 对象跟着对话框在 GUI 线程里销毁, 工作线程持有它是安全的。
         threading.Thread(
-            target=self._load_initial_content_in_background,
-            args=(log_filter,),
+            target=worker,
+            args=(self._initial_content_signals, *args),
             daemon=True,
         ).start()
-
-    def _load_initial_content_in_background(self, log_filter) -> None:
-        try:
-            cache_summary = cache_management.build_cache_summary()
-        except OSError as exc:
-            self._emit_initial_content_signal(self._initial_content_signals.cache_failed, str(exc))
-        else:
-            self._emit_initial_content_signal(self._initial_content_signals.cache_loaded, cache_summary)
-
-        if self._app_log_service is None:
-            self._emit_initial_content_signal(self._initial_content_signals.logs_failed, "日志服务不可用")
-            return
-        try:
-            records = self._app_log_service.load_records(limit=2000, log_filter=log_filter)
-        except Exception as exc:
-            self._emit_initial_content_signal(self._initial_content_signals.logs_failed, f"日志读取失败: {exc}")
-            return
-        self._emit_initial_content_signal(self._initial_content_signals.logs_loaded, records)
-
-    def _emit_initial_content_signal(self, signal, *args) -> None:
-        try:
-            signal.emit(*args)
-        except RuntimeError:
-            return
 
     def _apply_theme(self) -> None:
         tokens = current_tokens()
@@ -1071,11 +1156,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.tmdb_speed_test_button.setEnabled(False)
         self.tmdb_speed_test_button.setText("测速中...")
         api_key = self.tmdb_api_key_edit.text().strip()
-        threading.Thread(
-            target=self._test_tmdb_endpoints_in_background,
-            args=(api_key,),
-            daemon=True,
-        ).start()
+        self._start_background_thread(_test_tmdb_endpoints_in_background, api_key)
 
     def _test_dandan_server(self) -> None:
         if self._dandan_test_running:
@@ -1088,17 +1169,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.dandan_test_button.setEnabled(False)
         self.dandan_test_button.setText("测试中...")
         self.dandan_test_status_label.setText("")
-        threading.Thread(
-            target=self._test_dandan_server_in_background,
-            args=(base_url,),
-            daemon=True,
-        ).start()
-
-    def _test_dandan_server_in_background(self, base_url: str) -> None:
-        ok, message = probe_dandan_server(get=httpx.get, base_url=base_url)
-        self._emit_initial_content_signal(
-            self._initial_content_signals.dandan_test_finished, (ok, message)
-        )
+        self._start_background_thread(_test_dandan_server_in_background, base_url)
 
     def _apply_dandan_test_result(self, result: tuple[bool, str]) -> None:
         ok, message = result
@@ -1106,72 +1177,6 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.dandan_test_button.setEnabled(True)
         self.dandan_test_button.setText("测试连接")
         self.dandan_test_status_label.setText(("✅ " if ok else "❌ ") + message)
-
-    def _test_tmdb_endpoints_in_background(self, api_key: str) -> None:
-        results: list[dict[str, object]] = []
-        for label, value, speed_base_url in _TMDB_ENDPOINT_OPTIONS:
-            if value == WORKER_POOL_VALUE:
-                worker_results = [
-                    self._probe_tmdb_endpoint(api_key, host, label=label, value=value)
-                    for host in BUILTIN_WORKER_POOL
-                ]
-                ok_results = [result for result in worker_results if result["status"] == "OK"]
-                if ok_results:
-                    results.append(
-                        {
-                            "label": label,
-                            "value": value,
-                            "elapsed_ms": min(int(result["elapsed_ms"]) for result in ok_results),
-                            "status": f"{len(ok_results)}/{len(worker_results)} 可用",
-                        }
-                    )
-                else:
-                    results.append(
-                        {
-                            "label": label,
-                            "value": value,
-                            "elapsed_ms": 0,
-                            "status": "全部失败",
-                        }
-                    )
-                continue
-            results.append(
-                self._probe_tmdb_endpoint(api_key, speed_base_url, label=label, value=value)
-            )
-        self._emit_initial_content_signal(self._initial_content_signals.tmdb_speed_test_finished, results)
-
-    @staticmethod
-    def _probe_tmdb_endpoint(
-        api_key: str,
-        speed_base_url: str,
-        *,
-        label: str,
-        value: str,
-    ) -> dict[str, object]:
-        started_at = time.perf_counter()
-        status_text = ""
-        elapsed_ms = 0
-        try:
-            params = {"language": "zh-CN"}
-            if api_key:
-                params["api_key"] = api_key
-            response = httpx.get(
-                f"{speed_base_url.rstrip('/')}/3/configuration",
-                params=params,
-                headers=tmdb_auth_headers(api_key),
-                timeout=5.0,
-            )
-            elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
-            status_text = "OK" if response.status_code < 500 else str(response.status_code)
-        except Exception as exc:
-            elapsed_ms = max(0, round((time.perf_counter() - started_at) * 1000))
-            status_text = f"失败: {exc.__class__.__name__}"
-        return {
-            "label": label,
-            "value": value,
-            "elapsed_ms": elapsed_ms,
-            "status": status_text,
-        }
 
     def _apply_tmdb_speed_results(self, results: list[dict[str, object]]) -> None:
         self._tmdb_speed_test_running = False

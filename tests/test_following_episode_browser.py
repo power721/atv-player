@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontMetrics, QImage
@@ -268,11 +268,14 @@ def test_episode_list_model_exposes_upcoming_status_for_same_day_next_episode() 
 
 
 def test_episode_list_model_falls_back_to_nearest_future_air_date_when_next_episode_missing() -> None:
+    # 播出日期必须相对今天算: 写死的日期过了那一天就全变成"已播出", 兜底也就无从触发
+    upcoming_date = (date.today() + timedelta(days=2)).isoformat()
+    later_date = (date.today() + timedelta(days=9)).isoformat()
     model = EpisodeListModel()
     model.set_episodes(
         [
-            FollowingEpisode(episode_number=24, season_number=1, title="第 24 集", air_date="2026-05-31"),
-            FollowingEpisode(episode_number=25, season_number=1, title="第 25 集", air_date="2026-06-07"),
+            FollowingEpisode(episode_number=24, season_number=1, title="第 24 集", air_date=upcoming_date),
+            FollowingEpisode(episode_number=25, season_number=1, title="第 25 集", air_date=later_date),
         ],
         current_episode=23,
         current_season_number=1,

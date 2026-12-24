@@ -1,3 +1,4 @@
+from atv_player.metadata.matching import is_confident_match
 from atv_player.metadata.models import MetadataQuery
 from atv_player.metadata.providers.sohu import SohuMetadataProvider
 
@@ -104,6 +105,8 @@ def test_sohu_provider_keeps_exclusive_only_as_supplemental_match() -> None:
     matches = provider.search(MetadataQuery(title="如果可以这样爱", year="2019", category_name="电视剧"))
 
     assert len(matches) == 1
-    assert matches[0].score > 0.8
+    # 候选标题比查询多了"（DVD版）", 按"疑似衍生作品"规则只给 0.35 基础分,
+    # 靠年份/分类/地区旁证过置信线; 不再是早年的 >0.8。
+    assert is_confident_match(matches[0].score) is True
     assert matches[0].raw["sohu_badges"] == ["独家"]
     assert matches[0].raw["sohu_preferred_over_tmdb"] is False

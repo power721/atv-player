@@ -206,7 +206,8 @@ def test_sohu_search_keeps_variety_issue_candidates() -> None:
     items = provider.search("哈哈哈哈哈第六季", original_name="哈哈哈哈哈第六季 20260411期 第2期上")
 
     assert [item.name for item in items] == ["哈哈哈哈哈第6季 20260411期 第2期上"]
-    assert items[0].resolve_context["variety_year"] == "20260411"
+    # 期号键带上「上/下」, 同一天的两半才不会并成一个键
+    assert items[0].resolve_context["variety_year"] == "20260411上"
 
 
 def test_sohu_search_uses_page_url_when_playlist_lacks_url_html5() -> None:

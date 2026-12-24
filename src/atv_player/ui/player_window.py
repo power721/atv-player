@@ -1136,6 +1136,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     _RELATED_OVERLAY_MAX_CARDS = 24
     _RELATED_OVERLAY_MAX_COLUMNS = 8
     _RELATED_OVERLAY_CARD_SPACING = 16
+    # 直播看门狗: 出画后一直卡在缓冲这么久算这条线路挂了; 起播这么久还没有画面也换
+    # (有的源播放列表给得出、分片永远不来, mpv 不报错也不结束; 真实的慢线路十几秒才出画,
+    # 阈值得留够余量)。一条线路稳稳播够 _LIVE_STABLE_SECONDS, 之前记下的失败线路才作废
+    # (刚出画就断的线路不被来回切)。
+    _LIVE_STALL_SECONDS = 10.0
+    _LIVE_START_TIMEOUT_SECONDS = 30.0
+    _LIVE_STABLE_SECONDS = 30.0
+    _LIVE_WATCHDOG_TICK_MS = 1000
 
     def __init__(
         self,
@@ -1352,6 +1360,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._auto_switched_failure_sources: set[tuple[int, int]] = set()
         # 这一轮起播里播不了的电视频道线路: (频道 vod_id, 线路下标), 自动换线路时每条只试一次
         self._failed_live_lines: set[tuple[str, int]] = set()
+        # 直播看门狗的时间锚点(time.monotonic): 这次加载何时开始、
+        # 缓冲从何时卡起、出画后稳了多久
+        self._live_load_started_at: float | None = None
+        self._live_buffering_since: float | None = None
+        self._live_stable_since: float | None = None
         self._ytdlp_full_resolve_recovery_item: PlayItem | None = None
         self._danmaku_track_id: int | None = None
         self._danmaku_temp_path: Path | None = None
@@ -1837,6 +1850,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._live_epg_refresh_timer = QTimer(self)
         self._live_epg_refresh_timer.setSingleShot(True)
         self._live_epg_refresh_timer.timeout.connect(self._refresh_live_epg)
+        # 直播看门狗: 每秒看一眼 卡在缓冲/起播太久/是否已经稳稳播起来
+        self._live_watchdog_timer = QTimer(self)
+        self._live_watchdog_timer.setInterval(self._LIVE_WATCHDOG_TICK_MS)
+        self._live_watchdog_timer.timeout.connect(self._check_live_stream_health)
         self._slider_dragging = False
 
         self.sidebar_actions_widget = QWidget()
@@ -4424,13 +4441,17 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return sum(len(group.sources) for group in self._session_source_groups()) > 1
 
     def _show_failed_startup_state(self, message: str) -> None:
+        # 已经报失败了, 看门狗不用再按"起播超时"催它
+        self._live_load_started_at = None
         self._record_pending_play_failure(error=message)
         self._set_startup_state(
             self._startup_coordinator.failed(
                 message=message,
                 parse_required=self._current_item_requires_parse(),
-                # 多线路的频道换的是同一频道的下一条线路, 单源的电视会话也有得换
-                has_multiple_sources=self._has_multiple_playback_sources() or self._current_item_has_live_lines(),
+                    # 多线路的频道换的是同一频道的下一条线路, 单源的电视会话也有得换
+                    has_multiple_sources=self._has_multiple_playback_sources()
+                    or self._current_item_has_live_lines()
+                    or self._single_channel_lines_playlist() is not None,
             )
         )
 
@@ -4484,7 +4505,33 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if key and store is not None:
             store.record_play(key, PLAY_OUTCOME_SUCCESS)
 
-    def _next_source_after_failure(self) -> tuple[int, int] | None:
+    @staticmethod
+    def _tv_source_channel_index(
+        playlist: list[PlayItem], channel_name: str
+    ) -> int | None:
+        """直播源的频道表里同名频道的下标; 没有返回 None。"""
+        for index, item in enumerate(playlist):
+            name = str(getattr(item, "live_channel_name", "") or "").strip()
+            if name == channel_name:
+                return index
+        return None
+
+    def _current_tv_channel_name(self) -> str:
+        """电视会话正在播的频道的名字; 不是电视会话返回空串。"""
+        if not self._is_tv_mode_session():
+            return ""
+        item = self._current_play_item()
+        if item is None:
+            return ""
+        return str(getattr(item, "live_channel_name", "") or "").strip()
+
+    def _next_source_after_failure(
+        self, channel_name: str = ""
+    ) -> tuple[int, int] | None:
+        """失败后下一个可以换的线路组。
+
+        channel_name 非空时只要含有这个同名频道的(电视换源用)。
+        """
         if self.session is None:
             return None
         source_groups = self._session_source_groups()
@@ -4494,9 +4541,13 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         current_key = (session.source_group_index, session.source_index)
         candidates: list[tuple[int, int]] = []
         for group_index, group in enumerate(source_groups):
-            for source_index in range(len(group.sources)):
+            for source_index, source in enumerate(group.sources):
                 candidate = (group_index, source_index)
                 if candidate == current_key or candidate in self._auto_switched_failure_sources:
+                    continue
+                if channel_name and self._tv_source_channel_index(
+                    source.playlist, channel_name
+                ) is None:
                     continue
                 candidates.append(candidate)
         if not candidates:
@@ -4520,27 +4571,50 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _should_auto_switch_source_after_failure(self) -> bool:
         return bool(getattr(self.config, "playback_auto_switch_source_on_failure", False))
 
-    def _try_auto_switch_source_after_failure(self) -> bool:
+    def _try_auto_switch_source_after_failure(
+        self, *, after_picture: bool = False
+    ) -> bool:
         if self.session is None:
             return False
+        live_session = self._is_live_session()
+        # 直播出画之后断了也换线路; 点播出画后不换(只报失败), 同下面换源的门
         if (
-            self._startup_state.stage is not PlaybackStartupStage.PLAYING
+            (
+                live_session
+                or self._startup_state.stage is not PlaybackStartupStage.PLAYING
+            )
             and self._try_switch_live_channel_line_after_failure()
         ):
             return True
         if not self._should_auto_switch_source_after_failure():
             return False
-        if self._startup_state.stage is PlaybackStartupStage.PLAYING:
+        # after_picture: 电视频道出画后流断了、线路也试完了,
+        # 换源(别的源里的同名频道)照换
+        if (
+            self._startup_state.stage is PlaybackStartupStage.PLAYING
+            and not (live_session and after_picture)
+        ):
             return False
         current_key = self._current_source_attempt_key()
-        next_key = self._next_source_after_failure()
+        # 电视换源换的是别的直播源里的同名频道(那也是这个频道的线路);
+        # 别的源里没有同名频道就不换——不能落到别的源里同下标的频道上, 那是另一个台
+        channel_name = self._current_tv_channel_name()
+        next_key = self._next_source_after_failure(channel_name)
         if current_key is None or next_key is None:
             return False
         if current_key in self._auto_switched_failure_sources:
             return False
         self._auto_switched_failure_sources.add(current_key)
         self._append_log("播放失败，自动切换线路")
-        self._switch_active_source(*next_key, reset_auto_switch_state=False)
+        target_index = None
+        if channel_name:
+            group = self._session_source_groups()[next_key[0]]
+            target_index = self._tv_source_channel_index(
+                group.sources[next_key[1]].playlist, channel_name
+            )
+        self._switch_active_source(
+            *next_key, reset_auto_switch_state=False, target_index=target_index
+        )
         return True
 
     @staticmethod
@@ -4579,39 +4653,132 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         except Exception as exc:
             self._append_log(f"播放失败: {exc}")
 
-    def _try_switch_live_channel_line_after_failure(self) -> bool:
-        """多线路的电视频道起播失败: 换同一频道的下一条线路重播, 每条线路这一轮只试一次。
+    def _try_switch_live_channel_line_after_failure(
+        self, reason: str = "播放失败"
+    ) -> bool:
+        """直播起播失败或断流: 换同一频道的下一条线路重播, 每条线路这一轮只试一次。
 
-        同一频道的另一条线路不算换源(频道没换), 所以先于换源、也不受"播放失败自动切换线路"开关管;
-        这个频道的线路都试过了返回 False, 交给调用方换源或报失败。
+        同一频道的另一条线路不算换源(频道没换), 所以先于换源、也不受
+        "播放失败自动切换线路"开关管。点播只在没出画时才会走到这里; 直播出画之后
+        断了也换(上游挂掉时 mpv 多半不报错, 要么当播完了要么停在缓冲上,
+        不换就停在最后一帧上)。这个频道的线路都试过了返回 False,
+        交给调用方换源或报失败。
         """
         session = self.session
-        if session is None or not 0 <= self.current_index < len(session.playlist):
+        if session is None or not self._is_live_session():
+            return False
+        if not 0 <= self.current_index < len(session.playlist):
             return False
         item = session.playlist[self.current_index]
-        if len(item.live_lines) <= 1:
+        channel_key = str(item.vod_id or "")
+        if len(item.live_lines) > 1:
+            # 电视频道表: 线路挂在条目上, 原地换
+            self._failed_live_lines.add((channel_key, item.live_line_index))
+            next_line = self._next_untried_live_line_index(
+                channel_key, item.live_line_index, len(item.live_lines)
+            )
+            if next_line is None:
+                return False
+            current_line = item.live_line_index + 1
+            self._append_log(f"线路 {current_line} {reason}，切换线路 {next_line + 1}")
+            self._apply_live_channel_line(item, next_line)
+            try:
+                self._replay_current_item()
+            except Exception as exc:
+                self._show_failed_startup_state(f"播放失败: {exc}")
+                self._mark_playback_stopped()
+                self._append_log(f"播放失败: {exc}")
+            return True
+        # 单频道的直播会话(网络直播页点开的频道): 播放列表就是这个频道的各条线路,
+        # 下一条线路就是下一个条目
+        if len(session.playlist) <= 1 or not self._live_playlist_lists_channel_lines(
+            session
+        ):
             return False
-        self._failed_live_lines.add((str(item.vod_id or ""), item.live_line_index))
-        next_line = self._next_untried_live_channel_line(item)
-        if next_line is None:
+        self._failed_live_lines.add((channel_key, self.current_index))
+        next_index = self._next_untried_live_line_index(
+            channel_key, self.current_index, len(session.playlist)
+        )
+        if next_index is None:
             return False
-        self._append_log(f"线路 {item.live_line_index + 1} 播放失败，切换线路 {next_line + 1}")
-        self._apply_live_channel_line(item, next_line)
+        current_line = self.current_index + 1
+        self._append_log(f"线路 {current_line} {reason}，切换线路 {next_index + 1}")
         try:
-            self._replay_current_item()
+            self._play_item_at_index(next_index, preserve_live_line_failures=True)
         except Exception as exc:
             self._show_failed_startup_state(f"播放失败: {exc}")
             self._mark_playback_stopped()
             self._append_log(f"播放失败: {exc}")
         return True
 
-    def _next_untried_live_channel_line(self, item: PlayItem) -> int | None:
-        """当前线路往后数第一条这一轮还没试过的线路(绕回开头); 都试过了返回 None。"""
-        for step in range(1, len(item.live_lines)):
-            line_index = (item.live_line_index + step) % len(item.live_lines)
-            if (str(item.vod_id or ""), line_index) not in self._failed_live_lines:
-                return line_index
+    @staticmethod
+    def _live_playlist_lists_channel_lines(session: PlayerSession) -> bool:
+        """单频道的直播会话: 播放列表就是这一个频道的各条线路, 不是一张频道表。"""
+        return (
+            str(getattr(session, "source_kind", "") or "") == "live"
+            and str(getattr(session, "source_mode", "") or "") in {"custom", "detail"}
+        )
+
+    def _next_untried_live_line_index(
+        self, channel_key: str, current: int, count: int
+    ) -> int | None:
+        """从当前线路往后数第一条这一轮还没试过的(绕回开头); 都试过了返回 None。"""
+        for step in range(1, count):
+            index = (current + step) % count
+            if (channel_key, index) not in self._failed_live_lines:
+                return index
         return None
+
+    def _live_stream_is_buffering(self) -> bool:
+        # 读 observe 缓存: 不同步问 mpv(_demuxer 忙时会让界面卡住)
+        read = getattr(self.video_widget, "_read_runtime_property", None)
+        if not callable(read):
+            return False
+        return read("paused-for-cache") is True
+
+    def _check_live_stream_health(self) -> None:
+        """直播看门狗(每秒): 卡在缓冲太久 / 起播太久没画面就换线路;
+        稳稳播够一定时间才作废失败记录。
+
+        上游中途挂掉时 mpv 多半不报错: 分片拉不到就当播完了(EOF), 或者干脆停在缓冲上、
+        不出任何事件(播放列表不再更新、分片一直 502 都是这样),
+        不盯着就永远冻在最后一帧。
+        """
+        session = self.session
+        if session is None or not self._is_live_session() or not self.isVisible():
+            return
+        now = time.monotonic()
+        # 用户自己暂停着: 没画面、卡缓冲都是正常的
+        if not self.is_playing:
+            self._live_buffering_since = None
+            return
+        if self._startup_state.stage is PlaybackStartupStage.PLAYING:
+            if self._live_stream_is_buffering():
+                if self._live_buffering_since is None:
+                    self._live_buffering_since = now
+                elif now - self._live_buffering_since >= self._LIVE_STALL_SECONDS:
+                    self._live_buffering_since = None
+                    self._try_switch_live_channel_line_after_failure(
+                        f"卡住超过 {int(self._LIVE_STALL_SECONDS)} 秒"
+                    )
+                return
+            self._live_buffering_since = None
+            if (
+                self._live_stable_since is not None
+                and now - self._live_stable_since >= self._LIVE_STABLE_SECONDS
+                and (self._failed_live_lines or self._auto_switched_failure_sources)
+            ):
+                # 这条线路稳了: 这一轮记下的失败线路作废, 下次再断又从它的下一条挨个试
+                self._reset_auto_switched_failure_sources()
+            return
+        if (
+            self._live_load_started_at is not None
+            and now - self._live_load_started_at >= self._LIVE_START_TIMEOUT_SECONDS
+        ):
+            self._live_load_started_at = None
+            self._try_switch_live_channel_line_after_failure(
+                f"起播超过 {int(self._LIVE_START_TIMEOUT_SECONDS)} 秒还没有画面"
+            )
 
     def _retry_failed_startup(self) -> None:
         self._reset_auto_switched_failure_sources()
@@ -4622,6 +4789,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         item = self._current_play_item()
         if item is not None and len(item.live_lines) > 1:
             self._select_live_channel_line((item.live_line_index + 1) % len(item.live_lines))
+            return
+        # 单频道的直播会话: 下一条线路就是下一个条目
+        session = self._single_channel_lines_playlist()
+        if session is not None:
+            self._play_item_at_index((self.current_index + 1) % len(session.playlist))
             return
         next_source = self._next_source_after_failure()
         if next_source is None:
@@ -5127,6 +5299,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.session = session
         self._live_epg_channel = ""
         self._live_epg_refresh_timer.stop()
+        self._live_load_started_at = None
+        self._live_buffering_since = None
+        self._live_stable_since = None
         # 关注列表随会话重开重新拉取(web 管理端/其他端可能已改),换线路重开会话也会刷新
         self._followed_live_rooms = None
         self._live_follow_failed = False
@@ -5233,6 +5408,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.report_timer.start()
             self.progress_timer.start()
             self.telemetry_timer.start()
+            self._live_watchdog_timer.start()
             self._sync_video_cursor_autohide()
             return
         try:
@@ -5243,6 +5419,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.report_timer.start()
         self.progress_timer.start()
         self.telemetry_timer.start()
+        self._live_watchdog_timer.start()
         self._sync_video_cursor_autohide()
 
     def _maybe_restore_cached_danmaku_for_current_item(self, *, allow_with_playback_loader: bool = False) -> None:
@@ -5969,6 +6146,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         )
         if self.video is self.video_widget:
             self._pending_file_loaded_danmaku_item = current_item
+        if self._is_live_session():
+            # 直播看门狗从这里起算"起播多久还没画面"
+            self._live_load_started_at = time.monotonic()
+            self._live_buffering_since = None
+            self._live_stable_since = None
         try:
             self._video_load(
                 current_item.url,
@@ -6320,6 +6502,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         pause: bool = False,
         *,
         preserve_primary_external_subtitle_selection: bool = False,
+        preserve_live_line_failures: bool = False,
     ) -> None:
         if self.session is None:
             return
@@ -6339,7 +6522,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             reset_prefetch = getattr(self.controller, "reset_next_episode_danmaku_prefetch_state", None)
             if callable(reset_prefetch):
                 reset_prefetch(self.session)
-            # 换了条目: 上一个电视频道这一轮的线路失败记录作废, 回到它时重新挨条试
+        # 这一轮的线路失败记录作废, 回到这个频道时重新挨条试:
+        # 换了条目、或者重新点播都算新一轮
+        # (自动换到同一频道的下一条线路时保留, "每条线路一轮只试一次"靠它记数)
+        if not preserve_live_line_failures:
             self._failed_live_lines.clear()
         self.current_index = index
         self._sync_danmaku_offset_controls(self.session.playlist[self.current_index])
@@ -6743,7 +6929,13 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._set_startup_state(self._startup_coordinator.buffering())
         elif state in {"visible", "audio-cover"}:
             self._set_startup_state(self._startup_coordinator.playing())
-            self._reset_auto_switched_failure_sources()
+            if self._is_live_session():
+                # 直播: 出画还不算这条线路可用, 稳稳播够一阵才清失败记录
+                # (见 _check_live_stream_health)
+                self._live_load_started_at = None
+                self._live_stable_since = time.monotonic()
+            else:
+                self._reset_auto_switched_failure_sources()
             self._record_pending_play_success()
         if state in {"visible", "audio-cover"}:
             self._video_surface_ready = True
@@ -15258,8 +15450,24 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         if recent_seek_action == "ignore":
             return
+        # 直播流"播完了"= 这条线路断了(上游挂掉时 mpv 多半报 EOF 不报错):
+        # 先换同一频道的下一条线路, 不然走的是点播的"播完下一集", 跳到下一个频道去了
+        if self._is_live_session() and self._try_switch_live_channel_line_after_failure(
+            "断流"
+        ):
+            return
         if self._playback_finished_without_progress():
             self._handle_playback_finished_without_progress()
+            return
+        # 这个频道的线路都试过了: 电视频道表往下走是点播的"播完下一集", 会跳到别的台;
+        # 单频道的直播会话会在死线路上绕圈。开着自动切换就换别的源里的同名频道,
+        # 否则停在失败提示上等用户重试或换线路
+        if self._live_session_is_bound_to_one_channel():
+            if not (
+                self._is_tv_mode_session()
+                and self._try_auto_switch_source_after_failure(after_picture=True)
+            ):
+                self._handle_live_stream_ended()
             return
         if self._playback_finished_is_premature():
             self._recover_current_item_after_premature_finish()
@@ -15279,6 +15487,39 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._show_related_overlay()
             return
         self.play_next()
+
+    def _single_channel_lines_playlist(self) -> PlayerSession | None:
+        """网络直播页点开的单频道直播会话, 且有多条线路(播放列表一个条目一条线路)。"""
+        session = self.session
+        if (
+            session is not None
+            and len(session.playlist) > 1
+            and self._live_playlist_lists_channel_lines(session)
+        ):
+            return session
+        return None
+
+    def _live_session_is_bound_to_one_channel(self) -> bool:
+        """直播会话里"下一个条目"还是同一个频道的另一条线路, 不是下一个节目:
+        电视模式的频道表(线路挂在频道条目上), 或网络直播页点开的单频道
+        (播放列表就是线路)。"""
+        if not self._is_live_session():
+            return False
+        if self._is_tv_mode_session():
+            return True
+        return self._single_channel_lines_playlist() is not None
+
+    def _handle_live_stream_ended(self) -> None:
+        """直播频道的流断了, 这个频道的线路(和别的源里的同名频道)都试过了:
+        停在失败提示上等用户重试或换线路。"""
+        self._mark_playback_stopped()
+        message = "直播流已断开，该频道的线路都试过了"
+        self._show_failed_startup_state(f"播放失败: {message}")
+        self._append_log(f"播放失败: {message}")
+        self._video_surface_ready = False
+        pixmap = self.video_poster_overlay.pixmap()
+        if pixmap is not None and not pixmap.isNull():
+            self._show_video_poster_overlay(pixmap)
 
     def _play_next_drive_directory(self) -> bool:
         """Continue autoplay with the first file in the next drive directory."""
@@ -15514,6 +15755,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.progress_timer.stop()
             self.telemetry_timer.stop()
             self._live_epg_refresh_timer.stop()
+            self._live_watchdog_timer.stop()
             self._restore_video_cursor()
             self.video_widget.shutdown()
             app = QApplication.instance()

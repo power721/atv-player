@@ -7825,6 +7825,10 @@ def test_extract_episode_label_keeps_hint_only_variety_titles_without_episode() 
 
 
 def test_metadata_danmaku_preference_pins_provider_from_official_link() -> None:
+    class DanmakuEnabledFakeSpider(FakeSpider):
+        def danmaku(self):
+            return True
+
     controller = SpiderPluginController(DanmakuEnabledFakeSpider(), plugin_name="p", search_enabled=True)
     item = PlayItem(
         title="第1集",
@@ -7842,6 +7846,10 @@ def test_metadata_danmaku_preference_pins_provider_from_official_link() -> None:
 
 
 def test_metadata_danmaku_preference_returns_none_without_usable_url() -> None:
+    class DanmakuEnabledFakeSpider(FakeSpider):
+        def danmaku(self):
+            return True
+
     controller = SpiderPluginController(DanmakuEnabledFakeSpider(), plugin_name="p", search_enabled=True)
     bare = PlayItem(title="第1集", url="http://host/1", media_title="剧")
     unknown = PlayItem(
