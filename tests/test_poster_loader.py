@@ -383,7 +383,7 @@ def test_load_remote_poster_image_decodes_real_heif_bytes(monkeypatch, tmp_path)
 
 
 def test_load_local_poster_image_decodes_real_heif_file(tmp_path) -> None:
-    poster_path = tmp_path / "poster.heic"
+    poster_path = tmp_path / "poster.heif"
     poster_path.write_bytes(_heif_bytes())
 
     loaded = poster_loader_module.load_local_poster_image(str(poster_path), QSize(90, 130))
@@ -392,6 +392,44 @@ def test_load_local_poster_image_decodes_real_heif_file(tmp_path) -> None:
     assert loaded.isNull() is False
     assert loaded.width() <= 90
     assert loaded.height() <= 130
+
+
+def _webp_bytes(width: int = 20, height: int = 40) -> bytes:
+    image_module = pytest.importorskip("PIL.Image")
+
+    encoded = BytesIO()
+    image_module.new("RGB", (width, height), (0, 255, 0)).save(encoded, format="WEBP")
+    return encoded.getvalue()
+
+
+def test_demask_masqueraded_webp_restores_riff_header() -> None:
+    webp = _webp_bytes()
+
+    # 有些漫画图床把 WebP 头 4 字节换成 JPEG 魔数, 其余字节原样。
+    masqueraded = b"\xff\xd8\xff\xe0" + webp[4:]
+
+    assert poster_loader_module._demask_masqueraded_webp(masqueraded) == webp
+
+
+def test_demask_masqueraded_webp_leaves_real_files_untouched() -> None:
+    image_module = pytest.importorskip("PIL.Image")
+
+    encoded = BytesIO()
+    image_module.new("RGB", (20, 40), (0, 255, 0)).save(encoded, format="JPEG")
+
+    for raw in (encoded.getvalue(), b"\xff\xd8\xff\xe0" + b"\x00" * 8, _webp_bytes(), b""):
+        assert poster_loader_module._demask_masqueraded_webp(raw) == raw
+
+
+def test_decode_image_from_bytes_decodes_masqueraded_webp() -> None:
+    webp = _webp_bytes()
+    masqueraded = b"\xff\xd8\xff\xe0" + webp[4:]
+
+    loaded = poster_loader_module._decode_image_from_bytes(masqueraded)
+
+    assert loaded is not None
+    assert loaded.isNull() is False
+    assert (loaded.width(), loaded.height()) == (20, 40)
 
 
 def test_poster_cache_dir_uses_shared_cache_helper(monkeypatch, tmp_path) -> None:

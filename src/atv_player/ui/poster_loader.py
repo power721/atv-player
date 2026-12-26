@@ -185,7 +185,24 @@ def _decode_image_fallback_from_bytes(image_bytes: bytes) -> QImage | None:
     return image
 
 
+def _demask_masqueraded_webp(image_bytes: bytes) -> bytes:
+    """还原被图床伪装成 JPEG 的 WebP。
+
+    有些漫画图床(如漫屿 tong.zqykfz.cn)把 WebP 文件头 4 字节("RIFF")原位换成 JPEG 魔数
+    (FF D8 FF E0)防直连解码, 其余字节原样——偏移 8 处仍是 "WEBP" 标识。真 JPEG 在偏移 8
+    处是 "JFIF\\0"/"Exif" 段内容, 不会撞上这个组合, 只还原命中的文件。
+    """
+    if (
+        len(image_bytes) > 12
+        and image_bytes[:2] == b"\xff\xd8"
+        and image_bytes[8:12] == b"WEBP"
+    ):
+        return b"RIFF" + image_bytes[4:]
+    return image_bytes
+
+
 def _decode_image_from_bytes(image_bytes: bytes) -> QImage | None:
+    image_bytes = _demask_masqueraded_webp(image_bytes)
     image = QImage()
     image.loadFromData(image_bytes)
     if image.isNull():
