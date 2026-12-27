@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from PySide6.QtCore import QObject, Signal
 
 import atv_player.ui.main_window as main_window_module
-from atv_player.controllers.player_controller import PlayerController
+from atv_player.controllers.player_controller import PlayerController, PlayerSession
 from atv_player.manga import MANGA_VOD_TAG
 from atv_player.models import AppConfig, OpenPlayerRequest, PlayItem, VodItem
 from atv_player.ui.main_window import MainWindow
 from tests.test_main_window_ui import (
+    FakeFavoritesController,
+    FakeHeatController,
     FakeSpiderController,
     FakeStaticController,
 )
@@ -62,8 +66,28 @@ class StubPlayerWindow(QObject):
 
 
 class StubMangaWindow(main_window_module.MangaWindow):
-    def __init__(self, controller, config=None, save_config=None) -> None:
-        super().__init__(controller, config, save_config, page_loader=FakePageLoader())
+    def __init__(self, controller, config=None, save_config=None, **kwargs) -> None:
+        super().__init__(controller, config, save_config, page_loader=FakePageLoader(), **kwargs)
+
+
+class RecordingFavoritesController(FakeFavoritesController):
+    """按 (来源, 密钥, vod_id) 记住收藏了什么:阅读窗口的图标状态要从这里读回来。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.saved: set[tuple[str, str, str]] = set()
+
+    def is_favorited(self, *, source_kind: str, source_key: str, vod_id: str) -> bool:
+        return (source_kind, source_key, vod_id) in self.saved
+
+    def add_favorite(self, payload: dict[str, object]) -> None:
+        super().add_favorite(payload)
+        self.saved.add((str(payload["source_kind"]), str(payload["source_key"]), str(payload["vod_id"])))
+
+    def remove_favorite(self, records) -> None:
+        super().remove_favorite(records)
+        for record in records:
+            self.saved.discard((record.source_kind, record.source_key, record.vod_id))
 
 
 class RecordingPlayerController(PlayerController):
@@ -99,11 +123,16 @@ class MangaPluginController(FakeSpiderController):
         )
 
 
-def make_main_window(qtbot, monkeypatch, **config_kwargs) -> tuple[MainWindow, AppConfig, RecordingPlayerController]:
+def make_main_window(
+    qtbot, monkeypatch, favorites_controller=None, **config_kwargs
+) -> tuple[MainWindow, AppConfig, RecordingPlayerController]:
     monkeypatch.setattr(main_window_module, "PlayerWindow", StubPlayerWindow)
     monkeypatch.setattr(main_window_module, "MangaWindow", StubMangaWindow)
     config = AppConfig(**config_kwargs)
     player_controller = RecordingPlayerController()
+    extra: dict[str, object] = {}
+    if favorites_controller is not None:
+        extra["favorites_controller"] = favorites_controller
     window = MainWindow(
         douban_controller=FakeStaticController(),
         telegram_controller=FakeStaticController(),
@@ -115,6 +144,7 @@ def make_main_window(qtbot, monkeypatch, **config_kwargs) -> tuple[MainWindow, A
         player_controller=player_controller,
         config=config,
         save_config=lambda: None,
+        **extra,
     )
     qtbot.addWidget(window)
     return window, config, player_controller
@@ -178,6 +208,96 @@ def test_tagged_list_item_opens_manga_window_without_ever_creating_player_window
     assert (config.last_playback_source, config.last_playback_source_key) == ("plugin", "plugin-1")
     assert (config.last_playback_mode, config.last_playback_vod_id) == ("detail", "m1")
     assert errors == []
+
+
+def _favorite_session(vod_id: str = "m1", source_key: str = "plugin-1") -> PlayerSession:
+    """真实会话口径的漫画会话:作品 id 与章节条目的 id 故意不同(收藏身份必须是前者)。"""
+    return PlayerSession(
+        vod=VodItem(vod_id=vod_id, vod_name="测试漫画" if vod_id == "m1" else vod_id, vod_tag=MANGA_VOD_TAG),
+        playlist=[PlayItem(title="第1话", url="", vod_id="c1", play_id="c1")],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        source_kind="plugin",
+        source_key=source_key,
+    )
+
+
+def test_manga_window_favorite_saves_the_work_of_the_manga_session(qtbot, monkeypatch) -> None:
+    favorites = RecordingFavoritesController()
+    window, _config, _player_controller = make_main_window(qtbot, monkeypatch, favorites_controller=favorites)
+    controller = MangaPluginController()
+
+    window._open_spider_item(controller, "plugin-1", VodItem(vod_id="m1", vod_name="测试漫画", vod_tag=MANGA_VOD_TAG))
+
+    # 详情加载途中(占位会话)没有收藏入口
+    manga_window = window.manga_window
+    assert manga_window.synopsis_panel.isHidden()
+    assert manga_window.favorite_button.isHidden()
+    _real_session_arrives(qtbot, window)
+    favorite_button = manga_window.favorite_button
+    assert window.player_window is None  # 阅读窗口的收藏只认阅读窗口自己的会话
+    assert not favorite_button.isHidden()
+    assert favorite_button.toolTip() == "加入收藏"
+
+    favorite_button.click()
+
+    assert len(favorites.add_calls) == 1
+    payload = favorites.add_calls[0]
+    assert payload["vod_id"] == "m1"  # 作品 id,不是章节条目的 c1
+    assert payload["source_kind"] == "plugin"
+    assert payload["source_key"] == "plugin-1"
+    assert payload["latest_vod_name"] == "测试漫画"
+    assert favorite_button.property("favorite_active") is True
+    assert favorite_button.toolTip() == "取消收藏"
+
+    favorite_button.click()
+
+    assert favorites.saved == set()
+    assert [[(record.source_kind, record.source_key, record.vod_id) for record in records] for records in favorites.remove_calls] == [
+        [("plugin", "plugin-1", "m1")]
+    ]
+    assert favorite_button.property("favorite_active") is False
+    assert favorite_button.toolTip() == "加入收藏"
+
+
+def test_manga_window_favorite_does_not_record_a_heat_event(qtbot, monkeypatch) -> None:
+    # 热度推荐按影视元数据归并,漫画没有对应的 TMDB/豆瓣身份
+    favorites = RecordingFavoritesController()
+    heat = FakeHeatController()
+    monkeypatch.setattr(main_window_module, "PlayerWindow", StubPlayerWindow)
+    monkeypatch.setattr(main_window_module, "MangaWindow", StubMangaWindow)
+    window = MainWindow(
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=RecordingPlayerController(),
+        config=AppConfig(),
+        favorites_controller=favorites,
+        heat_controller=heat,
+    )
+    qtbot.addWidget(window)
+
+    window._toggle_manga_session_favorite(_favorite_session())
+
+    assert [payload["vod_id"] for payload in favorites.add_calls] == ["m1"]
+    assert heat.media_events == []
+
+
+def test_manga_window_favorite_only_trusts_the_session_it_was_given(qtbot, monkeypatch) -> None:
+    # 收藏身份只认传进来的阅读会话:播放窗口身上哪怕还挂着别的会话,也不拿它当漫画的收藏身份
+    favorites = RecordingFavoritesController()
+    window, _config, _player_controller = make_main_window(qtbot, monkeypatch, favorites_controller=favorites)
+    window.player_window = SimpleNamespace(session=_favorite_session("other", "plugin-9"))
+    manga_session = _favorite_session()
+
+    assert window._manga_session_is_favorited(manga_session) is False
+    window._toggle_manga_session_favorite(manga_session)
+
+    assert [(payload["source_kind"], payload["source_key"], payload["vod_id"]) for payload in favorites.add_calls] == [
+        ("plugin", "plugin-1", "m1")
+    ]
+    assert window._manga_session_is_favorited(manga_session) is True
+    assert window._manga_session_is_favorited(_favorite_session("other", "plugin-9")) is False
 
 
 def test_untagged_list_item_with_tagged_detail_moves_session_from_player_placeholder(qtbot, monkeypatch) -> None:

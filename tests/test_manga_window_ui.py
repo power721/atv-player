@@ -235,7 +235,104 @@ def test_manga_details_are_shown_below_chapters_and_scroll(qtbot) -> None:
     assert window.synopsis_view.verticalScrollBar().maximum() > 0
 
     window.open_session(make_session(chapters=(("c2", "第2话"),), resolved=("c2",)))
+    # 源站没给简介:正文收起,但「作品详情」标题行常驻(收藏图标挂在它后面)
+    assert window.synopsis_panel.isVisible()
+    assert window.synopsis_view.isHidden()
+
+
+def _open_window_with_favorites(qtbot, favorite_ids: set[str]):
+    """接上收藏逻辑的阅读窗口:宿主按会话里的作品 id 判定/切换收藏,并记下每次切换拿到的会话。"""
+    toggled: list[PlayerSession] = []
+
+    def toggle(session: PlayerSession) -> None:
+        toggled.append(session)
+        favorite_ids.symmetric_difference_update({session.vod.vod_id})
+
+    window = MangaWindow(
+        RecordingController(),
+        AppConfig(manga_reading_layout=manga_window_module._LAYOUT_SINGLE),
+        None,
+        page_loader=FakePageLoader(),
+        favorite_is_active=lambda session: session.vod.vod_id in favorite_ids,
+        favorite_toggle=toggle,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    return window, toggled
+
+
+def test_manga_window_renders_favorite_icon_after_details_heading(qtbot) -> None:
+    favorite_ids = {"m1"}
+    window, toggled = _open_window_with_favorites(qtbot, favorite_ids)
+    # 这部作品源站什么详情都没给:标题行与收藏图标照常显示
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",))
+
+    window.open_session(session)
+
+    heading_index = window.synopsis_heading_row.indexOf(window.synopsis_heading)
+    assert heading_index >= 0
+    assert window.synopsis_heading_row.indexOf(window.favorite_button) == heading_index + 1
+    assert not window.favorite_button.isHidden()
+    assert window.synopsis_panel.isVisible()
+    assert window.synopsis_view.isHidden()
+    assert "border: none" in window.favorite_button.styleSheet()
+    assert window.favorite_button.property("favorite_active") is True
+    assert window.favorite_button.toolTip() == "取消收藏"
+    assert window.favorite_button.property("icon_name") == "favorite-filled.svg"
+    # 与底栏按钮一致不抢键盘焦点:空格恒为翻页
+    assert window.favorite_button.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+    window.favorite_button.click()
+
+    assert toggled == [session]
+    assert window.favorite_button.property("favorite_active") is False
+    assert window.favorite_button.toolTip() == "加入收藏"
+    assert window.favorite_button.property("icon_name") == "favorite.svg"
+
+    window.favorite_button.click()
+    assert toggled == [session, session]
+    assert window.favorite_button.property("favorite_active") is True
+
+
+def test_manga_window_favorite_icon_waits_for_details_and_follows_host_state(qtbot) -> None:
+    favorite_ids: set[str] = set()
+    window, toggled = _open_window_with_favorites(qtbot, favorite_ids)
+    placeholder = PlayerSession(
+        vod=VodItem(vod_id="m1", vod_name="测试漫画", vod_tag="manga"),
+        playlist=[],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        is_placeholder=True,
+    )
+
+    # 详情加载途中(占位会话):标题行与收藏图标都不出现,点了也不算
+    window.open_session(placeholder)
     assert window.synopsis_panel.isHidden()
+    assert window.favorite_button.isHidden()
+    window.favorite_button.click()
+    assert toggled == []
+
+    session = make_session(resolved=("c1",))
+    window.open_session(session)
+    assert window.favorite_button.property("favorite_active") is False
+
+    # 图标状态以宿主为准:宿主那边换了状态(如在主窗口取消收藏),回到阅读窗口就重新读
+    window.favorite_button.click()
+    assert window.favorite_button.property("favorite_active") is True
+    window.hide()
+    favorite_ids.clear()
+    window.show()
+    assert window.favorite_button.property("favorite_active") is False
+    assert window.favorite_button.property("icon_name") == "favorite.svg"
+
+
+def test_manga_window_hides_favorite_icon_without_a_favorite_host(qtbot) -> None:
+    # 没接收藏逻辑(宿主没给回调):不留一个点了没反应的按钮;标题行照常
+    window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
+
+    assert window.synopsis_panel.isVisible()
+    assert window.favorite_button.isHidden()
 
 
 def test_manga_window_displays_page_when_loader_delivers_and_turns_pages(qtbot) -> None:

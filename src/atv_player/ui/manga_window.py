@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from time import monotonic
 
@@ -48,7 +49,7 @@ from PySide6.QtWidgets import (
 from atv_player.controllers.player_controller import PlayerSession
 from atv_player.episode_titles import playlist_item_display_title
 from atv_player.ui.async_guard import AsyncGuardMixin
-from atv_player.ui.icon_cache import load_icon
+from atv_player.ui.icon_cache import load_icon, tint_icon
 from atv_player.ui.manga_page_loader import MangaPageLoader
 from atv_player.ui.theme import (
     build_combobox_popup_qss,
@@ -122,6 +123,8 @@ _POSITION_TOAST_SECONDS = 1.5
 _CHROME_HIDDEN_HINT_SECONDS = 3.0
 # 顶部浮层底色的不透明度:它压在漫画内容上,半透明少遮一点;再低的话白底页上的字就读不清了。
 _TOAST_BACKGROUND_OPACITY = 0.75
+# 已收藏时实心红心的颜色,与播放窗口的收藏图标一致。
+_FAVORITE_ACTIVE_ICON_COLOR = "#e53935"
 
 
 def _reader_qss() -> str:
@@ -1067,12 +1070,18 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         save_config=None,
         *,
         page_loader: MangaPageLoader | None = None,
+        favorite_is_active: Callable[[PlayerSession], bool] | None = None,
+        favorite_toggle: Callable[[PlayerSession], None] | None = None,
     ) -> None:
         super().__init__(title="alist-tvbox 漫画", allow_minimize=True, allow_maximize=True, resizable=True)
         self._init_async_guard()
         self.controller = controller
         self.config = config
         self._save_config = save_config or (lambda: None)
+        # 收藏的是作品(整个会话),不是某一章:宿主按会话给出收藏状态与切换。没接宿主(或详情还在
+        # 加载的占位会话)时图标不显示,不留一个点了没反应的按钮。
+        self._favorite_is_active = favorite_is_active
+        self._favorite_toggle = favorite_toggle
         self._quit_requested = False
         self._app_quit_requested = False
         self.session: PlayerSession | None = None
@@ -1266,6 +1275,15 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         synopsis_layout.setSpacing(6)
         self.synopsis_heading = QLabel("作品详情")
         self.synopsis_heading.setObjectName("mangaDetailsHeading")
+        # 标题后面紧跟收藏图标,与播放窗口「影片详情」标题行同款。
+        self.favorite_button = QPushButton("")
+        self.favorite_button.setObjectName("mangaFavoriteButton")
+        self.favorite_button.setIconSize(QSize(16, 16))
+        self.favorite_button.setFixedSize(24, 24)
+        self.favorite_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        # 与底栏按钮一致不抢键盘焦点:空格/方向键恒为翻页。
+        self.favorite_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.favorite_button.clicked.connect(self._toggle_current_favorite)
         self.synopsis_view = QTextBrowser()
         self.synopsis_view.setObjectName("mangaDetailsView")
         self.synopsis_view.setOpenLinks(False)
@@ -1273,7 +1291,13 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.synopsis_view.setMaximumHeight(220)
         self.synopsis_view.setMinimumHeight(72)
         self.synopsis_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        synopsis_layout.addWidget(self.synopsis_heading)
+        self.synopsis_heading_row = QHBoxLayout()
+        self.synopsis_heading_row.setContentsMargins(0, 0, 0, 0)
+        self.synopsis_heading_row.setSpacing(6)
+        self.synopsis_heading_row.addWidget(self.synopsis_heading)
+        self.synopsis_heading_row.addWidget(self.favorite_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.synopsis_heading_row.addStretch(1)
+        synopsis_layout.addLayout(self.synopsis_heading_row)
         synopsis_layout.addWidget(self.synopsis_view)
         self.synopsis_panel.hide()
         sidebar_layout = QVBoxLayout(self.sidebar)
@@ -1366,6 +1390,13 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.chapter_list.setStyleSheet(build_player_list_qss(tokens))
         self.synopsis_heading.setStyleSheet(f"color: {tokens.text_secondary}; font-weight: 600; background: transparent;")
         self.synopsis_view.setStyleSheet(build_player_text_panel_qss(tokens, padding="8px 10px"))
+        # 收藏图标贴着标题:透明底、悬浮才出底色,不沿用侧栏 QSS 给普通按钮的边框底色。
+        self.favorite_button.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 8px; padding: 0; }"
+            f"QPushButton:hover {{ background-color: {tokens.panel_alt_bg}; }}"
+            f"QPushButton:pressed {{ background-color: {tokens.input_bg}; }}"
+        )
+        self._refresh_favorite_button()
         sidebar_combo_qss = build_combobox_qss(tokens)
         sidebar_popup_qss = build_combobox_popup_qss(
             background=tokens.menu_bg,
@@ -1500,7 +1531,45 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 lines.append("")
             lines.extend(("简介", synopsis))
         self.synopsis_view.setPlainText("\n".join(lines))
-        self.synopsis_panel.setVisible(bool(lines))
+        # 详情加载完成后标题行常驻(收藏入口不能因为源站没给简介而消失),正文没有内容才收起。
+        loaded = self._details_loaded()
+        self.synopsis_panel.setVisible(loaded)
+        self.synopsis_view.setVisible(loaded and bool(lines))
+        self._refresh_favorite_button()
+
+    def _details_loaded(self) -> bool:
+        """真实会话已到(不是还在加载详情的占位会话)。"""
+        session = self.session
+        return session is not None and not bool(getattr(session, "is_placeholder", False))
+
+    # ── 收藏 ──────────────────────────────────────────────────────────────
+
+    def _refresh_favorite_button(self) -> None:
+        """与播放窗口同款:空心/实心红心按收藏状态切换;没接宿主或详情还在加载时不显示。"""
+        loaded = self._details_loaded()
+        wired = self._favorite_is_active is not None and self._favorite_toggle is not None
+        active = loaded and wired and bool(self._favorite_is_active(self.session))
+        self.favorite_button.setVisible(loaded and wired)
+        tooltip = "取消收藏" if active else "加入收藏"
+        self.favorite_button.setToolTip(tooltip)
+        self.favorite_button.setAccessibleName(tooltip)
+        self.favorite_button.setProperty("favorite_active", active)
+        self._set_favorite_button_icon(active)
+
+    def _set_favorite_button_icon(self, active: bool) -> None:
+        tokens = current_theme_manager().tokens_for(current_resolved_theme())
+        icon_name = "favorite-filled.svg" if active else "favorite.svg"
+        color = _FAVORITE_ACTIVE_ICON_COLOR if active else tokens.text_secondary
+        self.favorite_button.setProperty("icon_name", icon_name)
+        self.favorite_button.setIcon(
+            tint_icon(load_icon(self._icons_dir / icon_name), color, size=self.favorite_button.iconSize())
+        )
+
+    def _toggle_current_favorite(self) -> None:
+        if not self._details_loaded() or self._favorite_toggle is None:
+            return
+        self._favorite_toggle(self.session)
+        self._refresh_favorite_button()
 
     def _render_volumes(self) -> None:
         session = self.session

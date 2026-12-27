@@ -6270,16 +6270,14 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             context={"source_kind": "browse", "source_key": ""},
         )
 
-    def _current_player_favorite_payload(self, item: PlayItem) -> dict[str, object] | None:
-        if self.player_window is None or self.player_window.session is None:
-            return None
-        session = self.player_window.session
+    def _session_favorite_payload(self, session, item: PlayItem | None) -> dict[str, object] | None:
+        """一个会话当前的收藏条目。item 是播放窗口的当前集(可空:漫画收藏的是作品,不看章节)。"""
         vod = session.vod
-        vod_id = str(item.vod_id or vod.vod_id or "").strip()
+        vod_id = str((getattr(item, "vod_id", "") if item is not None else "") or vod.vod_id or "").strip()
         if not vod_id:
             return None
         now = int(time.time())
-        title = str(vod.vod_name or item.title or "").strip()
+        title = str(vod.vod_name or (getattr(item, "title", "") if item is not None else "") or "").strip()
         return {
             **self._favorite_tmdb_identity_payload(vod, item),
             "source_kind": session.source_kind or "browse",
@@ -6295,33 +6293,69 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             "updated_at": now,
         }
 
-    def _player_item_is_favorited(self, item: PlayItem) -> bool:
-        payload = self._current_player_favorite_payload(item)
-        if payload is None:
-            return False
+    def _current_player_favorite_payload(self, item: PlayItem) -> dict[str, object] | None:
+        if self.player_window is None or self.player_window.session is None:
+            return None
+        return self._session_favorite_payload(self.player_window.session, item)
+
+    def _favorite_payload_is_saved(self, payload: dict[str, object]) -> bool:
         return self._favorites_controller.is_favorited(
             source_kind=str(payload["source_kind"]),
             source_key=str(payload["source_key"]),
             vod_id=str(payload["vod_id"]),
         )
 
+    def _remove_saved_favorite(self, payload: dict[str, object]) -> None:
+        self._favorites_controller.remove_favorite(
+            [
+                self._favorite_record_for_identity(
+                    str(payload["source_kind"]),
+                    str(payload["source_key"]),
+                    str(payload["vod_id"]),
+                )
+            ]
+        )
+
+    def _player_item_is_favorited(self, item: PlayItem) -> bool:
+        payload = self._current_player_favorite_payload(item)
+        if payload is None:
+            return False
+        return self._favorite_payload_is_saved(payload)
+
     def _toggle_player_item_favorite(self, item: PlayItem) -> None:
         payload = self._current_player_favorite_payload(item)
         if payload is None:
             return
-        source_kind = str(payload["source_kind"])
-        source_key = str(payload["source_key"])
-        vod_id = str(payload["vod_id"])
-        if self._favorites_controller.is_favorited(source_kind=source_kind, source_key=source_key, vod_id=vod_id):
-            self._favorites_controller.remove_favorite([self._favorite_record_for_identity(source_kind, source_key, vod_id)])
+        if self._favorite_payload_is_saved(payload):
+            self._remove_saved_favorite(payload)
             return
         self._favorites_controller.add_favorite(payload)
         session = self.player_window.session if self.player_window is not None else None
         self._record_heat_media_event(
             "favorite_add",
             heat_identity_from_vod(session.vod, item) if session is not None else None,
-            context={"source_kind": source_kind, "source_key": source_key},
+            context={"source_kind": str(payload["source_kind"]), "source_key": str(payload["source_key"])},
         )
+
+    def _manga_session_favorite_payload(self, session) -> dict[str, object] | None:
+        # 章节条目的 vod_id 是章节 id,不能当收藏身份:漫画只认作品(会话 vod)的 vod_id。
+        return self._session_favorite_payload(session, None)
+
+    def _manga_session_is_favorited(self, session) -> bool:
+        payload = self._manga_session_favorite_payload(session)
+        if payload is None:
+            return False
+        return self._favorite_payload_is_saved(payload)
+
+    def _toggle_manga_session_favorite(self, session) -> None:
+        # 不记热度事件:热度推荐按影视元数据归并,漫画没有对应的 TMDB/豆瓣身份。
+        payload = self._manga_session_favorite_payload(session)
+        if payload is None:
+            return
+        if self._favorite_payload_is_saved(payload):
+            self._remove_saved_favorite(payload)
+            return
+        self._favorites_controller.add_favorite(payload)
 
     def _player_following_identity(self, item: PlayItem) -> tuple[str, str, str, str] | None:
         if self.player_window is None or self.player_window.session is None:
@@ -7608,7 +7642,13 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self.player_window = None
 
     def _create_manga_window(self) -> MangaWindow:
-        return MangaWindow(self.player_controller, self.config, self._save_config)
+        return MangaWindow(
+            self.player_controller,
+            self.config,
+            self._save_config,
+            favorite_is_active=self._manga_session_is_favorited,
+            favorite_toggle=self._toggle_manga_session_favorite,
+        )
 
     def _apply_open_manga(self, request, session) -> None:
         # 让位的播放窗口必须先关:它的收尾会按视频口径写一次进度,要早于阅读窗口落本地阅读进度,
