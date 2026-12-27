@@ -288,3 +288,53 @@ def load_remote_poster_image(
     except OSError:
         pass
     return image
+
+
+def load_remote_sprite_sheet(
+    image_url: str,
+    timeout: float = POSTER_REQUEST_TIMEOUT_SECONDS,
+    get=httpx.get,
+    proxy_decider: ProxyDecider | None = None,
+) -> QImage | None:
+    """进度条悬停预览的雪碧图:原尺寸解码(裁剪按原图像素坐标,不能缩放)。
+
+    与封面共用同一套域名请求头与磁盘缓存(缓存里存的是原始字节)。
+    """
+    normalized_url = normalize_poster_url(image_url)
+    if not normalized_url:
+        return None
+
+    declared_headers = lookup_pic_headers(normalized_url)
+    cache_path = poster_cache_path(_poster_cache_key(normalized_url, declared_headers))
+    try:
+        cached_bytes = cache_path.read_bytes()
+    except OSError:
+        cached_bytes = None
+    if cached_bytes is not None:
+        cached_image = _decode_image_from_bytes(cached_bytes)
+        if cached_image is not None:
+            return cached_image
+
+    try:
+        proxy_kwargs = build_httpx_kwargs_for_url(
+            _effective_proxy_decider(proxy_decider), normalized_url
+        )
+        response = get(
+            normalized_url,
+            headers=build_poster_request_headers(normalized_url, declared_headers),
+            timeout=timeout,
+            follow_redirects=True,
+            **proxy_kwargs,
+        )
+        response.raise_for_status()
+    except Exception:
+        return None
+
+    image = _decode_image_from_bytes(response.content)
+    if image is None:
+        return None
+    try:
+        _write_poster_cache_bytes(cache_path, response.content)
+    except OSError:
+        pass
+    return image

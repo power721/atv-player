@@ -24,6 +24,7 @@ from atv_player.models import (
     PlaybackDetailField,
     PlaybackDetailFieldAction,
     PlaybackDetailValuePart,
+    PreviewThumbs,
     VodItem,
 )
 from atv_player.request_headers import BROWSER_USER_AGENT
@@ -592,6 +593,7 @@ class BilibiliController:
         item.detail_actions = _map_detail_actions(payload.get("actions"))
         item.external_subtitles = self._parse_bilibili_subtitles(payload)
         item.chapters = _parse_bilibili_chapters(payload.get("chapters"))
+        item.preview_thumbs = PreviewThumbs.from_payload(payload.get("preview_thumbs"))
         self._load_bilibili_danmaku(item, payload)
 
     def _run_detail_action(self, vod_id: str, action_id: str) -> list[PlaybackDetailAction]:

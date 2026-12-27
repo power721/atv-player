@@ -351,6 +351,50 @@ def test_load_playback_item_skips_danmaku_list_without_valid_bilibili_url() -> N
     assert seen == []
 
 
+def test_load_playback_item_attaches_preview_thumbs_declaration() -> None:
+    # 后端 /play 响应带 preview_thumbs(B站 videoshot 雪碧图,times 形态)时挂到条目;
+    # 声明缺失/不全回退 None(悬停只出文字提示)
+    api = FakeApiClient()
+    api.playback_payload = {
+        "url": "http://127.0.0.1:2323/dash/demo.mpd",
+        "preview_thumbs": {
+            "urls": ["https://i0.hdslb.com/bfs/videoshot/38086313137.jpg"],
+            "cols": 10,
+            "rows": 10,
+            "w": 160,
+            "h": 90,
+            "times": [0, 5, 11, 17],
+            "num": 32,
+        },
+    }
+    controller = BilibiliController(api, http_get=lambda *a, **k: TextResponse("<i></i>"))
+    item = PlayItem(title="视频", url="", vod_id="BV1xx411c7mD")
+
+    controller.load_playback_item(item)
+
+    thumbs = item.preview_thumbs
+    assert thumbs is not None
+    assert thumbs.interval == 0.0
+    assert thumbs.times == [0.0, 5.0, 11.0, 17.0]
+    assert thumbs.frame_at(0) == ("https://i0.hdslb.com/bfs/videoshot/38086313137.jpg", 0, 0, 160, 90)
+    assert thumbs.frame_at(7) == ("https://i0.hdslb.com/bfs/videoshot/38086313137.jpg", 160, 0, 160, 90)
+
+    # 缺 times 也没 interval → 无法定位帧,不挂
+    api.playback_payload = {"url": "http://127.0.0.1:2323/dash/demo.mpd", "preview_thumbs": {
+        "urls": ["https://i0.hdslb.com/bfs/videoshot/38086313137.jpg"],
+        "cols": 10, "rows": 10, "w": 160, "h": 90,
+    }}
+    plain = PlayItem(title="视频", url="", vod_id="BV1xx411c7mD")
+    controller.load_playback_item(plain)
+    assert plain.preview_thumbs is None
+
+    # 响应根本没带该字段 → None
+    api.playback_payload = {"url": "http://127.0.0.1:2323/dash/demo.mpd"}
+    absent = PlayItem(title="视频", url="", vod_id="BV1xx411c7mD")
+    controller.load_playback_item(absent)
+    assert absent.preview_thumbs is None
+
+
 def test_load_playback_item_maps_bilibili_subtitles_from_playback_payload() -> None:
     api = FakeApiClient()
     api.playback_payload = {

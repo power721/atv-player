@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from bisect import bisect_right
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -332,6 +333,123 @@ class PlayItem:
     # 而非会话 vod:树里切到相关视频时不能沿用上一部的提示。
     interactive_video_url: str = ""
     interactive_node_count: int = 0
+    # 进度条悬停画面预览:爬虫在 playerContent 里下发的平台雪碧图声明
+    # (红果 big_thumbs 等),None=本条目没有,悬停回退纯文字提示。
+    preview_thumbs: PreviewThumbs | None = None
+
+
+@dataclass(slots=True)
+class PreviewThumbs:
+    """平台下发的进度条悬停预览雪碧图(一张或多张图,每张 cols×rows 帧)。
+
+    `interval > 0` 表示帧等间隔(红果/抖音 big_thumbs 形态);否则用 `times`
+    里每帧各自的起始秒(B站 videoshot 形态),二者都没有则无法定位帧。
+    """
+
+    urls: list[str] = field(default_factory=list)
+    cols: int = 0
+    rows: int = 0
+    frame_width: int = 0
+    frame_height: int = 0
+    interval: float = 0.0
+    times: list[float] = field(default_factory=list)
+    # 总帧数声明(0=按 urls*cols*rows 推):超出图容量的部分忽略。
+    frame_count: int = 0
+
+    @classmethod
+    def from_payload(cls, payload: object) -> PreviewThumbs | None:
+        """解析 preview_thumbs 声明(playerContent 与 B站 /play 响应共用)。
+
+        数据不全(缺图/缺网格/缺 interval 也没 times)返回 None,悬停回退纯文字提示。
+        """
+        if not isinstance(payload, Mapping):
+            return None
+        raw_urls = payload.get("urls") or []
+        urls = [
+            url
+            for url in (str(raw_url or "").strip() for raw_url in raw_urls)
+            if url.startswith(("http://", "https://"))
+        ]
+        if not urls:
+            return None
+
+        def _positive_int(raw: object) -> int:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return 0
+            return value if value > 0 else 0
+
+        cols = _positive_int(payload.get("cols"))
+        rows = _positive_int(payload.get("rows"))
+        frame_width = _positive_int(payload.get("w") or payload.get("width"))
+        frame_height = _positive_int(payload.get("h") or payload.get("height"))
+        frame_count = _positive_int(payload.get("num") or payload.get("frame_count"))
+        if cols <= 0 or rows <= 0 or frame_width <= 0 or frame_height <= 0:
+            return None
+        times: list[float] = []
+        for raw_time in payload.get("times") or []:
+            try:
+                times.append(float(raw_time))
+            except (TypeError, ValueError):
+                times = []
+                break
+        try:
+            interval = float(payload.get("interval") or 0)
+        except (TypeError, ValueError):
+            interval = 0.0
+        if interval <= 0 and not times:
+            return None
+        if frame_count > len(urls) * cols * rows:
+            frame_count = len(urls) * cols * rows
+        return cls(
+            urls=urls,
+            cols=cols,
+            rows=rows,
+            frame_width=frame_width,
+            frame_height=frame_height,
+            interval=interval,
+            times=times,
+            frame_count=frame_count,
+        )
+
+    def frame_at(self, seconds: float) -> tuple[str, int, int, int, int] | None:
+        """定位某一秒的画面:返回 (雪碧图URL, x, y, w, h);数据不全返回 None。"""
+        if not self.urls or self.cols <= 0 or self.rows <= 0:
+            return None
+        if self.frame_width <= 0 or self.frame_height <= 0:
+            return None
+        frames_per_sheet = self.cols * self.rows
+        frames_total = frames_per_sheet * len(self.urls)
+        if self.frame_count > 0:
+            total = min(self.frame_count, frames_total)
+        else:
+            total = frames_total
+        if total <= 0:
+            return None
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return None
+        if self.times:
+            # 二分找最后一帧起始时间 <= seconds 的帧;落在首帧前钉在首帧。
+            index = bisect_right(self.times, seconds) - 1
+            index = min(max(index, 0), total - 1)
+        elif self.interval > 0:
+            index = min(max(int(seconds / self.interval), 0), total - 1)
+        else:
+            return None
+        sheet = index // frames_per_sheet
+        if sheet >= len(self.urls):
+            return None
+        position = index % frames_per_sheet
+        return (
+            self.urls[sheet],
+            (position % self.cols) * self.frame_width,
+            (position // self.cols) * self.frame_height,
+            self.frame_width,
+            self.frame_height,
+        )
 
 
 @dataclass(slots=True)

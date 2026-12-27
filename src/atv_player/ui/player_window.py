@@ -177,6 +177,7 @@ from atv_player.ui.bilibili_comments_dialog import BilibiliCommentsDialog
 from atv_player.ui.external_links import external_link_html
 from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
 from atv_player.ui.icon_cache import load_icon, tint_icon
+from atv_player.ui.progress_preview import ProgressPreviewManager
 from atv_player.ui.poster_loader import (
     load_local_poster_image,
     load_remote_poster_image,
@@ -391,6 +392,7 @@ class ClickableSlider(QSlider):
     def __init__(self, orientation: Qt.Orientation, parent: QWidget | None = None) -> None:
         super().__init__(orientation, parent)
         self._hover_tooltip_formatter: Callable[[int], str] | None = None
+        self._hover_preview_handler: ProgressPreviewManager | None = None
         self._buffer_value: int = 0
         self._chapter_positions: list[float] = []
 
@@ -484,8 +486,14 @@ class ClickableSlider(QSlider):
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
+        if self._hover_preview_handler is not None:
+            self._hover_preview_handler.leave()
         QToolTip.hideText()
         super().leaveEvent(event)
+
+    def set_hover_preview_handler(self, handler: ProgressPreviewManager | None) -> None:
+        """挂进度条悬停画面预览(平台雪碧图声明);None=只出文字提示。"""
+        self._hover_preview_handler = handler
 
     def set_buffer_value(self, value: int) -> None:
         clamped = max(self.minimum(), min(int(value), self.maximum()))
@@ -573,6 +581,12 @@ class ClickableSlider(QSlider):
         if self._hover_tooltip_formatter is None:
             return
         value = self._pixel_pos_to_value(int(event.position().x()))
+        handler = self._hover_preview_handler
+        global_pos = event.globalPosition().toPoint()
+        if handler is not None and handler.hover(value, global_pos):
+            # 有画面预览接管:说明行(时间 · 章节名)在浮窗里, 不再叠文字 tooltip。
+            QToolTip.hideText()
+            return
         text = self._hover_tooltip_formatter(value)
         if text:
             QToolTip.showText(event.globalPosition().toPoint(), text, self)
@@ -1670,6 +1684,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._telemetry_visible = bool(getattr(self.config, "player_telemetry_visible", False))
         self.progress = ClickableSlider(Qt.Orientation.Horizontal)
         self.progress.set_hover_tooltip_formatter(self._format_progress_tooltip)
+        self._progress_preview = ProgressPreviewManager(
+            self, caption_formatter=self._format_progress_tooltip
+        )
+        self.progress.set_hover_preview_handler(self._progress_preview)
         self.progress.setFixedHeight(24)
         self.progress.setCursor(Qt.CursorShape.PointingHandCursor)
         self.volume_slider = ClickableSlider(Qt.Orientation.Horizontal)
@@ -14940,6 +14958,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _clear_chapter_markers(self) -> None:
         self._current_chapters = []
         self.progress.set_chapter_positions([])
+        self._progress_preview.attach(None)
 
     def _refresh_chapter_markers(self) -> None:
         chapters = self._current_item_chapters()
@@ -14953,6 +14972,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.progress.set_chapter_positions(
             chapter.start_seconds for chapter in chapters
         )
+        item = self._current_play_item()
+        self._progress_preview.attach(item.preview_thumbs if item is not None else None)
 
     def _chapter_auto_skip_enabled(self) -> bool:
         # config 缺省(测试注入)时跟随 AppConfig 默认值:开启。

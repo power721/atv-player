@@ -78,6 +78,7 @@ from atv_player.models import (
     PlaybackDetailField,
     PlaybackDetailValuePart,
     PlaybackLoadResult,
+    PreviewThumbs,
     SpiderDanmakuDirectSource,
     VideoQualityOption,
     SpiderPluginAction,
@@ -725,6 +726,14 @@ def _map_spider_playback_qualities(
     if not qualities:
         return [], ""
     return qualities, selected_quality_id or qualities[0].id
+
+
+def _map_spider_preview_thumbs(payload: object) -> PreviewThumbs | None:
+    """解析 playerContent 的 `preview_thumbs` 字段(进度条悬停预览雪碧图声明)。
+
+    数据不全(缺图/缺网格/缺 interval 也没 times)返回 None,悬停回退纯文字提示。
+    """
+    return PreviewThumbs.from_payload(payload)
 
 
 def _map_playback_detail_actions(payload: object) -> list[PlaybackDetailAction]:
@@ -3184,6 +3193,7 @@ class SpiderPluginController:
         item.url = url
         item.original_url = item.original_url or url
         item.headers = _normalize_headers(payload.get("header"))
+        item.preview_thumbs = _map_spider_preview_thumbs(payload.get("preview_thumbs"))
         item.detail_fields = _map_playback_detail_fields(payload.get("ext"))
         item.detail_actions = _merge_playback_detail_actions(
             item.detail_actions,
