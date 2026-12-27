@@ -485,8 +485,10 @@ def _normalize_manga_brightness(value: object) -> int:
 
 
 def _normalize_manga_auto_scroll_speed(value: object) -> str:
+    # 五个档位键要和 ui/manga_window.py 的 _AUTO_SCROLL_SPEEDS 保持一致(有测试交叉核对);
+    # 漏掉一个的话,那一档选了也存不下来,重启就退回"中"。
     text = str(value or "").strip().lower()
-    return text if text in {"slow", "medium", "fast"} else "medium"
+    return text if text in {"slow", "medium", "fast", "faster", "turbo"} else "medium"
 
 
 class SettingsRepository:

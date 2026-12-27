@@ -204,7 +204,7 @@ _CURSOR_HIDE_DELAY_MS = 2000
 # 速度按"每秒滚过视口高度的百分之几"定,不按像素:窗口大小、分辨率不同,同一档读起来节奏一样。
 # 最慢一档是 2026-12-27 之前的默认速度在 1080p 下的等效值(用户嫌慢,整体提了速)。
 _AUTO_SCROLL_INTERVAL_MS = 16
-_AUTO_SCROLL_SPEEDS = {"slow": 8, "medium": 15, "fast": 25, "faster": 40, "turbo": 60}
+_AUTO_SCROLL_SPEEDS = {"slow": 8, "medium": 15, "fast": 25, "faster": 35, "turbo": 45}
 _AUTO_SCROLL_SPEED_LABELS = (("慢", "slow"), ("中", "medium"), ("快", "fast"), ("很快", "faster"), ("极快", "turbo"))
 _AUTO_SCROLL_DEFAULT_SPEED = "medium"
 _AUTO_SCROLL_TOGGLE_KEY = "A"
