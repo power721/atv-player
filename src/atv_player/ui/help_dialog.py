@@ -26,7 +26,7 @@ from atv_player.diagnostics import SystemInfoEntry
 from atv_player.ui.external_links import external_link_html
 from atv_player.ui.window_chrome import ThemedDialogBase
 
-HelpContext = Literal["main_window", "player_window"]
+HelpContext = Literal["main_window", "player_window", "manga_window"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +70,31 @@ _PLAYER_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("=", "恢复 1.0x"),
 )
 
+_MANGA_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
+    ShortcutEntry("F1", "打开帮助"),
+    ShortcutEntry("Right", "下一张图"),
+    ShortcutEntry("Left", "上一张图的末尾"),
+    ShortcutEntry("Space", "翻一屏,到头翻下一张"),
+    ShortcutEntry("Backspace", "往回翻一屏,到头翻上一张"),
+    ShortcutEntry("Down", "翻一屏,到头翻下一张"),
+    ShortcutEntry("Up", "往回翻一屏,到头翻上一张"),
+    ShortcutEntry("Home", "本章第一张"),
+    ShortcutEntry("End", "本章最后一张"),
+    ShortcutEntry("PgUp", "上一章"),
+    ShortcutEntry("PgDn", "下一章"),
+    ShortcutEntry("Ctrl+Left", "上一章"),
+    ShortcutEntry("Ctrl+Right", "下一章"),
+    ShortcutEntry("+", "放大"),
+    ShortcutEntry("-", "缩小"),
+    ShortcutEntry("0", "恢复缩放"),
+    ShortcutEntry("A", "自动滚动开/关,按任意键或点击停止"),
+    ShortcutEntry("[", "自动滚动减速"),
+    ShortcutEntry("]", "自动滚动加速"),
+    ShortcutEntry("H", "隐藏或显示界面"),
+    ShortcutEntry("F11", "切换全屏"),
+    ShortcutEntry("Esc", "关闭菜单/退出全屏/显示界面/返回主窗口"),
+)
+
 _INSTALL_LINK_COMPONENTS = frozenset({"Node.js", "yt-dlp"})
 _MISSING_SYSTEM_INFO_VALUE = "未安装"
 _INSTALL_LINK_LABEL = "一键安装"
@@ -77,7 +102,12 @@ _INSTALL_LINK_LABEL = "一键安装"
 
 def shortcut_entries_for(context: HelpContext, quit_sequence: QKeySequence) -> tuple[ShortcutEntry, ...]:
     quit_label = quit_sequence.toString(QKeySequence.SequenceFormat.NativeText) or "Ctrl+Q"
-    base_entries = _MAIN_WINDOW_SHORTCUTS if context == "main_window" else _PLAYER_WINDOW_SHORTCUTS
+    if context == "main_window":
+        base_entries = _MAIN_WINDOW_SHORTCUTS
+    elif context == "manga_window":
+        base_entries = _MANGA_WINDOW_SHORTCUTS
+    else:
+        base_entries = _PLAYER_WINDOW_SHORTCUTS
     return (*base_entries, ShortcutEntry(quit_label, "退出应用"))
 
 

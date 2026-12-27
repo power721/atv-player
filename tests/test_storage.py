@@ -110,6 +110,84 @@ def test_settings_repository_normalizes_manga_reader_preferences(tmp_path: Path)
     )
 
 
+def test_settings_repository_round_trips_manga_reader_appearance(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    assert (config.manga_background, config.manga_brightness, config.manga_auto_scroll_speed) == (
+        "dark",
+        100,
+        "medium",
+    )
+
+    config.manga_background = "white"
+    config.manga_brightness = 60
+    config.manga_auto_scroll_speed = "fast"
+    repo.save_config(config)
+
+    loaded = repo.load_config()
+    assert (loaded.manga_background, loaded.manga_brightness, loaded.manga_auto_scroll_speed) == (
+        "white",
+        60,
+        "fast",
+    )
+
+
+def test_settings_repository_normalizes_manga_reader_appearance(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    config.manga_background = "neon"
+    config.manga_brightness = 55  # 只认右键菜单里那几档
+    config.manga_auto_scroll_speed = "turbo"
+    repo.save_config(config)
+
+    loaded = repo.load_config()
+    assert (loaded.manga_background, loaded.manga_brightness, loaded.manga_auto_scroll_speed) == (
+        "dark",
+        100,
+        "medium",
+    )
+
+
+def test_settings_repository_migrates_missing_manga_reader_appearance_columns(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE app_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                base_url TEXT NOT NULL,
+                username TEXT NOT NULL,
+                token TEXT NOT NULL,
+                vod_token TEXT NOT NULL,
+                last_path TEXT NOT NULL,
+                manga_reading_layout TEXT NOT NULL DEFAULT 'continuous',
+                manga_scale_mode TEXT NOT NULL DEFAULT 'auto',
+                manga_zoom REAL NOT NULL DEFAULT 1.0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO app_config (id, base_url, username, token, vod_token, last_path) VALUES (1, 'http://127.0.0.1:4567', '', '', '', '/')"
+        )
+
+    # 旧库(只有最初三个漫画阅读字段)打开时补列、读到默认值,存一次之后能原样回来
+    repo = SettingsRepository(db_path)
+    loaded = repo.load_config()
+    assert (loaded.manga_background, loaded.manga_brightness, loaded.manga_auto_scroll_speed) == (
+        "dark",
+        100,
+        "medium",
+    )
+
+    loaded.manga_background = "black"
+    loaded.manga_brightness = 40
+    loaded.manga_auto_scroll_speed = "slow"
+    repo.save_config(loaded)
+
+    again = repo.load_config()
+    assert (again.manga_background, again.manga_brightness, again.manga_auto_scroll_speed) == ("black", 40, "slow")
+
+
 def test_settings_repository_round_trips_tv_mode_last_channel(tmp_path: Path) -> None:
     repo = SettingsRepository(tmp_path / "app.db")
     config = repo.load_config()

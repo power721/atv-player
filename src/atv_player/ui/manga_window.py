@@ -8,12 +8,24 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QRect,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QActionGroup,
     QCloseEvent,
@@ -30,6 +42,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -49,8 +62,10 @@ from PySide6.QtWidgets import (
 from atv_player.controllers.player_controller import PlayerSession
 from atv_player.episode_titles import playlist_item_display_title
 from atv_player.ui.async_guard import AsyncGuardMixin
+from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
 from atv_player.ui.icon_cache import load_icon, tint_icon
 from atv_player.ui.manga_page_loader import MangaPageLoader
+from atv_player.ui.poster_loader import _decode_image_from_bytes
 from atv_player.ui.theme import (
     build_combobox_popup_qss,
     build_combobox_qss,
@@ -72,6 +87,88 @@ READER_TEXT = "#b0b8c7"
 READER_ERROR_TEXT = "#ff8a80"
 # 目标页没就绪时压在旧页底部的提示条底色。
 READER_NOTICE_BACKGROUND = "rgba(16, 18, 22, 0.86)"
+
+
+@dataclass(frozen=True)
+class _ReaderPalette:
+    """阅读区一套配色:背景色换了,压在上面的状态文字、提示条、滚动条把手要跟着换,否则读不清。"""
+
+    background: str
+    text: str
+    error: str
+    notice_background: str
+    scrollbar_handle: str
+    scrollbar_handle_hover: str
+
+
+_DARK_PALETTE = _ReaderPalette(
+    background=READER_BACKGROUND,
+    text=READER_TEXT,
+    error=READER_ERROR_TEXT,
+    notice_background=READER_NOTICE_BACKGROUND,
+    scrollbar_handle="rgba(255, 255, 255, 0.22)",
+    scrollbar_handle_hover="rgba(255, 255, 255, 0.42)",
+)
+# 阅读区背景色。深色是应用一贯的阅读底色;黑色看黑边页最沉浸;白色/灰色给白底的扫描页,四周不至于对比过强。
+_READER_PALETTES = {
+    "dark": _DARK_PALETTE,
+    "black": _ReaderPalette(
+        background="#000000",
+        text=READER_TEXT,
+        error=READER_ERROR_TEXT,
+        notice_background="rgba(0, 0, 0, 0.86)",
+        scrollbar_handle="rgba(255, 255, 255, 0.22)",
+        scrollbar_handle_hover="rgba(255, 255, 255, 0.42)",
+    ),
+    "white": _ReaderPalette(
+        background="#ffffff",
+        text="#4a5160",
+        error="#c62828",
+        notice_background="rgba(255, 255, 255, 0.86)",
+        scrollbar_handle="rgba(0, 0, 0, 0.22)",
+        scrollbar_handle_hover="rgba(0, 0, 0, 0.42)",
+    ),
+    "gray": _ReaderPalette(
+        background="#7f7f7f",
+        text="#1c2028",
+        error="#8b1a1a",
+        notice_background="rgba(255, 255, 255, 0.86)",
+        scrollbar_handle="rgba(0, 0, 0, 0.22)",
+        scrollbar_handle_hover="rgba(0, 0, 0, 0.42)",
+    ),
+}
+_READER_BACKGROUND_LABELS = (("深色", "dark"), ("黑色", "black"), ("白色", "white"), ("灰色", "gray"))
+_READER_DEFAULT_BACKGROUND = "dark"
+# 亮度档(百分比):在画面上压一层黑色遮罩,只压画面,不动系统亮度。
+_READER_BRIGHTNESS_LEVELS = (100, 80, 60, 40, 20)
+# "保存图片…":另存对话框的格式与写盘参数(质量 -1 = 该格式默认)。没列出的扩展名交给 QImage 按扩展名自己认。
+_IMAGE_SAVE_FILTER = "PNG 图片 (*.png);;JPEG 图片 (*.jpg *.jpeg);;WebP 图片 (*.webp)"
+_IMAGE_SAVE_FORMATS = {".png": ("PNG", -1), ".jpg": ("JPEG", 95), ".jpeg": ("JPEG", 95), ".webp": ("WEBP", 90)}
+_IMAGE_SAVE_SUFFIX_OF_FILTER = (("JPEG", ".jpg"), ("WebP", ".webp"), ("PNG", ".png"))
+# Windows 文件名里不能出现的字符(其它平台也都不能有斜杠),统一换成下划线。
+_UNSAFE_FILE_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _prompt_save_path(parent: QWidget, default_path: str) -> tuple[str, str]:
+    """另存为对话框。单独成函数是为了测试能替换:直接给 PySide6 类的类属性赋值不生效。"""
+    return QFileDialog.getSaveFileName(parent, "保存图片", default_path, _IMAGE_SAVE_FILTER)
+
+
+def _safe_file_stem(text: str) -> str:
+    cleaned = _UNSAFE_FILE_NAME_CHARS.sub("_", text).strip().rstrip(".")
+    return cleaned[:120] or "漫画"
+
+
+def _ensure_image_suffix(path: str, selected_filter: str) -> str:
+    """没写扩展名就按对话框里选中的格式补上;写了的保持原样。"""
+    if Path(path).suffix:
+        return path
+    for keyword, suffix in _IMAGE_SAVE_SUFFIX_OF_FILTER:
+        if keyword in selected_filter:
+            return f"{path}{suffix}"
+    return f"{path}.png"
+
+
 # 高宽比超过该值的图按"条漫"处理:适应宽度 + 纵向滚动,而不是整页塞进窗口。
 _STRIP_ASPECT_RATIO = 2.2
 # 缩放后的页按此高度纵向分块,避开窗口部件的高度上限(超长条漫一页可到几万像素)。
@@ -98,6 +195,21 @@ _LAST_PAGE = -1
 _PRELOAD_PAGE_COUNT = 12
 # 翻进正在预取的那一章时最多等预取这么久;超时(源站卡住)就自己再请求一次。
 _PREFETCH_JOIN_TIMEOUT_SECONDS = 10.0
+# 章节列表里同一章接连被点(双击的第二下、回车连发)时,这么久以内不重复请求源站;
+# 解析卡住时过一会儿再点仍会重新请求。
+_CHAPTER_REQUEST_DEBOUNCE_SECONDS = 1.0
+# 沉浸阅读(界面隐藏/全屏)时鼠标停住这么久就隐藏指针,一动即恢复;与播放窗口一致。
+_CURSOR_HIDE_DELAY_MS = 2000
+# 自动滚动:每 16ms 滚一帧,每帧位移 = 速度 × 间隔(小数累加,攒够 1 像素才滚)。
+# 速度按"每秒滚过视口高度的百分之几"定,不按像素:窗口大小、分辨率不同,同一档读起来节奏一样。
+# 最慢一档是 2026-12-27 之前的默认速度在 1080p 下的等效值(用户嫌慢,整体提了速)。
+_AUTO_SCROLL_INTERVAL_MS = 16
+_AUTO_SCROLL_SPEEDS = {"slow": 8, "medium": 15, "fast": 25, "faster": 40, "turbo": 60}
+_AUTO_SCROLL_SPEED_LABELS = (("慢", "slow"), ("中", "medium"), ("快", "fast"), ("很快", "faster"), ("极快", "turbo"))
+_AUTO_SCROLL_DEFAULT_SPEED = "medium"
+_AUTO_SCROLL_TOGGLE_KEY = "A"
+# 这三个键管自动滚动本身,不算"读者的操作",不会把正在进行的滚动停掉。
+_AUTO_SCROLL_CONTROL_KEYS = frozenset({Qt.Key.Key_A, Qt.Key.Key_BracketLeft, Qt.Key.Key_BracketRight})
 
 _MODE_AUTO = "auto"
 _MODE_FIT_WINDOW = "fit_window"
@@ -127,10 +239,10 @@ _TOAST_BACKGROUND_OPACITY = 0.75
 _FAVORITE_ACTIVE_ICON_COLOR = "#e53935"
 
 
-def _reader_qss() -> str:
+def _reader_qss(palette: _ReaderPalette = _DARK_PALETTE) -> str:
     return f"""
     QScrollArea, QWidget#mangaPageContent {{
-        background: {READER_BACKGROUND};
+        background: {palette.background};
         border: none;
     }}
     QScrollBar:vertical {{
@@ -139,12 +251,12 @@ def _reader_qss() -> str:
         margin: 4px 2px 4px 0;
     }}
     QScrollBar::handle:vertical {{
-        background: rgba(255, 255, 255, 0.22);
+        background: {palette.scrollbar_handle};
         min-height: 32px;
         border-radius: 5px;
     }}
     QScrollBar::handle:vertical:hover {{
-        background: rgba(255, 255, 255, 0.42);
+        background: {palette.scrollbar_handle_hover};
     }}
     QScrollBar::handle:vertical:disabled {{
         background: transparent;
@@ -158,7 +270,7 @@ def _reader_qss() -> str:
         margin: 0 4px 2px 4px;
     }}
     QScrollBar::handle:horizontal {{
-        background: rgba(255, 255, 255, 0.22);
+        background: {palette.scrollbar_handle};
         min-width: 32px;
         border-radius: 5px;
     }}
@@ -171,9 +283,9 @@ def _reader_qss() -> str:
     """
 
 
-def _notice_qss(failed: bool) -> str:
-    color = READER_ERROR_TEXT if failed else READER_TEXT
-    return f"color: {color}; background: {READER_NOTICE_BACKGROUND}; border-radius: 8px; padding: 4px 12px;"
+def _notice_qss(failed: bool, palette: _ReaderPalette = _DARK_PALETTE) -> str:
+    color = palette.error if failed else palette.text
+    return f"color: {color}; background: {palette.notice_background}; border-radius: 8px; padding: 4px 12px;"
 
 
 def _capped_width(image_width: int, image_height: int, target_width: int) -> int:
@@ -229,6 +341,15 @@ class _ReaderSurface(QWidget):
         super().__init__(parent)
         self._zoom = 1.0
         self._failed = False
+        self._palette = _DARK_PALETTE
+        # 沉浸阅读时的指针自动隐藏:鼠标停住满 _CURSOR_HIDE_DELAY_MS 就把指针藏起来,一动即恢复。
+        self._cursor_autohide = False
+        self._cursor_hidden = False
+        self._last_cursor_pos: QPoint | None = None
+        self._cursor_timer = QTimer(self)
+        self._cursor_timer.setSingleShot(True)
+        self._cursor_timer.setInterval(_CURSOR_HIDE_DELAY_MS)
+        self._cursor_timer.timeout.connect(self._hide_cursor)
         self._relayout_timer = QTimer(self)
         self._relayout_timer.setSingleShot(True)
         self._relayout_timer.setInterval(80)
@@ -256,15 +377,21 @@ class _ReaderSurface(QWidget):
         self._content_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         self._status_label = QLabel("")
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._status_label.setStyleSheet(f"color: {READER_TEXT}; font-size: 15px;")
+        self._status_label.setStyleSheet(f"color: {self._palette.text}; font-size: 15px;")
         self._content_layout.addWidget(self._status_label)
         self._scroll.setWidget(self._content)
         self._viewport = self._scroll.viewport()
         self._viewport.installEventFilter(self)
+        # 亮度遮罩:压在内容上的半透明黑,对鼠标透明,不随内容滚动。不透明度为 0 时隐藏。
+        self._dim_overlay = QWidget(self._viewport)
+        self._dim_overlay.setObjectName("mangaDimOverlay")
+        self._dim_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._dim_overlay.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._dim_overlay.hide()
         # 目标页还没就绪时旧页留在原位,只挂这条提示。它是视口的子控件,不随内容滚动。
         self._notice = QLabel("")
         self._notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._notice.setStyleSheet(_notice_qss(failed=False))
+        self._notice.setStyleSheet(_notice_qss(failed=False, palette=self._palette))
         self._notice.setParent(self._viewport)
         self._notice.hide()
 
@@ -305,11 +432,67 @@ class _ReaderSurface(QWidget):
             self._status_label.show()
             return
         self._status_label.hide()
-        self._notice.setStyleSheet(_notice_qss(failed))
+        self._notice.setStyleSheet(_notice_qss(failed, self._palette))
         self._notice.setText(text)
         self._notice.show()
         self._notice.raise_()
         self._place_notice()
+
+    # ── 外观:背景色、亮度、指针自动隐藏 ────────────────────────────────────
+
+    def set_palette(self, palette: _ReaderPalette) -> None:
+        """阅读区背景色,以及压在上面的状态文字、提示条、滚动条把手的配套颜色。"""
+        self._palette = palette
+        self._scroll.setStyleSheet(_reader_qss(palette))
+        self._status_label.setStyleSheet(f"color: {palette.text}; font-size: 15px;")
+        if not self._notice.isHidden():
+            self._notice.setStyleSheet(_notice_qss(self._failed, palette))
+
+    def set_dim(self, percent: int) -> None:
+        """亮度:遮罩的不透明度 = 100% − 亮度。100%(不遮)时收起遮罩。"""
+        alpha = (100 - min(100, max(0, int(percent)))) / 100
+        if alpha <= 0:
+            self._dim_overlay.hide()
+            return
+        self._dim_overlay.setStyleSheet(f"background-color: rgba(0, 0, 0, {alpha:.2f});")
+        self._dim_overlay.setGeometry(self._viewport.rect())
+        self._dim_overlay.show()
+        self._dim_overlay.raise_()
+        if not self._notice.isHidden():
+            self._notice.raise_()  # 加载/失败提示条要压在遮罩上面,保持可读
+
+    def set_cursor_autohide(self, enabled: bool) -> None:
+        """沉浸阅读(界面隐藏/全屏)时鼠标停住就隐藏指针;关掉时立即恢复。"""
+        self._cursor_autohide = enabled
+        self._cursor_timer.stop()
+        if enabled:
+            self._cursor_timer.start()
+        else:
+            self._show_cursor()
+
+    def _wake_cursor(self, event: QMouseEvent | None = None) -> None:
+        """鼠标动了或按下了:恢复指针并重新计时。
+
+        内容在静止的指针下滚动时 Qt 会补发位置不变的 MouseMove,那不算动(自动滚动时指针该继续藏着)。
+        """
+        if not self._cursor_autohide:
+            return
+        if event is not None:
+            position = event.globalPosition().toPoint()
+            if position == self._last_cursor_pos:
+                return
+            self._last_cursor_pos = position
+        self._show_cursor()
+        self._cursor_timer.start()
+
+    def _hide_cursor(self) -> None:
+        self._cursor_hidden = True
+        # 设在滚动容器上:视口、滚动条、图片分块都没有自己的指针,会一路继承下来。
+        self._scroll.setCursor(Qt.CursorShape.BlankCursor)
+
+    def _show_cursor(self) -> None:
+        self._cursor_hidden = False
+        self._scroll.unsetCursor()
 
     def _place_notice(self) -> None:
         if self._notice.isHidden():
@@ -325,16 +508,20 @@ class _ReaderSurface(QWidget):
             if event_type == QEvent.Type.Resize:
                 self._relayout_timer.start()
                 self._place_notice()
+                self._dim_overlay.setGeometry(self._viewport.rect())
             elif isinstance(event, QContextMenuEvent):
                 self.context_menu_requested.emit(event.globalPos())
                 return True
             elif isinstance(event, QWheelEvent) and self._handle_edge_wheel(event):
                 return True
             elif isinstance(event, QMouseEvent):
-                if event_type == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-                    self._press_pos = event.position().toPoint()
-                    self._drag_last_pos = None
+                if event_type == QEvent.Type.MouseButtonPress:
+                    self._wake_cursor()
+                    if event.button() == Qt.MouseButton.LeftButton:
+                        self._press_pos = event.position().toPoint()
+                        self._drag_last_pos = None
                 elif event_type == QEvent.Type.MouseMove:
+                    self._wake_cursor(event)
                     self._handle_drag(event)
                 elif (
                     event_type == QEvent.Type.MouseButtonRelease
@@ -385,6 +572,21 @@ class _ReaderSurface(QWidget):
         value = scrollbar.value()
         target = min(value + step, scrollbar.maximum()) if direction > 0 else max(0, value - step)
         return None if target == value else target
+
+    def scroll_by(self, pixels: int) -> bool:
+        """自动滚动:往下滚这么多像素。返回 True 表示这一帧还在滚;到头了返回 False。"""
+        scrollbar = self._scroll.verticalScrollBar()
+        if scrollbar.maximum() <= 0 or scrollbar.value() >= scrollbar.maximum():
+            return False
+        scrollbar.setValue(min(scrollbar.maximum(), scrollbar.value() + pixels))
+        return True
+
+    def whole_content_in_view(self) -> bool:
+        """内容整个落在视口里(没有滚动范围)。"""
+        return self._scroll.verticalScrollBar().maximum() <= 0
+
+    def viewport_height(self) -> int:
+        return max(1, self._viewport.height())
 
     def _handle_edge_wheel(self, event: QWheelEvent) -> bool:
         """滚轮翻页。返回 True 表示事件已消费。
@@ -1041,6 +1243,33 @@ class MangaContinuousView(_ReaderSurface):
                 return index
         return len(self._heights) - 1
 
+    def page_at(self, y: int) -> int:
+        """内容纵坐标 ``y`` 落在第几页(右键复制/保存图片用)。"""
+        return self._page_at(max(0, int(y))) if self._urls else 0
+
+
+class _AutoScrollInterruptFilter(QObject):
+    """自动滚动期间挂在应用上的事件过滤器:任何按键、鼠标按下或滚轮都停下自动滚动。不消费事件。
+
+    管自动滚动自己的键(A 开关、[ ] 调速)除外:开关要留给窗口快捷键去关,这里先停的话快捷键会把它重新打开。
+    """
+
+    _STOP_EVENT_TYPES = frozenset(
+        {QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.Wheel, QEvent.Type.TouchBegin}
+    )
+
+    def __init__(self, on_interrupt: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_interrupt = on_interrupt
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt 虚函数命名
+        event_type = event.type()
+        if event_type in self._STOP_EVENT_TYPES and not (
+            event_type == QEvent.Type.KeyPress and event.key() in _AUTO_SCROLL_CONTROL_KEYS
+        ):
+            self._on_interrupt()
+        return False
+
 
 class _MangaWindowSignals(QObject):
     chapter_loaded = Signal(int, int, str)  # 加载令牌, 章节下标, 错误信息(空=成功)
@@ -1093,14 +1322,21 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._pending_page = 0
         self._chapter_token = 0
         self._anchor_bottom = False
+        # 阅读区外观与自动滚动速度(右键菜单里选);真实值在 _restore_reading_preferences 里从配置读出来。
+        self._reader_background = _READER_DEFAULT_BACKGROUND
+        self._reader_brightness_level = 100
+        self._auto_scroll_speed_choice = _AUTO_SCROLL_DEFAULT_SPEED
         # 在途/刚完成的"下一章预取",按章节下标:翻进同一章时等它,不重复请求源站。
         self._chapter_prefetches: dict[int, _ChapterPrefetch] = {}
+        # 刚发起解析、还没回来的章节与发起时刻(章节列表的连点/回车连发不重复请求源站)。
+        self._chapter_requested: tuple[int, float] | None = None
         # 本章内解析失败过(或解析出来没有图片)的章节:不在每次翻页时反复重试,换章后清空。
         self._prefetch_skipped: set[int] = set()
         # 本章内加载失败过的图片:不再作为预取自动重试,换章后清空。
         self._failed_pages: set[str] = set()
         self._chrome_visible = True
         self._context_menu: QMenu | None = None  # 打开中的右键菜单(Esc 留给它自己关)
+        self.help_dialog: ShortcutHelpDialog | None = None
         self._updating_volume_combo = False
         # 进全屏之前是不是最大化:退出全屏时回到原样,而不是掉回默认尺寸。
         self._maximized_before_fullscreen = False
@@ -1115,6 +1351,15 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._progress_timer.timeout.connect(self._report_progress)
         self._build_ui()
         self._restore_reading_preferences()
+        # 自动滚动:定时器把阅读区往下推;挂在应用上的过滤器负责"任何按键/点击即停"。
+        self._auto_scroll_timer = QTimer(self)
+        self._auto_scroll_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._auto_scroll_timer.setInterval(_AUTO_SCROLL_INTERVAL_MS)
+        self._auto_scroll_timer.timeout.connect(self._auto_scroll_tick)
+        self._auto_scroll_carry = 0.0
+        # 整页可见、没得滚时开始停留的时刻;None = 还在滚。
+        self._auto_scroll_dwell_since: float | None = None
+        self._auto_scroll_filter = _AutoScrollInterruptFilter(self._stop_auto_scroll)
         self._install_shortcuts()
         self.resize(1240, 860)
         # 阅读窗口一打开就最大化:漫画页在默认尺寸下看不清。状态在显示之前就置好,
@@ -1173,14 +1418,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.prev_chapter_button = QPushButton("上一章")
         self.prev_page_button = QPushButton("上一页")
         self.prev_chapter_button.setToolTip("上一章 (Ctrl+← / PageUp)")
-        self.prev_page_button.setToolTip("上一页 (Backspace):长页或连读时先翻一屏,到头才翻页;← 直接跳上一张")
+        self.prev_page_button.setToolTip("上一页 (Backspace / ↑):长页或连读时先翻一屏,到头才翻页;← 直接跳上一张")
         self.page_slider = QSlider(Qt.Orientation.Horizontal)
         self.page_slider.setPageStep(1)
         self.page_slider.setToolTip("拖动定位到本章页面")
         self.page_label = QLabel("— / —")
         self.next_page_button = QPushButton("下一页")
         self.next_chapter_button = QPushButton("下一章")
-        self.next_page_button.setToolTip("下一页 (Space):长页或连读时先翻一屏,到头才翻页;→ 直接跳下一张")
+        self.next_page_button.setToolTip("下一页 (Space / ↓):长页或连读时先翻一屏,到头才翻页;→ 直接跳下一张")
         self.next_chapter_button.setToolTip("下一章 (Ctrl+→ / PageDown)")
         self.layout_combo = QComboBox()
         self.layout_combo.setToolTip("阅读布局:单页翻页或整章连读")
@@ -1261,6 +1506,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.sidebar.setMaximumWidth(440)
         self.title_label = QLabel("")
         self.title_label.setWordWrap(True)
+        # 标题可选中复制(与媒体详情页的标题一致):拖选后 Ctrl+C。点过标题焦点会落在它身上,
+        # 实测方向键/空格/换章快捷键照常触发,不会被可选中的文字抢走。
+        self.title_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.volume_combo = QComboBox()
         self.volume_combo.setVisible(False)
         self.volume_combo.currentIndexChanged.connect(self._on_volume_changed)
@@ -1268,7 +1516,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.chapter_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.chapter_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.chapter_list.setUniformItemSizes(True)
+        # 鼠标单击、键盘回车、双击三个入口都打开章节:只接 itemClicked 时,方向键移过高亮后按回车没反应。
         self.chapter_list.itemClicked.connect(self._on_chapter_clicked)
+        self.chapter_list.itemActivated.connect(self._on_chapter_clicked)
         self.synopsis_panel = QWidget()
         synopsis_layout = QVBoxLayout(self.synopsis_panel)
         synopsis_layout.setContentsMargins(0, 0, 0, 0)
@@ -1350,18 +1600,35 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.zoom_label.setText(f"{round(zoom * 100)}%")
         if layout == _MODE_CONTINUOUS:
             self.view_stack.setCurrentWidget(self.continuous_view)
+        # 背景色、亮度、自动滚动速度没有常驻控件,右键菜单里选;这里读出来备着。
+        background = str(getattr(self.config, "manga_background", _READER_DEFAULT_BACKGROUND) or "")
+        self._reader_background = background if background in _READER_PALETTES else _READER_DEFAULT_BACKGROUND
+        try:
+            brightness = int(getattr(self.config, "manga_brightness", 100))
+        except (TypeError, ValueError):
+            brightness = 100
+        self._reader_brightness_level = brightness if brightness in _READER_BRIGHTNESS_LEVELS else 100
+        speed = str(getattr(self.config, "manga_auto_scroll_speed", _AUTO_SCROLL_DEFAULT_SPEED) or "")
+        self._auto_scroll_speed_choice = speed if speed in _AUTO_SCROLL_SPEEDS else _AUTO_SCROLL_DEFAULT_SPEED
+        self._apply_reader_appearance()
 
     def _install_shortcuts(self) -> None:
         # 窗口级快捷键优先于控件:按钮/滑块已设 NoFocus,方向键与空格恒为翻页。
-        # 方向键直接跳到上/下一张;空格、Backspace 是阅读流按键,长页或连读时先翻一屏;PageUp/Down 换章。
+        # 方向键左右直接跳到上/下一张;空格、Backspace、上下方向键是阅读流按键,长页或连读时先翻一屏;
+        # PageUp/Down 换章。
         # 键名写 "PgUp"/"PgDown":"PageUp"/"PageDown" 不是合法键名,会被静默解析成未知键,快捷键永远不触发。
         bindings = (
             ("Left", lambda: self._jump_page(-1)),
             ("PgUp", lambda: self._step_chapter(-1)),
             ("Backspace", lambda: self._turn_page(-1)),
+            ("Up", lambda: self._scroll_key(-1)),
             ("Right", lambda: self._jump_page(1)),
             ("PgDown", lambda: self._step_chapter(1)),
             ("Space", lambda: self._turn_page(1)),
+            ("Down", lambda: self._scroll_key(1)),
+            ("A", self.toggle_auto_scroll),
+            ("[", lambda: self._step_auto_scroll_speed(-1)),
+            ("]", lambda: self._step_auto_scroll_speed(1)),
             ("Home", lambda: self._turn_page_to(0)),
             ("End", lambda: self._turn_page_to(self._page_count - 1)),
             ("Ctrl+Left", lambda: self._step_chapter(-1)),
@@ -1376,9 +1643,39 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             ("Esc", self._handle_escape),
         )
         for sequence, handler in bindings:
+            if QKeySequence(sequence)[0].key() not in _AUTO_SCROLL_CONTROL_KEYS:
+                handler = self._user_action(handler)
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.activated.connect(handler)
+        # 与播放窗口同款:F1 打开本窗口的快捷键帮助;
+        # Ctrl+Q 是标题栏关闭按钮(退出应用)的键盘等价物。
+        self.help_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F1), self)
+        self.help_shortcut.activated.connect(self._show_shortcut_help)
+        self.quit_shortcut = QShortcut(QKeySequence.StandardKey.Quit, self)
+        self.quit_shortcut.activated.connect(self._quit_application)
+
+    def _show_shortcut_help(self) -> None:
+        dialog = show_shortcut_help_dialog(
+            self,
+            context="manga_window",
+            existing_dialog=self.help_dialog,
+            quit_sequence=self.quit_shortcut.key(),
+        )
+        if dialog is self.help_dialog:
+            return
+        self.help_dialog = dialog
+        dialog.destroyed.connect(self._clear_help_dialog_reference)
+
+    def _clear_help_dialog_reference(self, *_args) -> None:
+        self.help_dialog = None
+
+    def _close_help_dialog(self) -> None:
+        dialog = self.help_dialog
+        if dialog is None:
+            return
+        self.help_dialog = None
+        dialog.close()
 
     def _apply_theme(self) -> None:
         manager = current_theme_manager()
@@ -1386,6 +1683,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         tokens = manager.tokens_for(theme)
         player_tokens = manager.player_tokens_for(theme)
         self.refresh_window_chrome()
+        # 帮助对话框开着时跟着换肤。
+        if self.help_dialog is not None:
+            self.help_dialog.refresh_window_chrome()
         self.sidebar.setStyleSheet(build_player_panel_qss(tokens))
         self.chapter_list.setStyleSheet(build_player_list_qss(tokens))
         self.synopsis_heading.setStyleSheet(f"color: {tokens.text_secondary}; font-weight: 600; background: transparent;")
@@ -1489,6 +1789,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     # ── 会话 ──────────────────────────────────────────────────────────────
 
     def open_session(self, session: PlayerSession) -> None:
+        self._stop_auto_scroll()
         self._flush_progress()
         self._chapter_token += 1
         self.session = session
@@ -1601,7 +1902,18 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _on_chapter_clicked(self, item: QListWidgetItem) -> None:
         row = self.chapter_list.row(item)
-        if row >= 0 and (row != self.current_index or not self._pages):
+        if row < 0:
+            return
+        # 双击的第二下、回车连发:这一章刚请求过、还在解析,不重复请求源站。
+        requested = self._chapter_requested
+        if (
+            row == self.current_index
+            and requested is not None
+            and requested[0] == row
+            and monotonic() - requested[1] < _CHAPTER_REQUEST_DEBOUNCE_SECONDS
+        ):
+            return
+        if row != self.current_index or not self._pages:
             self._load_chapter(row, 0)
 
     def _on_volume_changed(self, index: int) -> None:
@@ -1660,6 +1972,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             if self._can_deliver_async_result():
                 self._signals.chapter_loaded.emit(token, index, error)
 
+        self._chapter_requested = (index, monotonic())
         threading.Thread(target=run, daemon=True, name="manga-chapter-load").start()
 
     def _handle_chapter_loaded(self, token: int, index: int, error: str) -> None:
@@ -1694,13 +2007,115 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     # ── 翻页 ──────────────────────────────────────────────────────────────
 
     def _turn_page(self, direction: int) -> None:
-        """阅读流(空格/Backspace/点击分区/翻页按钮):先翻一屏,到页底或章底才跳到上/下一张。"""
+        """阅读流(空格/Backspace/↑/↓/点击分区/翻页按钮):先翻一屏,到页底或章底才跳到上/下一张。"""
         if not self._pages:
             return
         if self._active_view().scroll_by_screen(direction):
             self._announce_position()
             return  # 这一页/这一列里还有没看到的一屏,不跳过内容
         self._jump_page(direction)
+
+    def _scroll_key(self, direction: int) -> None:
+        """↑/↓:阅读流按键,与空格/Backspace 同义(先翻一屏,到头才翻页/跨章)。
+
+        章节列表有焦点时这两个键归列表:移动高亮,回车再打开。
+        """
+        if self.chapter_list.hasFocus():
+            self._move_chapter_highlight(direction)
+            return
+        self._turn_page(direction)
+
+    def _move_chapter_highlight(self, direction: int) -> None:
+        count = self.chapter_list.count()
+        if count <= 0:
+            return
+        row = min(count - 1, max(0, self.chapter_list.currentRow() + direction))
+        self.chapter_list.setCurrentRow(row)
+        self.chapter_list.scrollToItem(self.chapter_list.item(row))
+
+    # ── 自动滚动 ──────────────────────────────────────────────────────────
+
+    def _auto_scroll_speed(self) -> int:
+        """当前档位换算成每秒像素:视口高度 × 档位百分比。"""
+        percent = _AUTO_SCROLL_SPEEDS[self._auto_scroll_speed_choice]
+        return max(1, round(self._active_view().viewport_height() * percent / 100))
+
+    def _auto_scroll_speed_text(self, key: str) -> str:
+        """档位的菜单项 / 提示文字,带上"几秒滚完一屏",比百分比直观。"""
+        label = dict((speed_key, text) for text, speed_key in _AUTO_SCROLL_SPEED_LABELS).get(key, "中")
+        seconds = 100 / _AUTO_SCROLL_SPEEDS.get(key, _AUTO_SCROLL_SPEEDS["medium"])
+        pace = f"{seconds:.1f}".rstrip("0").rstrip(".")  # 12.5 → 12.5;6.7 → 6.7;5.0 → 5
+        return f"{label}(约 {pace} 秒一屏)"
+
+    def _step_auto_scroll_speed(self, direction: int) -> None:
+        """[ / ]:自动滚动速度减一档 / 加一档。正在滚动时调即时生效;到头了就停在最高或最低档。"""
+        keys = list(_AUTO_SCROLL_SPEEDS)
+        index = keys.index(self._auto_scroll_speed_choice)
+        target = min(len(keys) - 1, max(0, index + direction))
+        self._set_auto_scroll_speed(keys[target])
+        self._show_position_toast(f"自动滚动速度:{self._auto_scroll_speed_text(self._auto_scroll_speed_choice)}")
+
+    def toggle_auto_scroll(self) -> None:
+        """开:画面匀速往下走,滚到头接下一张、下一章;关:停。阅读期间的任何按键/点击都会先把它停掉。"""
+        if self._auto_scroll_timer.isActive():
+            self._stop_auto_scroll()
+            return
+        if not self._pages:
+            return
+        self._auto_scroll_carry = 0.0
+        self._auto_scroll_dwell_since = None
+        self._auto_scroll_timer.start()
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._auto_scroll_filter)
+        self._show_position_toast("自动滚动中:按任意键或点击停止")
+
+    def _stop_auto_scroll(self) -> None:
+        """停下自动滚动(没在滚时什么都不做)。读者自己的操作、换章、回主窗口都走这里。"""
+        if not self._auto_scroll_timer.isActive():
+            return
+        self._auto_scroll_timer.stop()
+        # 过滤器可能正是在自己的回调里把滚动停下的:摘除推迟到下一轮事件循环,不在 Qt 遍历过滤器时改它的列表。
+        QTimer.singleShot(0, self._detach_auto_scroll_filter)
+
+    def _detach_auto_scroll_filter(self) -> None:
+        if self._auto_scroll_timer.isActive():
+            return  # 停下之后这一轮里又开了:过滤器接着用
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self._auto_scroll_filter)
+
+    def _auto_scroll_tick(self) -> None:
+        if not self._pages:
+            return  # 跨章加载中:下一章的页到了接着滚
+        speed = self._auto_scroll_speed()
+        self._auto_scroll_carry += speed * _AUTO_SCROLL_INTERVAL_MS / 1000
+        step = math.floor(self._auto_scroll_carry)
+        self._auto_scroll_carry -= step
+        view = self._active_view()
+        if step > 0 and view.scroll_by(step):
+            return
+        if view.whole_content_in_view():
+            # 整页(整章)本来就看得全、没得滚:停满"滚过一屏"的时间再翻,不能一帧一张。
+            dwell = view.viewport_height() / speed
+            if self._auto_scroll_dwell_since is None:
+                self._auto_scroll_dwell_since = monotonic()
+            if monotonic() - self._auto_scroll_dwell_since < dwell:
+                return
+        self._auto_scroll_dwell_since = None
+        before = (self.current_index, self._page_index)
+        self._jump_page(1)
+        if (self.current_index, self._page_index) == before and self._pages:
+            self._stop_auto_scroll()  # 已经是末章末页(位置没变,上面只提示了一下)
+
+    def _user_action(self, handler):
+        """包一层:读者自己翻了页/换了章,自动滚动就停(开关自动滚动的键除外)。"""
+
+        def run() -> None:
+            self._stop_auto_scroll()
+            handler()
+
+        return run
 
     def _jump_page(self, direction: int) -> None:
         """直接跳到上/下一张(方向键、滚轮在页边缘继续滚)。已在全书首尾时提示一下。"""
@@ -1860,7 +2275,33 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.config.manga_reading_layout = str(self.layout_combo.currentData() or _MODE_CONTINUOUS)
         self.config.manga_scale_mode = str(self.scale_combo.currentData() or _MODE_AUTO)
         self.config.manga_zoom = self.page_view.zoom
+        self.config.manga_background = self._reader_background
+        self.config.manga_brightness = self._reader_brightness_level
+        self.config.manga_auto_scroll_speed = self._auto_scroll_speed_choice
         self._save_config()
+
+    # ── 阅读区外观与自动滚动设置(右键菜单里选,持久化) ──────────────────────
+
+    def _apply_reader_appearance(self) -> None:
+        palette = _READER_PALETTES[self._reader_background]
+        for view in (self.page_view, self.continuous_view):
+            view.set_palette(palette)
+            view.set_dim(self._reader_brightness_level)
+
+    def _set_reader_background(self, key: str) -> None:
+        self._reader_background = key if key in _READER_PALETTES else _READER_DEFAULT_BACKGROUND
+        self._apply_reader_appearance()
+        self._save_reading_preferences()
+
+    def _set_reader_brightness(self, level: int) -> None:
+        self._reader_brightness_level = level if level in _READER_BRIGHTNESS_LEVELS else 100
+        self._apply_reader_appearance()
+        self._save_reading_preferences()
+
+    def _set_auto_scroll_speed(self, key: str) -> None:
+        self._auto_scroll_speed_choice = key if key in _AUTO_SCROLL_SPEEDS else _AUTO_SCROLL_DEFAULT_SPEED
+        self._auto_scroll_carry = 0.0
+        self._save_reading_preferences()
 
     def _handle_continuous_page_changed(self, index: int) -> None:
         # 连读靠滚动阅读:视口顶到了哪一页,那一页就是当前页(进度、滑块、跨章预取都跟着它走)。
@@ -1995,22 +2436,59 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _show_context_menu(self, global_pos: QPoint) -> None:
         # exec 是嵌套事件循环:期间窗口快捷键仍然生效,Esc 要留给菜单自己(_handle_escape 认 _context_menu)。
-        menu = self._build_context_menu()
+        menu = self._build_context_menu(self._page_at_global(global_pos))
         self._context_menu = menu
         menu.exec(global_pos)
         if self._context_menu is menu:
             self._context_menu = None
         menu.deleteLater()
 
-    def _build_context_menu(self) -> QMenu:
-        """阅读区右键菜单,写法与播放窗口一致。选项都镜像到现有控件,切换与持久化不另写一套。"""
+    def _build_context_menu(self, page_index: int | None = None) -> QMenu:
+        """阅读区右键菜单,写法与播放窗口一致。
+
+        布局与缩放镜像到现有控件;没有常驻控件的选项(阅读背景、亮度、自动滚动)在这里选,选中即生效并持久化。
+        ``page_index`` 是右键所在的那一页,"复制图片 / 保存图片"用它;没给就是当前页。
+        """
         menu = QMenu(self)
         menu.addMenu(self._build_choice_menu("阅读布局", menu, self.layout_combo))
         menu.addMenu(self._build_choice_menu("图片缩放", menu, self.scale_combo))
+        menu.addMenu(
+            self._build_radio_menu(
+                "阅读背景", menu, _READER_BACKGROUND_LABELS, self._reader_background, self._set_reader_background
+            )
+        )
+        menu.addMenu(
+            self._build_radio_menu(
+                "亮度",
+                menu,
+                ((f"{level}%", level) for level in _READER_BRIGHTNESS_LEVELS),
+                self._reader_brightness_level,
+                self._set_reader_brightness,
+            )
+        )
         menu.addSeparator()
         menu.addAction("放大 (+)", self.zoom_in_button.click)
         menu.addAction("缩小 (-)", self.zoom_out_button.click)
         menu.addAction("恢复缩放 (0)", self._change_zoom(self.page_view.reset_zoom))
+        menu.addSeparator()
+        auto_scroll_action = menu.addAction(f"自动滚动 ({_AUTO_SCROLL_TOGGLE_KEY})")
+        auto_scroll_action.setCheckable(True)
+        auto_scroll_action.setChecked(self._auto_scroll_timer.isActive())
+        auto_scroll_action.setEnabled(bool(self._pages))
+        auto_scroll_action.triggered.connect(self.toggle_auto_scroll)
+        menu.addMenu(
+            self._build_radio_menu(
+                "自动滚动速度",
+                menu,
+                ((self._auto_scroll_speed_text(key), key) for _label, key in _AUTO_SCROLL_SPEED_LABELS),
+                self._auto_scroll_speed_choice,
+                self._set_auto_scroll_speed,
+            )
+        )
+        menu.addSeparator()
+        has_pages = bool(self._pages)
+        menu.addAction("复制图片", lambda: self._copy_page_image(page_index)).setEnabled(has_pages)
+        menu.addAction("保存图片…", lambda: self._save_page_image(page_index)).setEnabled(has_pages)
         menu.addSeparator()
         hide_action = menu.addAction("隐藏界面 (H)")
         hide_action.setCheckable(True)
@@ -2037,6 +2515,93 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             group.addAction(action)
         return submenu
 
+    def _build_radio_menu(self, title: str, parent: QMenu, options, current, on_pick) -> QMenu:
+        """一组互斥的选项子菜单(阅读背景、亮度、自动滚动速度):没有对应的下拉框,选中即生效并持久化。"""
+        submenu = QMenu(title, parent)
+        group = QActionGroup(submenu)
+        group.setExclusive(True)
+        for label, value in options:
+            action = submenu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(value == current)
+            action.triggered.connect(lambda _checked=False, value=value: on_pick(value))
+            group.addAction(action)
+        return submenu
+
+    # ── 复制 / 保存当前页 ──────────────────────────────────────────────────
+
+    def _page_at_global(self, global_pos: QPoint) -> int:
+        """右键落在哪一页上:连读里按纵向位置找;点不在阅读区时就是当前页。"""
+        view = self._active_view()
+        local = view._viewport.mapFromGlobal(global_pos)
+        if self._continuous() and self._pages and view._viewport.rect().contains(local):
+            return view.page_at(view._scroll.verticalScrollBar().value() + local.y())
+        return self._page_index
+
+    def _export_page_index(self, index: int | None) -> int:
+        if not self._pages:
+            return 0
+        wanted = self._page_index if index is None else index
+        return min(max(0, int(wanted)), self._page_count - 1)
+
+    def _page_image_for_export(self, index: int) -> QImage | None:
+        """要复制/保存的那一页的原图位图。
+
+        加载器内存里被挤出去了(或单页就超过内存上限的超长条漫)就按磁盘缓存的原始字节重新解码;
+        拿不到就提示,不走网络。
+        """
+        if not self._pages:
+            return None
+        url = self._pages[index]
+        image = self._page_loader.cached_image(url)
+        if image is None or image.isNull():
+            read_cached_bytes = getattr(self._page_loader, "cached_bytes", None)
+            data = read_cached_bytes(url) if callable(read_cached_bytes) else None
+            image = _decode_image_from_bytes(data) if data else None
+        if image is None or image.isNull():
+            self._show_position_toast(f"第 {index + 1} 页还没加载好,稍后再试")
+            return None
+        return image
+
+    def _page_file_stem(self, page: int) -> str:
+        session = self.session
+        title = str(getattr(getattr(session, "vod", None), "vod_name", "") or "").strip() or "漫画"
+        chapter = ""
+        if session is not None and 0 <= self.current_index < len(session.playlist):
+            chapter = playlist_item_display_title(session.playlist[self.current_index], "original") or ""
+        return _safe_file_stem(" - ".join(part for part in (title, chapter, f"P{page + 1:03d}") if part))
+
+    def _copy_page_image(self, index: int | None = None) -> None:
+        if not self._pages:
+            return
+        image = self._page_image_for_export(self._export_page_index(index))
+        if image is None:
+            return
+        QApplication.clipboard().setImage(image)
+        self._show_position_toast("已复制图片")
+
+    def _save_page_image(self, index: int | None = None) -> None:
+        if not self._pages:
+            return
+        page = self._export_page_index(index)
+        image = self._page_image_for_export(page)
+        if image is None:
+            return
+        # 用解码后的位图另存(不用缓存的原始字节):有的图床会伪装文件头,原样存出去扩展名对不上内容。
+        pictures = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+        stem = self._page_file_stem(page)
+        path, selected_filter = _prompt_save_path(self, str(Path(pictures) / f"{stem}.png") if pictures else f"{stem}.png")
+        if not path:
+            return
+        path = _ensure_image_suffix(path, selected_filter)
+        image_format, quality = _IMAGE_SAVE_FORMATS.get(Path(path).suffix.lower(), ("", -1))
+        try:
+            saved = image.save(path, image_format, quality) if image_format else image.save(path)
+        except (OSError, ValueError) as exc:
+            saved = False
+            logger.info("Manga page save failed path=%s error=%s", path, exc)
+        self._show_position_toast(f"已保存:{Path(path).name}" if saved else "保存失败,换个位置再试")
+
     # ── 界面显隐 ──────────────────────────────────────────────────────────
 
     def toggle_chrome(self) -> None:
@@ -2053,6 +2618,13 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         else:
             # 隐藏后界面上没有可见的回去入口:提示一次怎么恢复。
             self._show_position_toast("已隐藏界面:右键或按 H 恢复", seconds=_CHROME_HIDDEN_HINT_SECONDS)
+        self._sync_cursor_autohide()
+
+    def _sync_cursor_autohide(self) -> None:
+        # 界面隐藏或全屏时整个窗口都是阅读区:鼠标停住就把指针藏起来(与播放窗口一致)。
+        immersive = not self._chrome_visible or self.isFullScreen()
+        for view in (self.page_view, self.continuous_view):
+            view.set_cursor_autohide(immersive)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt 虚函数命名
         # 隐藏界面、进出全屏时窗口尺寸不变,但阅读区变高变矮:浮层要跟着重新定位。
@@ -2112,6 +2684,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _handle_escape(self) -> None:
         if self._context_menu is not None:
             return  # 右键菜单开着:Esc 留给菜单自己关,不能一路退到主窗口
+        if self.help_dialog is not None and self.help_dialog.isVisible():
+            self._close_help_dialog()
+            return
         if self.isFullScreen():
             self._exit_fullscreen()
             return
@@ -2120,12 +2695,25 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         self._return_to_main()
 
+    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 虚函数命名
+        # 没被快捷键接走的按键也算读者的操作:自动滚动停下,其余照旧交给基类(Tab 换焦点等)。
+        self._stop_auto_scroll()
+        super().keyPressEvent(event)
+
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 虚函数命名
         super().showEvent(event)
         # 每次显示重刷主题:窗口可能是在设置里切换深浅色之后才再次进入的。
         self._apply_theme()
+        self._sync_cursor_autohide()
         QTimer.singleShot(0, self.page_view.relayout)
         QTimer.singleShot(0, self.continuous_view.relayout)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt 虚函数命名
+        # 回主界面只是隐藏:自动滚动停下,指针计时器不必空转(再显示时按界面状态重新算)。
+        self._stop_auto_scroll()
+        for view in (self.page_view, self.continuous_view):
+            view.set_cursor_autohide(False)
+        super().hideEvent(event)
 
     # ── 进度(只落本地,不同步) ────────────────────────────────────────────
 
@@ -2153,6 +2741,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     # ── 关闭/返回 ─────────────────────────────────────────────────────────
 
     def _return_to_main(self) -> None:
+        self._stop_auto_scroll()
+        self._close_help_dialog()
         self._flush_progress()
         # 作废在途的章节请求,迟到的章节结果不再落到界面上。
         self._chapter_token += 1
@@ -2164,6 +2754,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _shutdown(self) -> None:
         self._chapter_token += 1
         self._progress_timer.stop()
+        self._stop_auto_scroll()
+        self._detach_auto_scroll_filter()
         shutdown = getattr(self._page_loader, "shutdown", None)
         if callable(shutdown):
             shutdown()
@@ -2203,6 +2795,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._return_to_main()
             return
         self._deactivate_async_guard()
+        self._close_help_dialog()
         self._flush_progress()
         self._shutdown()
         # 应用退出过程中被关(点了关闭按钮/会话结束):保留"下次启动续读"的状态,

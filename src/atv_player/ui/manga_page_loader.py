@@ -203,6 +203,10 @@ class MangaPageLoader(QObject):
         with self._lock:
             return self._memory.get(image_url)
 
+    def cached_bytes(self, image_url: str) -> bytes | None:
+        """磁盘缓存里的原始字节(只读缓存,不走网络);没有就返回 None。"""
+        return self._read_disk(image_url)
+
     def _release(self, image_url: str) -> None:
         with self._lock:
             if self._pending.get(image_url, 0) <= 1:

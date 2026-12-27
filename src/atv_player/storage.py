@@ -470,6 +470,25 @@ def _normalize_manga_zoom(value: object) -> float:
     return min(4.0, max(0.25, zoom))
 
 
+def _normalize_manga_background(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"dark", "black", "white", "gray"} else "dark"
+
+
+def _normalize_manga_brightness(value: object) -> int:
+    # 只认阅读区右键菜单里那几档,别的值(旧库的脏数据、手改的)回到不遮罩的 100。
+    try:
+        level = int(value)
+    except (TypeError, ValueError):
+        return 100
+    return level if level in {100, 80, 60, 40, 20} else 100
+
+
+def _normalize_manga_auto_scroll_speed(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in {"slow", "medium", "fast"} else "medium"
+
+
 class SettingsRepository:
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
@@ -627,6 +646,9 @@ class SettingsRepository:
                     manga_reading_layout TEXT NOT NULL DEFAULT 'continuous',
                     manga_scale_mode TEXT NOT NULL DEFAULT 'auto',
                     manga_zoom REAL NOT NULL DEFAULT 1.0,
+                    manga_background TEXT NOT NULL DEFAULT 'dark',
+                    manga_brightness INTEGER NOT NULL DEFAULT 100,
+                    manga_auto_scroll_speed TEXT NOT NULL DEFAULT 'medium',
                     tv_mode_last_channel TEXT NOT NULL DEFAULT '',
                     tv_mode_last_channel_name TEXT NOT NULL DEFAULT ''
                 )
@@ -1081,6 +1103,18 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN manga_zoom REAL NOT NULL DEFAULT 1.0"
                 )
+            if "manga_background" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_background TEXT NOT NULL DEFAULT 'dark'"
+                )
+            if "manga_brightness" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_brightness INTEGER NOT NULL DEFAULT 100"
+                )
+            if "manga_auto_scroll_speed" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_auto_scroll_speed TEXT NOT NULL DEFAULT 'medium'"
+                )
             if "tv_mode_last_channel" not in columns:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN tv_mode_last_channel TEXT NOT NULL DEFAULT ''"
@@ -1368,6 +1402,9 @@ class SettingsRepository:
                     manga_reading_layout,
                     manga_scale_mode,
                     manga_zoom,
+                    manga_background,
+                    manga_brightness,
+                    manga_auto_scroll_speed,
                     tv_mode_last_channel,
                     tv_mode_last_channel_name
                 FROM app_config
@@ -1488,6 +1525,9 @@ class SettingsRepository:
             manga_reading_layout,
             manga_scale_mode,
             manga_zoom,
+            manga_background,
+            manga_brightness,
+            manga_auto_scroll_speed,
             tv_mode_last_channel,
             tv_mode_last_channel_name,
         ) = row
@@ -1656,6 +1696,9 @@ class SettingsRepository:
             manga_reading_layout=_normalize_manga_reading_layout(manga_reading_layout),
             manga_scale_mode=_normalize_manga_scale_mode(manga_scale_mode),
             manga_zoom=_normalize_manga_zoom(manga_zoom),
+            manga_background=_normalize_manga_background(manga_background),
+            manga_brightness=_normalize_manga_brightness(manga_brightness),
+            manga_auto_scroll_speed=_normalize_manga_auto_scroll_speed(manga_auto_scroll_speed),
             tv_mode_last_channel=str(tv_mode_last_channel or ""),
             tv_mode_last_channel_name=str(tv_mode_last_channel_name or ""),
         )
@@ -1778,6 +1821,9 @@ class SettingsRepository:
                     manga_reading_layout = ?,
                     manga_scale_mode = ?,
                     manga_zoom = ?,
+                    manga_background = ?,
+                    manga_brightness = ?,
+                    manga_auto_scroll_speed = ?,
                     tv_mode_last_channel = ?,
                     tv_mode_last_channel_name = ?
                 WHERE id = 1
@@ -1929,6 +1975,9 @@ class SettingsRepository:
                     _normalize_manga_reading_layout(config.manga_reading_layout),
                     _normalize_manga_scale_mode(config.manga_scale_mode),
                     _normalize_manga_zoom(config.manga_zoom),
+                    _normalize_manga_background(config.manga_background),
+                    _normalize_manga_brightness(config.manga_brightness),
+                    _normalize_manga_auto_scroll_speed(config.manga_auto_scroll_speed),
                     str(config.tv_mode_last_channel or ""),
                     str(config.tv_mode_last_channel_name or ""),
                 ),
