@@ -7822,6 +7822,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._schedule_followup_subtitle_refresh_if_needed(current_item)
             self._refresh_audio_state()
             self._refresh_video_quality_state()
+            # yt-dlp full resolve 到位:悬停预览雪碧图随 hydrate 落到条目,此处补挂
+            # (fast 起播时 _refresh_chapter_markers 挂的还是 None)。
+            self._progress_preview.attach(current_item.preview_thumbs)
             if not self._maybe_upgrade_ytdlp_playback_quality(current_item, pending_loader):
                 pending_prepare = self._pending_playback_prepare
                 if pending_prepare is None or pending_prepare.index != self.current_index:

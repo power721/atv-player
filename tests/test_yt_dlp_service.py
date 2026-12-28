@@ -2328,6 +2328,46 @@ class TestResolveToPlayItem:
         assert [track.id for track in item.audio_tracks] == ["ytdlp_audio_en_140", "ytdlp_audio_zh_140-dub"]
         assert item.selected_audio_track_id == "ytdlp_audio_en_140"
 
+    def test_apply_result_attaches_preview_thumbs(self, monkeypatch, service):
+        # full resolve 的 storyboard 雪碧图随 apply_result 挂到条目;fast resolve
+        # 没有 → None(悬停回退纯文字提示)
+        info = _sample_info(
+            formats=[
+                {
+                    "format_id": "sb1",
+                    "width": 160,
+                    "height": 90,
+                    "columns": 5,
+                    "rows": 5,
+                    "fps": 0.5,
+                    "fragments": [{"url": "https://i.ytimg.com/sb/x/M0.jpg"}],
+                },
+            ],
+        )
+        _stub_extract_info(monkeypatch, service, info)
+        result = service.resolve("https://www.youtube.com/watch?v=test123")
+        assert result.preview_thumbs is not None
+        item = PlayItem(title="Episode", url="", original_url="", vod_id="video-1")
+        service.apply_result(result, item=item, source_url="https://www.youtube.com/watch?v=test123")
+        assert item.preview_thumbs is result.preview_thumbs
+        frame = item.preview_thumbs.frame_at(0)
+        assert frame == ("https://i.ytimg.com/sb/x/M0.jpg", 0, 0, 160, 90)
+
+    def test_resolve_fast_result_has_no_preview_thumbs(self, monkeypatch, service):
+        # --get-url 快速路径没有 info dict,自然没有 storyboard
+        def fake_run(command, **_kwargs):
+            return SimpleNamespace(
+                returncode=0,
+                stdout="https://video.test/1080.mp4\nhttps://audio.test/audio.webm\n",
+                stderr="",
+            )
+
+        monkeypatch.setattr("atv_player.yt_dlp_service.subprocess.run", fake_run)
+
+        result = service.resolve_fast("https://www.youtube.com/watch?v=test123")
+
+        assert result.preview_thumbs is None
+
     def test_apply_result_preserves_existing_chinese_title_when_configured_metadata_title_is_english(self):
         from atv_player.yt_dlp_service import YtdlpPlaybackService, YtdlpResolveResult
 

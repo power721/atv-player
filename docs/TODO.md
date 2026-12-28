@@ -136,7 +136,7 @@
 - [ ] ISO 播放章节选择
 - [ ] 首页快捷键：打开高级设置、插件管理等
 - [ ] 播放模式：自动连播开关、单集循环、列表循环、随机播放、播完暂停
-- [x] 进度条悬停画面预览：红果爬虫从 multi_video_model 的 `big_thumbs` 提取平台雪碧图，经 playerContent 的 `preview_thumbs` 字段透传（含 B站 videoshot 的 `times` 变体），客户端悬停按时间定位子矩形异步取图裁剪显示（与封面共用域名请求头 / 磁盘缓存，HEIF 走 pillow_heif）；无声明的来源回退现有文字提示。已实测：短剧 178 帧 2 张 136×240 竖屏 HEIF，长边 256 适配显示。B站侧 alist-tvbox 后端 getPlayUrl（gui）并发拉取 `/x/player/videoshot`（协议相对 URL 补 https、index[0] 哨兵剔除）随播放响应下发，客户端 load_playback_item 解析——已实现待后端部署。
+- [x] 进度条悬停画面预览：红果爬虫从 multi_video_model 的 `big_thumbs` 提取平台雪碧图，经 playerContent 的 `preview_thumbs` 字段透传（含 B站 videoshot 的 `times` 变体），客户端悬停按时间定位子矩形异步取图裁剪显示（与封面共用域名请求头 / 磁盘缓存，HEIF 走 pillow_heif）；无声明的来源回退现有文字提示。已实测：短剧 178 帧 2 张 136×240 竖屏 HEIF，长边 256 适配显示。B站侧 alist-tvbox 后端 getPlayUrl（gui）并发拉取 `/x/player/videoshot`（协议相对 URL 补 https、index[0] 哨兵剔除）随播放响应下发，客户端 load_playback_item 解析——已实现待后端部署。YouTube 侧 yt-dlp 把 storyboard 解析成 sb* formats，full resolve 提取帧宽不超 256 的最大级别（fps 换算帧间隔、fragments 即 sheet 签名 URL），随 hydrate 挂载；fast 起播路径没有，full resolve 到位后补上。
 - [ ] 章节清单面板：底栏按钮（或快捷键）展开当前媒体的章节时间点清单，点击跳转；数据用 mpv chapter-list（客户端已拿到），与现有章节分段 groove / 悬停"时间 · 章节名" / 章节前后跳配套。
 - [ ] 播完自动衔接下一季：红果爬虫把详情里平台自带的「系列剧」行（同系列各季）随详情 / vod_related 下发并标注季号，客户端播完本季最后一集时把「下一季第 1 集」置为播完浮层主卡，可选自动衔接开关；其他来源可对 vod_related 做季名启发式识别（复用季名后缀剥离）。
 - [ ] 红果同原著改编清单：爬虫从 seriessdk 详情提取同原著全部改编（真人短剧 / 漫剧标注），走 vod_related 通道下发（客户端渲染已通用），漫剧详情优先推漫剧并排除同系列各季。

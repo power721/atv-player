@@ -20,6 +20,7 @@ from atv_player.models import (
     ExternalSubtitleOption,
     PlaybackDetailField,
     PlayItem,
+    PreviewThumbs,
     VideoQualityOption,
     VodItem,
     YtdlpAudioTrackOption,
@@ -1214,6 +1215,62 @@ class YtdlpResolveResult:
     selected_quality_id: str
     extractor: str
     detail_fields: list[PlaybackDetailField]
+    # YouTube 悬停预览雪碧图(storyboard sb* formats 提取),fast resolve 没有。
+    preview_thumbs: PreviewThumbs | None = None
+
+
+def _storyboard_thumbs(
+    info: dict, *, max_frame_width: int = 256
+) -> PreviewThumbs | None:
+    """YouTube 进度条悬停预览:yt-dlp 把 storyboard 解析成 sb* formats(sb0 最大、
+    sb1 次之…,每级一张或多张 5/10 格雪碧图)。
+
+    取帧宽不超 `max_frame_width` 的最大一级(显示长边 256, 160×90 直用、
+    320×180 缩放反而浪费流量);全超上限退最小的。`fragments` 每项是一张
+    sheet 的完整带签名 URL(sqp/sigh 签名, 直连可取);fps 换算帧间隔,
+    duration×fps 推总帧数(缺失时 frame_at 按 sheet 容量兜底)。
+    """
+    candidates: list[tuple[int, list[str], int, int, int, int, float]] = []
+    for fmt in info.get("formats") or []:
+        format_id = str(fmt.get("format_id") or "") if isinstance(fmt, dict) else ""
+        if not format_id.startswith("sb"):
+            continue
+        cols = int(fmt.get("columns") or 0)
+        rows = int(fmt.get("rows") or 0)
+        width = int(fmt.get("width") or 0)
+        height = int(fmt.get("height") or 0)
+        try:
+            fps = float(fmt.get("fps") or 0)
+        except (TypeError, ValueError):
+            fps = 0.0
+        fragments = fmt.get("fragments") or []
+        urls = [
+            str(fragment.get("url") or "")
+            for fragment in fragments
+            if isinstance(fragment, dict) and fragment.get("url")
+        ]
+        if cols <= 0 or rows <= 0 or width <= 0 or height <= 0 or fps <= 0 or not urls:
+            continue
+        candidates.append((width, urls, cols, rows, width, height, fps))
+    if not candidates:
+        return None
+    fitting = [candidate for candidate in candidates if candidate[0] <= max_frame_width]
+    chosen = (
+        max(fitting, key=lambda candidate: candidate[0])
+        if fitting
+        else min(candidates, key=lambda candidate: candidate[0])
+    )
+    _, urls, cols, rows, width, height, fps = chosen
+    frame_count = int(round(fps * float(info.get("duration") or 0)))
+    return PreviewThumbs(
+        urls=urls,
+        cols=cols,
+        rows=rows,
+        frame_width=width,
+        frame_height=height,
+        interval=1.0 / fps,
+        frame_count=frame_count,
+    )
 
 
 @dataclass(slots=True)
@@ -2059,6 +2116,7 @@ class YtdlpPlaybackService:
             selected_quality_id=selected_quality_id,
             extractor=info.get("extractor", ""),
             detail_fields=detail_fields,
+            preview_thumbs=_storyboard_thumbs(info),
         )
         requested_formats = info.get("requested_formats") or []
         requested_format_ids = [
@@ -2178,6 +2236,7 @@ class YtdlpPlaybackService:
         item.playback_qualities = list(result.qualities)
         item.external_subtitles = list(result.subtitles)
         item.duration_seconds = int(result.duration_seconds or 0)
+        item.preview_thumbs = result.preview_thumbs
         item.title = resolved_title
         item.media_title = resolved_title
         item.detail_fields = _merge_detail_fields(item.detail_fields, result.detail_fields)
