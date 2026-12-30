@@ -76,6 +76,102 @@ def test_migu_search_expands_long_media_into_episode_candidates() -> None:
     ]
 
 
+def test_migu_search_collects_cluster_assets_and_dedupes_albums() -> None:
+    # 对齐 danmu_api 14b418f:部分响应把长内容挂在 mediaClusterInfo.mediaAssetList
+    # 而非 shortMediaAsset 上;同一 album 两边都出现时只收一次
+    detail_urls: list[str] = []
+
+    def fake_post(url: str, **kwargs):
+        return httpx.Response(
+            200,
+            json={
+                "body": {
+                    "contentInfoList": [
+                        {
+                            "shortMediaAsset": {
+                                "name": "深空彼岸",
+                                "isLong": 1,
+                                "pID": "album-1",
+                            },
+                            "mediaClusterInfo": {
+                                "mediaAssetList": [
+                                    {
+                                        "name": "深空彼岸",
+                                        "isLong": 1,
+                                        "pID": "album-1",
+                                    },
+                                    {
+                                        "name": "深空彼岸 加更",
+                                        "isLong": 1,
+                                        "pID": "album-2",
+                                    },
+                                    {"name": "短内容", "isLong": 0, "pID": "short-1"},
+                                ]
+                            },
+                        }
+                    ]
+                }
+            },
+        )
+
+    def fake_get(url: str, **kwargs):
+        if url.endswith("/content-info/album-1/1") or url.endswith("/content-info/album-2/1"):
+            detail_urls.append(url)
+            asset_id = "album-1" if url.endswith("/album-1/1") else "album-2"
+            return httpx.Response(
+                200,
+                json={
+                    "body": {
+                        "data": {
+                            "datas": [
+                                {"name": "第1集", "pID": f"ep-{asset_id}-1", "duration": "00:20:00"},
+                            ]
+                        }
+                    }
+                },
+            )
+        raise AssertionError(url)
+
+    provider = MiguDanmakuProvider(get=fake_get, post=fake_post)
+
+    items = provider.search("深空彼岸")
+
+    assert len(detail_urls) == 2
+    assert [item.name for item in items] == ["深空彼岸 第1集", "深空彼岸 加更 第1集"]
+
+
+def test_migu_resolve_falls_back_to_second_app_code_when_h5_fails() -> None:
+    # 对齐 danmu_api 14b418f:弹幕接口有 h5 与 pc_tv 两个 appCode 通道,
+    # h5 解不出来时换 pc_tv 重试;首个能解出结构的通道胜出
+    requested_codes: list[str | None] = []
+
+    def fake_get(url: str, **kwargs):
+        headers = kwargs.get("headers") or {}
+        requested_codes.append(headers.get("appCode"))
+        if url.endswith("/0/30/020"):
+            if len(requested_codes) == 1:
+                # h5 通道返回解不开的密文
+                return httpx.Response(200, text="not-valid-json-or-cipher")
+            return httpx.Response(
+                200,
+                json={"body": {"result": [{"playtime": 2, "msg": "pc_tv 兜底成功"}]}},
+            )
+        raise AssertionError(url)
+
+    provider = MiguDanmakuProvider(get=fake_get)
+    provider.prime_resolve_context(
+        "https://webapi.miguvideo.com/gateway/live_barrage/videox/barrage/v2/list/album-1/ep-1",
+        {"album_id": "album-1", "episode_id": "ep-1", "duration_seconds": 30},
+    )
+
+    records = provider.resolve(
+        "https://webapi.miguvideo.com/gateway/live_barrage/videox/barrage/v2/list/album-1/ep-1"
+    )
+
+    assert requested_codes == ["miguvideo_default_h5", "migu_pc_tv"]
+    assert [(record.time_offset, record.content) for record in records] == [(2.0, "pc_tv 兜底成功")]
+
+
 def test_migu_resolve_uses_primed_context_and_maps_segment_comments() -> None:
     calls: list[str] = []
 

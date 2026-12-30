@@ -99,6 +99,10 @@ _MIXIN_KEY_ENC_TAB = [
     52,
 ]
 
+# 预告集标题形态:整串仅"预告"或"第N集预告"式(对齐 danmu_api #589)。预告与
+# 正片共用集号,不能靠名字含"预告"二字粗筛——正片标题"来自杀手的预告"会误杀。
+_PREVIEW_TITLE_RE = re.compile(r"(?:第\s*)?\d+\s*[集话話期]?\s*预告")
+
 
 class BilibiliDanmakuProvider:
     key = "bilibili"
@@ -106,6 +110,17 @@ class BilibiliDanmakuProvider:
     def __init__(self, get=httpx.get) -> None:
         self._get = get
         self._metadata_by_url: dict[str, DanmakuSearchItem] = {}
+
+    @staticmethod
+    def _is_preview_episode(episode: dict) -> bool:
+        # B 站用 badge 标注预告;badge 缺失时看各标题字段是否为整串预告形态。
+        if str(episode.get("badge") or "").strip() == "预告":
+            return True
+        for field in ("share_copy", "long_title", "show_title", "title"):
+            title = str(episode.get(field) or "").strip()
+            if title and (title == "预告" or _PREVIEW_TITLE_RE.fullmatch(title)):
+                return True
+        return False
 
     def supports(self, page_url: str) -> bool:
         return "bilibili.com" in page_url or "b23.tv" in page_url
@@ -280,11 +295,13 @@ class BilibiliDanmakuProvider:
             ep_id = self._to_int(episode.get("ep_id"))
             if ep_id is None or ep_id == 0:
                 continue
+            if self._is_preview_episode(episode):
+                continue
             section_type = self._to_int(episode.get("section_type"))
             if section_type is not None and section_type != 0:
                 continue
             name = self._season_episode_name(item.name, episode)
-            if not name or "预告" in name:
+            if not name:
                 continue
             ratio = similarity_score(query_name, name)
             output.append(

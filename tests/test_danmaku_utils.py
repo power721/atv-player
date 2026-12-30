@@ -163,6 +163,33 @@ def test_strip_episode_suffix_strips_part_markers() -> None:
     assert strip_episode_suffix("电影 上集 1集") == "电影"
 
 
+def test_strip_episode_suffix_strips_season_episode_after_closing_parenthesis() -> None:
+    # 对齐 danmu_api #624:标题与 SxxExx 间只隔右括号也要剥掉,括号留在标题里
+    assert strip_episode_suffix("新聊斋(2026)S01E01") == "新聊斋(2026)"
+    assert strip_episode_suffix("新聊斋（2026）S01E01") == "新聊斋（2026）"
+    assert strip_episode_suffix("凡人修仙传(2020)S01E205") == "凡人修仙传(2020)"
+    assert strip_episode_suffix("Doctor X:白色黑手党时代(2026)S01E11") == "Doctor X:白色黑手党时代(2026)"
+    # 括号不是标题边界时维持原行为(Show(US) 整体是标题,不能剥成 Show()
+    assert strip_episode_suffix("Show(US)S01E01") == "Show(US)"
+    # 空白分隔的老形态不受影响
+    assert strip_episode_suffix("凡人修仙传 S01E05") == "凡人修仙传"
+
+
+def test_extract_episode_number_reads_boundary_adjacent_episode_number() -> None:
+    # 对齐 danmu_api b308e0d:咪咕集标题把集号夹在标题边界符后、直接连着集名
+    assert extract_episode_number("假面骑士ZZZ 《假面骑士ZZZ》01开始") == 1
+    assert extract_episode_number("假面骑士ZZZ（普通话）01开始") == 1
+    assert extract_episode_number("假面骑士ZZZ（普通话）50崩溃") == 50
+    assert extract_episode_number("假面骑士ZZZ（普通话）100创造") == 100
+    # 该形态是显式集号,参与集数门(带集号的 query 不会被纯标题相似度带偏)
+    assert has_explicit_episode_marker("假面骑士ZZZ（普通话）01开始") is True
+    assert has_explicit_episode_marker("假面骑士ZZZ（普通话）") is False
+    # 年份/日期括号不误读
+    assert extract_episode_number("斗罗大陆（年番）2024") is None
+    assert extract_episode_number("假面骑士ZZZ（2025）第1季") is None
+    assert extract_episode_number("凡人修仙传（2020年）") is None
+
+
 def test_has_explicit_episode_marker_recognizes_part_markers() -> None:
     assert has_explicit_episode_marker("电影 上集") is True
     assert has_explicit_episode_marker("电影 上") is True

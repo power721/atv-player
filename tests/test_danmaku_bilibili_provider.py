@@ -1072,6 +1072,69 @@ def test_bilibili_season_expansion_sorts_episodes_by_number() -> None:
     assert [item.ep_id for item in items] == [92001, 92002, 92003]
 
 
+def test_bilibili_season_expansion_excludes_preview_episodes_but_keeps_plot_titles() -> None:
+    # 对齐 danmu_api #589:预告与正片共用集号,排除判据为 badge 标注"预告"或
+    # 整串"预告/第N集预告"形态;正片标题含"预告"二字(来自杀手的预告)保留。
+    item = DanmakuSearchItem(
+        provider="bilibili",
+        name="杀手番",
+        url="https://www.bilibili.com/bangumi/play/ss222",
+        season_id=222,
+    )
+    payload = {
+        "result": {
+            "main_section": {
+                "episodes": [
+                    {
+                        "ep_id": 93001,
+                        "cid": 3101,
+                        "share_copy": "杀手番 第1集",
+                        "duration": 1300,
+                    },
+                    {
+                        # badge 标注的预告
+                        "ep_id": 93002,
+                        "cid": 3102,
+                        "badge": "预告",
+                        "share_copy": "杀手番 第2集",
+                        "duration": 60,
+                    },
+                    {
+                        # 形态命中的预告(share_copy 缺失时看 long_title)
+                        "ep_id": 93003,
+                        "cid": 3103,
+                        "long_title": "第3集预告",
+                        "duration": 90,
+                    },
+                    {
+                        # 正片标题含"预告"二字,不因粗筛误杀
+                        "ep_id": 93004,
+                        "cid": 3104,
+                        "share_copy": "杀手番 第4集 来自杀手的预告",
+                        "duration": 1400,
+                    },
+                    {
+                        # 整串仅"预告"二字
+                        "ep_id": 93005,
+                        "cid": 3105,
+                        "long_title": "预告",
+                        "duration": 45,
+                    },
+                ]
+            }
+        }
+    }
+
+    provider = BilibiliDanmakuProvider()
+    items = provider._season_search_items_from_payload(item, payload, "杀手番")
+
+    assert [item.ep_id for item in items] == [93001, 93004]
+    assert [item.name for item in items] == [
+        "杀手番 第1集",
+        "杀手番 第4集 来自杀手的预告",
+    ]
+
+
 def test_bilibili_season_expansion_keeps_api_order_when_number_missing() -> None:
     # 任一分集提取不到集号时保持接口返回顺序,不做部分排序
     def no_request(*args, **kwargs):

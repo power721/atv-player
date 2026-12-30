@@ -22,8 +22,8 @@ _HEADERS = {
 }
 _MAX_SUBJECTS = 5
 
-# danmu_api fceedd1: 镜像域名迁至 bangumi.lat(发布页 bangumi.wiki 唯一推荐镜像),
-# .lol 已 404、.vip 仅 301 跳转;发布页接口用于静态节点全灭时动态发现新镜像。
+# danmu_api 7731093: bangumi.lat 已死(实测超时),镜像发布站 bangumi.wiki 的
+# 推荐镜像切换为 agm.lat;发布页接口仍用于静态节点全灭时动态发现新镜像。
 _MIRROR_PUBLISH_API = "https://bangumi.wiki/api/v1/mirrors"
 _MIRROR_HOSTS_TTL_SECONDS = 600.0
 _MAX_MIRROR_FALLBACK_HOSTS = 2
@@ -33,7 +33,9 @@ _MIRROR_HOST_PATTERN = re.compile(
 
 _mirror_hosts_lock = threading.Lock()
 _mirror_hosts_cache: tuple[str, ...] = ()
-_mirror_hosts_fetched_at = 0.0
+# 0.0 会在开机未满 TTL 时被误判为"缓存仍新鲜"(monotonic 自系统启动计秒,
+# 小于 TTL 时 0.0 距今不足 TTL),初始化与重置都直接给一个必然过期的时刻。
+_mirror_hosts_fetched_at = -_MIRROR_HOSTS_TTL_SECONDS
 
 
 def _int_or_zero(value: object) -> int:
@@ -88,7 +90,7 @@ def _reset_mirror_hosts_cache() -> None:
     global _mirror_hosts_cache, _mirror_hosts_fetched_at
     with _mirror_hosts_lock:
         _mirror_hosts_cache = ()
-        _mirror_hosts_fetched_at = 0.0
+        _mirror_hosts_fetched_at = -_MIRROR_HOSTS_TTL_SECONDS
 
 
 def _fallback_mirror_hosts(
@@ -142,8 +144,9 @@ class AnimekoDanmakuProvider:
         post: Callable[..., httpx.Response] = httpx.post,
         nodes: Sequence[str] | None = None,
         search_nodes: Sequence[str] = (
-            # danmu_api fceedd1: 镜像迁至 bangumi.lat,官方 bgm.tv 兜底
-            "https://api.bangumi.lat",
+            # danmu_api 7731093: bangumi.lat 实测已死(000 超时),发布页推荐项
+            # 换成 agm.lat(weight 1000/recommended);官方 bgm.tv 兜底
+            "https://api.agm.lat",
             "https://api.bgm.tv",
         ),
     ) -> None:

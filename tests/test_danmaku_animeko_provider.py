@@ -236,11 +236,11 @@ def test_animeko_all_nodes_fail_with_named_error() -> None:
         provider.resolve("animeko://episode/4201")
 
 
-def test_animeko_default_search_nodes_use_lat_mirror_first() -> None:
-    # danmu_api fceedd1: .lol 已 404、.vip 仅 301 跳转,镜像迁至 bangumi.lat
+def test_animeko_default_search_nodes_use_agm_mirror_first() -> None:
+    # danmu_api 7731093: bangumi.lat 已死,发布页推荐镜像迁至 agm.lat
     provider = AnimekoDanmakuProvider()
     assert provider._search_nodes == (
-        "https://api.bangumi.lat",
+        "https://api.agm.lat",
         "https://api.bgm.tv",
     )
 

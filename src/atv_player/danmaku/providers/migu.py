@@ -90,6 +90,9 @@ class MiguDanmakuProvider:
         "list/{album_id}/{episode_id}"
     )
     _SEGMENT_SECONDS = 30
+    # 弹幕接口的 appCode 通道(对齐 danmu_api 14b418f):h5 为已验证口径,
+    # migu_pc_tv 是官方请求的另一个通道,前者解不出来时兜底。
+    _APP_CODES = ("miguvideo_default_h5", "migu_pc_tv")
 
     def __init__(
         self,
@@ -139,36 +142,50 @@ class MiguDanmakuProvider:
             raise DanmakuSearchError("咪咕搜索结果解析失败")
 
         results: list[DanmakuSearchItem] = []
+        seen_albums: set[str] = set()
         for content_info in content_infos:
             if not isinstance(content_info, dict):
                 continue
-            asset = content_info.get("shortMediaAsset")
-            if not isinstance(asset, dict) or not asset.get("isLong"):
-                continue
-            album_id = self._album_id(asset)
-            title = str(asset.get("name") or "").strip()
-            if not album_id or not title:
-                continue
-            for episode in self._episodes(album_id):
-                episode_id = str(episode.get("pID") or "").strip()
-                if not episode_id:
+            # 聚合接口把部分内容挂在 mediaClusterInfo.mediaAssetList 而非
+            # shortMediaAsset 上,两边都收,按 album 去重(对齐 danmu_api 14b418f)。
+            assets: list[dict] = []
+            short_asset = content_info.get("shortMediaAsset")
+            if isinstance(short_asset, dict):
+                assets.append(short_asset)
+            cluster_info = content_info.get("mediaClusterInfo")
+            cluster_assets = (
+                cluster_info.get("mediaAssetList") if isinstance(cluster_info, dict) else None
+            )
+            if isinstance(cluster_assets, list):
+                assets.extend(asset for asset in cluster_assets if isinstance(asset, dict))
+            for asset in assets:
+                if not asset.get("isLong"):
                     continue
-                episode_name = str(episode.get("name") or "").strip()
-                duration = _time_to_seconds(episode.get("duration"))
-                url = self._barrage_url(album_id, episode_id)
-                results.append(
-                    DanmakuSearchItem(
-                        provider=self.key,
-                        name=f"{title} {episode_name}".strip(),
-                        url=url,
-                        duration_seconds=duration,
-                        resolve_context={
-                            "album_id": album_id,
-                            "episode_id": episode_id,
-                            "duration_seconds": duration,
-                        },
+                album_id = self._album_id(asset)
+                title = str(asset.get("name") or "").strip()
+                if not album_id or not title or album_id in seen_albums:
+                    continue
+                seen_albums.add(album_id)
+                for episode in self._episodes(album_id):
+                    episode_id = str(episode.get("pID") or "").strip()
+                    if not episode_id:
+                        continue
+                    episode_name = str(episode.get("name") or "").strip()
+                    duration = _time_to_seconds(episode.get("duration"))
+                    url = self._barrage_url(album_id, episode_id)
+                    results.append(
+                        DanmakuSearchItem(
+                            provider=self.key,
+                            name=f"{title} {episode_name}".strip(),
+                            url=url,
+                            duration_seconds=duration,
+                            resolve_context={
+                                "album_id": album_id,
+                                "episode_id": episode_id,
+                                "duration_seconds": duration,
+                            },
+                        )
                     )
-                )
         return results
 
     def expand_page_url(
@@ -324,11 +341,26 @@ class MiguDanmakuProvider:
         return data if isinstance(data, dict) else {}
 
     def _fetch_segment_records(self, segment_url: str) -> list[DanmakuRecord]:
+        # 官方请求里弹幕接口有两个 appCode 通道(对齐 danmu_api 14b418f):优先用
+        # 已验证的 h5 口径,解析失败再换 migu_pc_tv;首个能解出结构的通道胜出,
+        # 全部失败才把最后的异常上抛(维持 resolve 侧按失败计数的既有行为)。
+        last_error: Exception | None = None
+        for app_code in self._APP_CODES:
+            try:
+                return self._fetch_segment_records_with_app_code(segment_url, app_code)
+            except (httpx.HTTPError, ValueError, DanmakuResolveError) as exc:
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+    def _fetch_segment_records_with_app_code(
+        self, segment_url: str, app_code: str
+    ) -> list[DanmakuRecord]:
         response = self._get(
             segment_url,
             headers={
                 "User-Agent": self._user_agent(),
-                "appCode": "miguvideo_default_h5",
+                "appCode": app_code,
             },
             timeout=10.0,
             follow_redirects=True,
