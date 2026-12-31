@@ -331,6 +331,14 @@ def test_player_window_video_yields_edge_resize_hot_zone(qtbot) -> None:
     assert window.video_layout.contentsMargins() == QMargins(border, 0, border, 0)
     assert window._can_resize_window() is True
 
+    window._is_mini_player = True
+    window._apply_video_edge_resize_margins()
+    assert window.video_layout.contentsMargins() == QMargins(border, border, border, border)
+
+    window._is_mini_player = False
+    window._apply_video_edge_resize_margins()
+    assert window.video_layout.contentsMargins() == QMargins(border, 0, border, 0)
+
     original = window._can_resize_window
     window._can_resize_window = lambda: False
     try:
@@ -11829,7 +11837,9 @@ def test_player_window_enter_mini_player_hides_chrome_and_shrinks_window(qtbot) 
     assert window.log_section.isHidden() is True
     assert window.width() <= 640 and window.height() <= 400
     assert window.minimumSize().width() == PlayerWindow._MINI_PLAYER_MINIMUM_SIZE.width()
-    assert window.mini_control_bar.isHidden() is False, "bar shows right after entering"
+    assert window.mini_control_bar.isHidden() is (not window._video_pointer_inside)
+    border = window._RESIZE_BORDER
+    assert window.video_layout.contentsMargins() == QMargins(border, border, border, border)
     # 小窗是窗口形态: 强制"播放时置顶", 即使暂停也置顶
     assert window._is_always_on_top() is True
     assert window._should_apply_always_on_top() is True
@@ -11838,6 +11848,7 @@ def test_player_window_enter_mini_player_hides_chrome_and_shrinks_window(qtbot) 
 
     window.exit_mini_player()
     assert window._is_always_on_top() is False, "user's original toggle restored"
+    assert window.video_layout.contentsMargins() == QMargins(border, 0, border, 0)
 
 
 def test_player_window_exit_mini_player_restores_window_state(qtbot) -> None:
@@ -11873,6 +11884,25 @@ def test_player_window_mini_player_geometry_persisted_and_restored(qtbot) -> Non
     assert window._is_mini_player is True
     assert (window.x(), window.y()) == (140, 150)
     assert (window.width(), window.height()) == (520, 300)
+
+
+@pytest.mark.parametrize(
+    ("display_size", "expected_size"),
+    [((1920, 1080), (480, 270)), ((1440, 1080), (480, 360)), ((2560, 1080), (480, 202))],
+)
+def test_player_window_default_mini_geometry_follows_video_aspect_ratio(
+    qtbot, monkeypatch, display_size, expected_size
+) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    monkeypatch.setattr(
+        window.video_widget,
+        "current_video_display_size",
+        lambda: display_size,
+    )
+
+    window.enter_mini_player()
+
+    assert (window.width(), window.height()) == expected_size
 
 
 def test_player_window_mini_player_double_click_exits_without_fullscreen(qtbot) -> None:

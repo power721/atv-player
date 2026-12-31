@@ -1969,6 +1969,25 @@ class MpvWidget(QWidget):
             return int(height)
         return None
 
+    def current_video_display_size(self) -> tuple[int, int] | None:
+        if not self._on_widget_thread():
+            return self._run_on_widget_thread(self.current_video_display_size)
+        params = self._telemetry.get("video-params")
+        if not isinstance(params, Mapping):
+            return None
+        width = params.get("dw") or params.get("w")
+        height = params.get("dh") or params.get("h")
+        if (
+            isinstance(width, (int, float))
+            and not isinstance(width, bool)
+            and isinstance(height, (int, float))
+            and not isinstance(height, bool)
+            and width > 0
+            and height > 0
+        ):
+            return int(width), int(height)
+        return None
+
     def duration_seconds(self) -> int:
         return self._seconds_property_value(self._observed_properties.get("duration"))
 

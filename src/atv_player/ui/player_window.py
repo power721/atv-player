@@ -2731,13 +2731,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _apply_video_edge_resize_margins(self) -> None:
         # wid 嵌入时 mpv 原生子窗口直接吃掉鼠标事件,Qt 的无边框 6px
-        # 边缘热区(指针+拖拽)在视频上方失效;视频左右让出该热区,
-        # 全屏/最大化(含伪最大化)不可调宽时收回。
+        # 边缘热区(指针+拖拽)在视频上方失效;普通模式视频左右让出热区,
+        # 小窗模式视频四边都让出热区,全屏/最大化时收回。
         layout = getattr(self, "video_layout", None)
         if layout is None:
             return
         margin = self._RESIZE_BORDER if self._can_resize_window() else 0
-        layout.setContentsMargins(margin, 0, margin, 0)
+        vertical_margin = margin if self._is_mini_player else 0
+        layout.setContentsMargins(margin, vertical_margin, margin, vertical_margin)
 
     def _is_effectively_maximized(self) -> bool:
         return bool(getattr(self, "_pseudo_maximized", False)) or self.isMaximized()
@@ -15032,6 +15033,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._remember_sidebar_sizes()
         self._mini_player_normal_geometry = QRect(normal_geometry)
         self._is_mini_player = True
+        self._apply_video_edge_resize_margins()
         self._mini_geometry_settle_attempts = 0
         # 小窗是窗口形态而非播放状态: 期间强制置顶(暂停也置顶),
         # 记住用户的"播放时置顶"开关, 退出时还原。
@@ -15109,6 +15111,16 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return None
         if not self._mini_geometry_is_acceptable(rect):
             return None
+        screen = QApplication.screenAt(rect.center()) or self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else rect
+        adjusted_size = self._mini_player_size_for_video_aspect(
+            available,
+            reference_size=rect.size(),
+        )
+        if adjusted_size != rect.size():
+            adjusted_rect = QRect(rect.topLeft(), adjusted_size)
+            if self._mini_geometry_is_acceptable(adjusted_rect):
+                self.setGeometry(adjusted_rect)
         self._ensure_mini_window_on_screen()
         return QRect(self.geometry())
 
@@ -15219,6 +15231,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._persist_geometry()  # 此刻仍是小窗: 落库小窗几何(内部校验, 异常几何不落)
         self._disarm_geometry_guard()
         self._is_mini_player = False
+        self._apply_video_edge_resize_margins()
         self._hide_mini_control_bar()
         restore_on_top = self._mini_restore_on_top_enabled
         if self._is_always_on_top() != restore_on_top:
@@ -15256,13 +15269,53 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             if screen is not None
             else QRect(80, 80, 1120, 620)
         )
-        size = self._MINI_PLAYER_DEFAULT_SIZE
+        size = self._mini_player_size_for_video_aspect(available)
         return QRect(
             max(available.left(), available.right() - size.width() - 48 + 1),
             max(available.top(), available.bottom() - size.height() - 48 + 1),
             size.width(),
             size.height(),
         )
+
+    def _mini_player_size_for_video_aspect(
+        self,
+        available: QRect,
+        reference_size: QSize | None = None,
+    ) -> QSize:
+        size = QSize(reference_size or self._MINI_PLAYER_DEFAULT_SIZE)
+        get_display_size = getattr(self.video_widget, "current_video_display_size", None)
+        try:
+            display_size = get_display_size() if callable(get_display_size) else None
+        except Exception:
+            display_size = None
+        if (
+            isinstance(display_size, tuple)
+            and len(display_size) == 2
+            and display_size[0] > 0
+            and display_size[1] > 0
+        ):
+            aspect_ratio = display_size[0] / display_size[1]
+            current_ratio = size.width() / size.height()
+            if reference_size is not None and abs(current_ratio - aspect_ratio) / aspect_ratio < 0.05:
+                return size
+            width = size.width()
+            height = round(width / aspect_ratio)
+            if height < self._MINI_PLAYER_MINIMUM_SIZE.height():
+                height = self._MINI_PLAYER_MINIMUM_SIZE.height()
+                width = round(height * aspect_ratio)
+            max_width = max(
+                int(available.width() * self._MINI_PLAYER_MAX_SCREEN_FRACTION),
+                self._MINI_PLAYER_DEFAULT_SIZE.width() * 2,
+            )
+            max_height = max(
+                int(available.height() * self._MINI_PLAYER_MAX_SCREEN_FRACTION),
+                self._MINI_PLAYER_DEFAULT_SIZE.height() * 2,
+            )
+            scale = min(1.0, max_width / width, max_height / height)
+            width = max(self._MINI_PLAYER_MINIMUM_SIZE.width(), round(width * scale))
+            height = max(self._MINI_PLAYER_MINIMUM_SIZE.height(), round(height * scale))
+            size = QSize(width, height)
+        return size
 
     def _ensure_mini_window_on_screen(self) -> None:
         # 恢复的几何可能落在已拔掉的显示器上: 小窗没有可抓的标题栏,
