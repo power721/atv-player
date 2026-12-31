@@ -1626,7 +1626,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mute_button = self._create_icon_button("volume-on.svg", "静音", "M", role="secondary")
         self.wide_button = self._create_icon_button("grid.svg", "宽屏", "W", role="secondary")
         self.fullscreen_button = self._create_icon_button("maximize.svg", "全屏", "Enter", role="secondary")
-        self.mini_player_button = self._create_icon_button("mini-player.svg", "小窗", role="secondary")
+        self.mini_player_button = self._create_icon_button("mini-player.svg", "小窗", "Ctrl+M", role="secondary")
         self.wide_button.setCheckable(True)
         if self.config is not None:
             self.wide_button.setChecked(bool(self.config.player_wide_mode))
@@ -14263,6 +14263,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             (QKeySequence("S"), self._open_metadata_scrape_dialog),
             (QKeySequence("C"), self._open_subtitle_search_dialog),
             (QKeySequence("Ctrl+D"), self._open_danmaku_settings_dialog),
+            (QKeySequence("Ctrl+M"), self.enter_mini_player),
             (QKeySequence("I"), self._toggle_video_info_from_menu),
             (QKeySequence("M"), self._toggle_mute),
             (QKeySequence("-"), lambda: self._step_speed(-1)),
