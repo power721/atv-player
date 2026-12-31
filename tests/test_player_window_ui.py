@@ -11868,6 +11868,43 @@ def test_player_window_ctrl_m_enters_mini_player(qtbot) -> None:
     assert window._is_mini_player is True
 
 
+def test_player_window_audio_mode_uses_compact_window_and_restores_video(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+
+    window.audio_mode_button.click()
+
+    assert window._is_mini_player is True
+    assert window._is_audio_mode is True
+    assert window.video_widget.isHidden()
+    assert not window.mini_control_bar.isHidden()
+
+    window.toggle_audio_mode()
+
+    assert window._is_mini_player is False
+    assert window._is_audio_mode is False
+    assert not window.video_widget.isHidden()
+
+
+def test_player_window_ctrl_alt_a_toggles_audio_mode(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    shortcuts = [
+        shortcut
+        for shortcut in window._shortcut_bindings
+        if shortcut.key().toString(QKeySequence.SequenceFormat.PortableText) == "Ctrl+Alt+A"
+    ]
+
+    assert len(shortcuts) == 1
+    shortcuts[0].activated.emit()
+
+    assert window._is_audio_mode is True
+    assert window._is_mini_player is True
+
+    shortcuts[0].activated.emit()
+
+    assert window._is_audio_mode is False
+    assert window._is_mini_player is False
+
+
 def test_player_window_exit_mini_player_restores_window_state(qtbot) -> None:
     window = _open_mini_player_test_window(qtbot)
     normal_geometry = QRect(window.geometry())
@@ -27363,6 +27400,7 @@ def test_player_window_f1_opens_shortcut_help_dialog(qtbot) -> None:
     assert ("S", "打开刮削") in rows
     assert ("Ctrl+D", "打开弹幕设置") in rows
     assert ("Ctrl+M", "进入小窗模式") in rows
+    assert ("Ctrl+Alt+A", "进入或退出音频模式") in rows
     assert ("I", "显示视频信息") in rows
 
 

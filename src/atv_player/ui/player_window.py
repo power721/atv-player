@@ -1253,6 +1253,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._always_on_top_reapply_pending = False
         # 小窗(mini player)模式状态: 见 enter_mini_player / exit_mini_player
         self._is_mini_player = False
+        self._is_audio_mode = False
         self._mini_danmaku_suppressed = False
         self._mini_restore_on_top_enabled = False
         self._mini_player_saved_minimum_size = QSize(800, 600)
@@ -1628,6 +1629,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.wide_button = self._create_icon_button("grid.svg", "宽屏", "W", role="secondary")
         self.fullscreen_button = self._create_icon_button("maximize.svg", "全屏", "Enter", role="secondary")
         self.mini_player_button = self._create_icon_button("mini-player.svg", "小窗", "Ctrl+M", role="secondary")
+        self.audio_mode_button = QPushButton("♫")
+        self.audio_mode_button.setObjectName("audioModeButton")
+        self.audio_mode_button.setToolTip("音频模式")
+        self.audio_mode_button.setAccessibleName("音频模式")
+        self.audio_mode_button.setFixedSize(32, 30)
+        self.audio_mode_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.wide_button.setCheckable(True)
         if self.config is not None:
             self.wide_button.setChecked(bool(self.config.player_wide_mode))
@@ -1931,6 +1938,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         progress_row.addWidget(self.current_time_label)
         progress_row.addWidget(self.progress, 1)
         progress_row.addWidget(self.duration_label)
+        progress_row.addWidget(self.audio_mode_button)
         bottom_layout.addLayout(progress_row)
 
         controls = QHBoxLayout()
@@ -2244,6 +2252,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.danmaku_settings_button.clicked.connect(self._open_danmaku_settings_dialog)
         self.metadata_scrape_button.clicked.connect(self._open_metadata_scrape_dialog)
         self.mini_player_button.clicked.connect(self.toggle_mini_player)
+        self.audio_mode_button.clicked.connect(self.toggle_audio_mode)
         self.mini_play_button.clicked.connect(self.toggle_playback)
         self.mini_prev_button.clicked.connect(self.play_previous)
         self.mini_next_button.clicked.connect(self.play_next)
@@ -14296,6 +14305,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             (QKeySequence("C"), self._open_subtitle_search_dialog),
             (QKeySequence("Ctrl+D"), self._open_danmaku_settings_dialog),
             (QKeySequence("Ctrl+M"), self.enter_mini_player),
+            (QKeySequence("Ctrl+Alt+A"), self.toggle_audio_mode),
             (QKeySequence("I"), self._toggle_video_info_from_menu),
             (QKeySequence("M"), self._toggle_mute),
             (QKeySequence("-"), lambda: self._step_speed(-1)),
@@ -15040,6 +15050,17 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         else:
             self.enter_mini_player()
 
+    def toggle_audio_mode(self) -> None:
+        if self._is_audio_mode:
+            self.exit_mini_player()
+            return
+        if self.session is None:
+            return
+        self._is_audio_mode = True
+        self.enter_mini_player()
+        self.video_widget.hide()
+        self._show_mini_control_bar()
+
     def enter_mini_player(self) -> None:
         """进入小窗: 窗口切为置顶的小尺寸纯视频形态, 播放不中断。"""
         if self._is_mini_player or self.session is None:
@@ -15264,6 +15285,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._persist_geometry()  # 此刻仍是小窗: 落库小窗几何(内部校验, 异常几何不落)
         self._disarm_geometry_guard()
         self._is_mini_player = False
+        self._is_audio_mode = False
+        self.video_widget.show()
         self._apply_video_edge_resize_margins()
         self._hide_mini_control_bar()
         restore_on_top = self._mini_restore_on_top_enabled
@@ -15486,6 +15509,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mini_control_bar.raise_()
 
     def _hide_mini_control_bar(self) -> None:
+        if self._is_audio_mode:
+            self._show_mini_control_bar()
+            return
         if self._is_mini_player:
             if self._mini_drag_offset is not None:
                 # 拖动小窗途中不收悬浮栏: 栏一隐藏, X 系统级的指针自动抓取

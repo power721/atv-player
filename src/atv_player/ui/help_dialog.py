@@ -52,6 +52,7 @@ _PLAYER_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("C", "搜索外部字幕"),
     ShortcutEntry("Ctrl+D", "打开弹幕设置"),
     ShortcutEntry("Ctrl+M", "进入小窗模式"),
+    ShortcutEntry("Ctrl+Alt+A", "进入或退出音频模式"),
     ShortcutEntry("I", "显示视频信息"),
     ShortcutEntry("Ctrl+P", "返回主窗口"),
     ShortcutEntry("Esc", "退出全屏或返回主窗口；小窗模式下先退出小窗"),
