@@ -198,6 +198,8 @@ def test_manga_window_uses_custom_title_bar_and_shows_resolved_chapter(qtbot) ->
     assert window.title_label.text() == "测试漫画"
     assert [window.chapter_list.item(index).text() for index in range(window.chapter_list.count())] == ["第1话"]
     assert window.chapter_list.currentRow() == 0
+    assert window.chapter_progress_label.text() == "章节进度  1 / 1 · 100%"
+    assert window.chapter_progress_bar.value() == 100
     assert window.page_label.text() == "1 / 2"
     assert window.page_slider.maximum() == 1
     # 未缓存的页先显示加载中;当前页前台请求,相邻页作为预取各请求一次
@@ -436,6 +438,8 @@ def test_manga_window_page_turn_crosses_chapters_at_boundaries(qtbot) -> None:
 def test_manga_window_reports_local_progress_on_page_and_chapter_changes(qtbot) -> None:
     session = make_session(resolved=("c1", "c2"))
     window, _loader, controller = open_window(qtbot, session)
+    assert window.chapter_progress_label.text() == "章节进度  1 / 3 · 33%"
+    assert window.chapter_progress_bar.value() == 33
 
     window._turn_page(1)
     assert controller.reports == [("m1", 0, 0, 2)]  # 翻页先防抖
@@ -444,6 +448,8 @@ def test_manga_window_reports_local_progress_on_page_and_chapter_changes(qtbot) 
 
     window._turn_chapter(1)
     assert controller.reports[-1] == ("m1", 1, 0, 2)  # 换章立即落盘
+    assert window.chapter_progress_label.text() == "章节进度  2 / 3 · 67%"
+    assert window.chapter_progress_bar.value() == 67
 
 
 def test_manga_window_ignores_stale_chapter_result_after_switching_chapter(qtbot) -> None:

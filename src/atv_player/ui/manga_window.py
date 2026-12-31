@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -1519,6 +1520,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 鼠标单击、键盘回车、双击三个入口都打开章节:只接 itemClicked 时,方向键移过高亮后按回车没反应。
         self.chapter_list.itemClicked.connect(self._on_chapter_clicked)
         self.chapter_list.itemActivated.connect(self._on_chapter_clicked)
+        self.chapter_progress_label = QLabel("章节进度 —")
+        self.chapter_progress_label.setObjectName("mangaChapterProgressLabel")
+        self.chapter_progress_bar = QProgressBar()
+        self.chapter_progress_bar.setObjectName("mangaChapterProgressBar")
+        self.chapter_progress_bar.setRange(0, 100)
+        self.chapter_progress_bar.setValue(0)
+        self.chapter_progress_bar.setTextVisible(False)
+        self.chapter_progress_bar.setFixedHeight(6)
         self.synopsis_panel = QWidget()
         synopsis_layout = QVBoxLayout(self.synopsis_panel)
         synopsis_layout.setContentsMargins(0, 0, 0, 0)
@@ -1555,6 +1564,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         sidebar_layout.setSpacing(8)
         sidebar_layout.addWidget(self.title_label)
         sidebar_layout.addWidget(self.volume_combo)
+        sidebar_layout.addWidget(self.chapter_progress_label)
+        sidebar_layout.addWidget(self.chapter_progress_bar)
         sidebar_layout.addWidget(self.chapter_list, 1)
         sidebar_layout.addWidget(self.synopsis_panel)
 
@@ -1688,6 +1699,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.help_dialog.refresh_window_chrome()
         self.sidebar.setStyleSheet(build_player_panel_qss(tokens))
         self.chapter_list.setStyleSheet(build_player_list_qss(tokens))
+        self.chapter_progress_label.setStyleSheet(
+            f"color: {tokens.text_secondary}; background: transparent;"
+        )
+        self.chapter_progress_bar.setStyleSheet(
+            "QProgressBar { border: none; border-radius: 3px; background-color: "
+            f"{tokens.panel_alt_bg}; }} QProgressBar::chunk {{ border-radius: 3px; "
+            f"background-color: {tokens.accent}; }}"
+        )
         self.synopsis_heading.setStyleSheet(f"color: {tokens.text_secondary}; font-weight: 600; background: transparent;")
         self.synopsis_view.setStyleSheet(build_player_text_panel_qss(tokens, padding="8px 10px"))
         # 收藏图标贴着标题:透明底、悬浮才出底色,不沿用侧栏 QSS 给普通按钮的边框底色。
@@ -2386,6 +2405,20 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _update_controls(self) -> None:
         session = self.session
         chapter_count = len(session.playlist) if session is not None else 0
+        if chapter_count > 0:
+            current_chapter = min(chapter_count, max(1, self.current_index + 1))
+            chapter_percent = round(current_chapter * 100 / chapter_count)
+            self.chapter_progress_label.setText(
+                f"章节进度  {current_chapter} / {chapter_count} · {chapter_percent}%"
+            )
+            self.chapter_progress_bar.setValue(chapter_percent)
+            self.chapter_progress_label.setVisible(True)
+            self.chapter_progress_bar.setVisible(True)
+        else:
+            self.chapter_progress_label.setText("章节进度 —")
+            self.chapter_progress_bar.setValue(0)
+            self.chapter_progress_label.setVisible(False)
+            self.chapter_progress_bar.setVisible(False)
         has_pages = self._page_count > 0
         # 滑块正被拖着时不去动它(也不改页码文字):免得把手被拉回、拖动中预览的页码被盖掉。
         slider_held = self.page_slider.isSliderDown()
