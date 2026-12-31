@@ -11877,15 +11877,23 @@ def test_player_window_audio_mode_uses_compact_window_and_restores_video(qtbot) 
     assert window._is_audio_mode is True
     assert window.video_widget.isHidden()
     assert not window.mini_control_bar.isHidden()
-    assert 55 <= window.mini_control_bar.height() <= 65
-    assert window.height() <= 80
+    assert 70 <= window.mini_control_bar.height() <= 78
+    assert window.height() <= 90
     assert window.mini_control_bar.geometry().size() == window.video_stack.size()
+    assert window.mini_title_row.isVisible()
     assert window.mini_title_label.text() == window.session.playlist[window.current_index].title
+    assert window.mini_title_label.toolTip() == window.session.playlist[window.current_index].title
     assert window.mini_restore_button.text() == ""
     assert not window.mini_restore_button.icon().isNull()
+    assert window.mini_title_layout.indexOf(window.mini_restore_button) < window.mini_title_layout.indexOf(window.mini_close_button)
     window.session.playlist[window.current_index].title = "下一首"
     window._sync_mini_control_bar_content()
     assert window.mini_title_label.text() == "下一首"
+    long_title = "很长的播放标题" * 20
+    window.session.playlist[window.current_index].title = long_title
+    window._sync_mini_control_bar_content()
+    assert window.mini_title_label.text().endswith("…")
+    assert window.mini_title_label.toolTip() == long_title
 
     window.toggle_audio_mode()
 
@@ -11912,6 +11920,26 @@ def test_player_window_ctrl_alt_a_toggles_audio_mode(qtbot) -> None:
 
     assert window._is_audio_mode is False
     assert window._is_mini_player is False
+
+
+def test_player_window_audio_mode_button_moves_after_mini_button_when_wide(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+
+    window.resize(window._COMPACT_CONTROLS_WIDTH_THRESHOLD + 100, window.height())
+    window._position_audio_mode_button()
+
+    assert window.audio_mode_button.property("icon_name") == "headphones.svg"
+    assert window.audio_mode_button.size() == window.mini_player_button.size()
+    assert window.player_control_group_layout.indexOf(window.audio_mode_button) == (
+        window.player_control_group_layout.indexOf(window.mini_player_button) + 1
+    )
+    assert window.progress_row.indexOf(window.audio_mode_button) == -1
+
+    window.resize(window._COMPACT_CONTROLS_WIDTH_THRESHOLD, window.height())
+    window._position_audio_mode_button()
+
+    assert window.player_control_group_layout.indexOf(window.audio_mode_button) == -1
+    assert window.progress_row.indexOf(window.audio_mode_button) >= 0
 
 
 def test_player_window_exit_mini_player_restores_window_state(qtbot) -> None:

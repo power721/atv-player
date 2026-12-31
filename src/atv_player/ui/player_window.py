@@ -1254,6 +1254,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 小窗(mini player)模式状态: 见 enter_mini_player / exit_mini_player
         self._is_mini_player = False
         self._is_audio_mode = False
+        self._mini_audio_actions_in_title_row = False
+        self._audio_button_in_player_controls = False
         self._mini_danmaku_suppressed = False
         self._mini_restore_on_top_enabled = False
         self._mini_player_saved_minimum_size = QSize(800, 600)
@@ -1629,12 +1631,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.wide_button = self._create_icon_button("grid.svg", "宽屏", "W", role="secondary")
         self.fullscreen_button = self._create_icon_button("maximize.svg", "全屏", "Enter", role="secondary")
         self.mini_player_button = self._create_icon_button("mini-player.svg", "小窗", "Ctrl+M", role="secondary")
-        self.audio_mode_button = QPushButton("♫")
+        self.audio_mode_button = self._create_icon_button(
+            "headphones.svg",
+            "音频模式",
+            "Ctrl+Alt+A",
+            role="secondary",
+        )
         self.audio_mode_button.setObjectName("audioModeButton")
-        self.audio_mode_button.setToolTip("音频模式")
         self.audio_mode_button.setAccessibleName("音频模式")
-        self.audio_mode_button.setFixedSize(32, 30)
-        self.audio_mode_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.wide_button.setCheckable(True)
         if self.config is not None:
             self.wide_button.setChecked(bool(self.config.player_wide_mode))
@@ -1934,6 +1938,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         bottom_layout.setSpacing(4)
 
         progress_row = QHBoxLayout()
+        self.progress_row = progress_row
         progress_row.setContentsMargins(0, 0, 0, 0)
         progress_row.addWidget(self.current_time_label)
         progress_row.addWidget(self.progress, 1)
@@ -1947,6 +1952,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
         control_group = QWidget()
         control_group_layout = QHBoxLayout(control_group)
+        self.player_control_group_layout = control_group_layout
         control_group_layout.setContentsMargins(0, 0, 0, 0)
         control_group_layout.addWidget(self.prev_button)
         control_group_layout.addWidget(self.play_button)
@@ -2118,14 +2124,22 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         mini_bar_layout = QVBoxLayout(self.mini_control_bar)
         mini_bar_layout.setContentsMargins(10, 5, 10, 5)
         mini_bar_layout.setSpacing(6)
+        self.mini_title_row = QWidget(self.mini_control_bar)
+        self.mini_title_layout = QHBoxLayout(self.mini_title_row)
+        self.mini_title_layout.setContentsMargins(0, 0, 0, 0)
+        self.mini_title_layout.setSpacing(6)
         self.mini_title_label = QLabel("")
         self.mini_title_label.setObjectName("miniPlayerTitle")
+        self.mini_title_label.setMaximumWidth(260)
         self.mini_title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.mini_title_label.setVisible(False)
-        mini_bar_layout.addWidget(self.mini_title_label)
+        self.mini_title_layout.addWidget(self.mini_title_label, 1)
+        mini_bar_layout.addWidget(self.mini_title_row)
+        self.mini_title_row.hide()
         mini_controls_layout = QHBoxLayout()
         mini_controls_layout.setContentsMargins(0, 0, 0, 0)
         mini_controls_layout.setSpacing(6)
+        self.mini_controls_layout = mini_controls_layout
         self.mini_play_button = QPushButton("")
         self.mini_play_button.setToolTip("播放/暂停")
         self.mini_prev_button = QPushButton("")
@@ -2148,7 +2162,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mini_time_label = QLabel("00:00 / 00:00")
         self.mini_channel_label = QLabel("")
         self.mini_restore_button = QPushButton("")
-        self.mini_restore_button.setIcon(load_icon(self._icons_dir / "logout.svg"))
+        self.mini_restore_button.setIcon(load_icon(self._icons_dir / "return-player.svg"))
         self.mini_restore_button.setIconSize(QSize(16, 16))
         self.mini_restore_button.setToolTip("恢复普通播放窗口")
         self.mini_close_button = QPushButton("✕")
@@ -2650,6 +2664,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.wide_button,
             self.fullscreen_button,
             self.mini_player_button,
+            self.audio_mode_button,
             self.toggle_playlist_button,
             self.toggle_poster_button,
             self.toggle_details_button,
@@ -7265,19 +7280,23 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _logging_enabled(self) -> bool:
         return bool(getattr(self.config, "logging_enabled", True))
 
+    @staticmethod
+    def _empty_log_context() -> dict[str, str | int]:
+        return {
+            "vod_id": "",
+            "vod_name": "",
+            "episode_title": "",
+            "session_id": "",
+            "source_group_index": -1,
+            "source_index": -1,
+            "playlist_index": -1,
+            "url_summary": "",
+        }
+
     def _current_log_context(self) -> dict[str, str | int]:
         session = self.session
         if session is None:
-            return {
-                "vod_id": "",
-                "vod_name": "",
-                "episode_title": "",
-                "session_id": "",
-                "source_group_index": -1,
-                "source_index": -1,
-                "playlist_index": -1,
-                "url_summary": "",
-            }
+            return self._empty_log_context()
         playlist_index = self.current_index if 0 <= self.current_index < len(session.playlist) else -1
         current_item = session.playlist[playlist_index] if playlist_index >= 0 else None
         return {
@@ -7291,10 +7310,22 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             "url_summary": _summarize_media_url(str(getattr(current_item, "url", "") or "")),
         }
 
-    def _write_structured_playback_log(self, message: str, *, level: str, category: str) -> None:
+    def _write_structured_playback_log(
+        self,
+        message: str,
+        *,
+        level: str,
+        category: str,
+        subject: tuple[str, str] | None = None,
+    ) -> None:
         if not self._logging_enabled() or self._app_log_service is None:
             return
-        context = self._current_log_context()
+        # subject=(vod_id, vod_name): 这条消息说的是正在打开的另一个项目, 不挂当前会话
+        # (挂上去的话, 日志里的剧名/剧集/URL 都是在播的那个, 看着像它出了错)
+        context = self._current_log_context() if subject is None else self._empty_log_context()
+        if subject is not None:
+            context["vod_id"] = subject[0]
+            context["vod_name"] = subject[1]
         self._app_log_service.write_event(
             AppLogEvent(
                 timestamp=datetime.now().isoformat(timespec="milliseconds"),
@@ -7321,12 +7352,13 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         dedupe: bool = False,
         level: str = "INFO",
         category: str = "playback",
+        subject: tuple[str, str] | None = None,
     ) -> None:
         if not message:
             return
         if dedupe and self._last_log_message == message:
             return
-        self._write_structured_playback_log(message, level=level, category=category)
+        self._write_structured_playback_log(message, level=level, category=category, subject=subject)
         if not self._logging_enabled() and level not in {"WARNING", "ERROR", "CRITICAL"}:
             return
         formatted_message = self._format_log_line(message)
@@ -7337,8 +7369,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.log_view.setPlainText(formatted_message)
         self._last_log_message = message
 
-    def append_status_log(self, message: str) -> None:
-        self._append_log(message)
+    def append_status_log(self, message: str, *, subject_vod_id: str = "", subject_vod_name: str = "") -> None:
+        # 宿主(主窗口)转来的状态消息。带了 subject 说明说的是正在打开的那个项目。
+        subject = (subject_vod_id, subject_vod_name) if subject_vod_id or subject_vod_name else None
+        self._append_log(message, subject=subject)
 
     def _set_last_player_paused(self, paused: bool) -> None:
         if self.config is None:
@@ -15505,6 +15539,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _sync_mini_control_bar_content(self) -> None:
         """直播会话(含电视模式)没有"上一集/下一集/进度"的概念, 小窗里这三样换成频道名。"""
+        if self._mini_audio_actions_in_title_row != self._is_audio_mode:
+            source_layout = self.mini_controls_layout if self._mini_audio_actions_in_title_row else self.mini_title_layout
+            target_layout = self.mini_title_layout if self._is_audio_mode else self.mini_controls_layout
+            for button in (self.mini_restore_button, self.mini_close_button):
+                source_layout.removeWidget(button)
+                target_layout.addWidget(button)
+            self._mini_audio_actions_in_title_row = self._is_audio_mode
+        self.mini_title_row.setVisible(self._is_audio_mode)
         self.mini_title_label.setVisible(self._is_audio_mode)
         if self._is_audio_mode:
             title = ""
@@ -15518,7 +15560,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self.mini_title_label.fontMetrics().elidedText(
                     title or "正在播放",
                     Qt.TextElideMode.ElideRight,
-                    380,
+                    260,
                 )
             )
         live = self._is_live_session()
@@ -15664,6 +15706,20 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             if any(combo is widget for widget in live_hidden):
                 continue
             combo.setHidden(compact and not combo.isEnabled())
+        self._position_audio_mode_button()
+
+    def _position_audio_mode_button(self) -> None:
+        should_be_in_controls = self.width() > self._COMPACT_CONTROLS_WIDTH_THRESHOLD
+        if should_be_in_controls == self._audio_button_in_player_controls:
+            return
+        if self._audio_button_in_player_controls:
+            self.player_control_group_layout.removeWidget(self.audio_mode_button)
+            self.progress_row.addWidget(self.audio_mode_button)
+        else:
+            self.progress_row.removeWidget(self.audio_mode_button)
+            insert_at = self.player_control_group_layout.indexOf(self.mini_player_button) + 1
+            self.player_control_group_layout.insertWidget(insert_at, self.audio_mode_button)
+        self._audio_button_in_player_controls = should_be_in_controls
 
     def _should_dock_log_to_sidebar_bottom(self) -> bool:
         return (
