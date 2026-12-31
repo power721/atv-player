@@ -29,6 +29,19 @@ class FakeAlivePlayer:
         self.volume = 100
         self.mute = False
         self.options: dict[str, object] = {}
+        self.commands: list[tuple[str, ...]] = []
+        self.async_commands: list[tuple[str, ...]] = []
+
+    def command(self, *args: str) -> None:
+        self.commands.append(args)
+
+    def command_async(self, *args: str):
+        from concurrent.futures import Future
+
+        self.async_commands.append(args)
+        future = Future()
+        future.set_result(None)
+        return future
 
     def play(self, url: str) -> None:
         self.play_calls.append(url)
@@ -39,6 +52,24 @@ class FakeAlivePlayer:
 
 class FakeRuntimePlayer:
     core_shutdown = False
+
+
+def test_mpv_widget_refreshes_loudness_normalization_dynamically(qtbot) -> None:
+    config = AppConfig(loudness_normalization_enabled=True)
+    widget = MpvWidget(config=config)
+    qtbot.addWidget(widget)
+    player = FakeAlivePlayer()
+    widget._player = player
+
+    widget.refresh_loudness_normalization()
+    config.loudness_normalization_enabled = False
+    widget.refresh_loudness_normalization()
+
+    assert player.commands == []
+    assert player.async_commands == [
+        ("af", "add", "@atv-loudnorm:loudnorm"),
+        ("af", "remove", "@atv-loudnorm"),
+    ]
 
 
 def _fill_runtime_observed_properties(widget: MpvWidget) -> None:

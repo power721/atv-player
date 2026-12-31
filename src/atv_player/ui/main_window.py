@@ -6031,6 +6031,14 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._dismiss_visible_global_search_popup()
         self._close_plugin_overflow_drawer()
         self._close_help_dialog()
+        previous_home_mode = getattr(self.config, "home_mode", "browse") or "browse"
+        previous_video_output_settings = (
+            getattr(self.config, "mpv_render_profile", "auto"),
+            getattr(self.config, "mpv_hwdec_mode", "auto-safe"),
+        )
+        previous_loudness_normalization = bool(
+            getattr(self.config, "loudness_normalization_enabled", True)
+        )
         dialog_kwargs = {
             "apply_theme": self._apply_application_theme,
             "app_log_service": self._app_log_service,
@@ -6045,14 +6053,31 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         dialog = AdvancedSettingsDialog(self.config, self._save_config, self, **dialog_kwargs)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        if self.player_window is not None and hasattr(self.player_window, "refresh_runtime_video_output_settings"):
+        if (
+            previous_video_output_settings
+            != (
+                getattr(self.config, "mpv_render_profile", "auto"),
+                getattr(self.config, "mpv_hwdec_mode", "auto-safe"),
+            )
+            and self.player_window is not None
+            and hasattr(self.player_window, "refresh_runtime_video_output_settings")
+        ):
             self.player_window.refresh_runtime_video_output_settings()
+        if (
+            previous_loudness_normalization
+            != bool(getattr(self.config, "loudness_normalization_enabled", True))
+            and self.player_window is not None
+            and hasattr(self.player_window, "refresh_runtime_loudness_normalization")
+        ):
+            self.player_window.refresh_runtime_loudness_normalization()
         if self.player_window is not None and hasattr(self.player_window, "refresh_bottom_area_visibility"):
             # 设置对话框可能切换"播放中隐藏控制栏",播放中保存后立即生效。
             self.player_window.refresh_bottom_area_visibility()
         if self.youtube_page is not None:
             self.youtube_page.reload_categories()
-        self.apply_home_mode(getattr(self.config, "home_mode", "browse") or "browse")
+        current_home_mode = getattr(self.config, "home_mode", "browse") or "browse"
+        if current_home_mode != previous_home_mode:
+            self.apply_home_mode(current_home_mode)
 
     def _open_media_folder(self, page: PosterGridPage, controller: Any, item: Any) -> None:
         page.invalidate_pending_item_requests()

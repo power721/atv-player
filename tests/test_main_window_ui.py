@@ -8055,6 +8055,48 @@ def test_main_window_advanced_settings_refreshes_player_hwdec(qtbot, monkeypatch
     assert window.player_window.refreshed == 1
 
 
+def test_main_window_advanced_settings_skips_unchanged_runtime_refresh(qtbot, monkeypatch) -> None:
+    class FakePlayerWindow:
+        def __init__(self) -> None:
+            self.video_output_refreshes = 0
+            self.loudness_refreshes = 0
+            self.session = object()
+
+        def refresh_runtime_video_output_settings(self) -> None:
+            self.video_output_refreshes += 1
+
+        def refresh_runtime_loudness_normalization(self) -> None:
+            self.loudness_refreshes += 1
+
+    class FakeDialog:
+        def __init__(self, *args, **kwargs) -> None:
+            del args, kwargs
+
+        def exec(self) -> int:
+            return 1
+
+    monkeypatch.setattr(main_window_module, "AdvancedSettingsDialog", FakeDialog)
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        save_config=lambda: None,
+    )
+    qtbot.addWidget(window)
+    window.player_window = FakePlayerWindow()
+
+    window._open_advanced_settings()
+
+    assert window.player_window.video_output_refreshes == 0
+    assert window.player_window.loudness_refreshes == 0
+
+
 def test_main_window_apply_open_player_supports_legacy_player_window_constructor(qtbot, monkeypatch) -> None:
     opened: list[tuple[object, bool]] = []
 
@@ -8438,6 +8480,22 @@ def test_advanced_settings_dialog_saves_theme_mode_and_calls_theme_refresh(qtbot
     assert config.theme_mode == "light"
 
 
+def test_advanced_settings_dialog_skips_theme_refresh_when_unchanged(qtbot) -> None:
+    from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
+
+    refreshed: list[bool] = []
+    dialog = AdvancedSettingsDialog(
+        AppConfig(theme_mode="system"),
+        save_config=lambda: None,
+        apply_theme=lambda: refreshed.append(True),
+    )
+    qtbot.addWidget(dialog)
+
+    dialog.save_button.click()
+
+    assert refreshed == []
+
+
 def test_advanced_settings_dialog_applies_branded_combobox_styles(qtbot) -> None:
     from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
 
@@ -8749,6 +8807,7 @@ def test_advanced_settings_dialog_saves_trimmed_playback_settings(qtbot) -> None
     qtbot.addWidget(dialog)
 
     dialog.playback_auto_switch_source_on_failure_checkbox.setChecked(True)
+    dialog.loudness_normalization_checkbox.setChecked(False)
     dialog.youtube_cookie_browser_combo.setCurrentIndex(dialog.youtube_cookie_browser_combo.findData("chrome"))
     dialog.mpv_cache_size_edit.setText(" 768 ")
     dialog.mpv_hwdec_mode_combo.setCurrentIndex(dialog.mpv_hwdec_mode_combo.findData("quality"))
@@ -8758,6 +8817,7 @@ def test_advanced_settings_dialog_saves_trimmed_playback_settings(qtbot) -> None
     dialog._save()
 
     assert config.playback_auto_switch_source_on_failure is True
+    assert config.loudness_normalization_enabled is False
     assert config.youtube_cookie_browser == "chrome"
     assert config.mpv_cache_size_mb == 768
     assert config.mpv_render_profile == "quality"

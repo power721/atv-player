@@ -385,6 +385,10 @@ def _normalize_playback_auto_switch_source_on_failure(value: object) -> bool:
     return bool(value)
 
 
+def _normalize_loudness_normalization_enabled(value: object) -> bool:
+    return bool(value)
+
+
 def _normalize_source_health_learning_enabled(value: object) -> bool:
     return bool(value)
 
@@ -586,6 +590,7 @@ class SettingsRepository:
                     mpv_extra_options TEXT NOT NULL DEFAULT '',
                     mpv_shader_preset TEXT NOT NULL DEFAULT '',
                     playback_auto_switch_source_on_failure INTEGER NOT NULL DEFAULT 0,
+                    loudness_normalization_enabled INTEGER NOT NULL DEFAULT 1,
                     source_health_learning_enabled INTEGER NOT NULL DEFAULT 1,
                     source_health_sort_enabled INTEGER NOT NULL DEFAULT 1,
                     bilibili_grouped_playlist_tree_enabled INTEGER NOT NULL DEFAULT 0,
@@ -855,6 +860,10 @@ class SettingsRepository:
             if "playback_auto_switch_source_on_failure" not in columns:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN playback_auto_switch_source_on_failure INTEGER NOT NULL DEFAULT 0"
+                )
+            if "loudness_normalization_enabled" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN loudness_normalization_enabled INTEGER NOT NULL DEFAULT 1"
                 )
             if "source_health_learning_enabled" not in columns:
                 conn.execute(
@@ -1341,6 +1350,7 @@ class SettingsRepository:
                     mpv_extra_options,
                     mpv_shader_preset,
                     playback_auto_switch_source_on_failure,
+                    loudness_normalization_enabled,
                     source_health_learning_enabled,
                     source_health_sort_enabled,
                     bilibili_grouped_playlist_tree_enabled,
@@ -1465,6 +1475,7 @@ class SettingsRepository:
             mpv_extra_options,
             mpv_shader_preset,
             playback_auto_switch_source_on_failure,
+            loudness_normalization_enabled,
             source_health_learning_enabled,
             source_health_sort_enabled,
             bilibili_grouped_playlist_tree_enabled,
@@ -1607,6 +1618,9 @@ class SettingsRepository:
             mpv_shader_preset=str(mpv_shader_preset or "").strip(),
             playback_auto_switch_source_on_failure=_normalize_playback_auto_switch_source_on_failure(
                 playback_auto_switch_source_on_failure
+            ),
+            loudness_normalization_enabled=_normalize_loudness_normalization_enabled(
+                loudness_normalization_enabled
             ),
             source_health_learning_enabled=_normalize_source_health_learning_enabled(
                 source_health_learning_enabled
@@ -1763,6 +1777,7 @@ class SettingsRepository:
                     mpv_extra_options = ?,
                     mpv_shader_preset = ?,
                     playback_auto_switch_source_on_failure = ?,
+                    loudness_normalization_enabled = ?,
                     source_health_learning_enabled = ?,
                     source_health_sort_enabled = ?,
                     bilibili_grouped_playlist_tree_enabled = ?,
@@ -1906,6 +1921,11 @@ class SettingsRepository:
                     _normalize_mpv_extra_options(config.mpv_extra_options),
                     str(getattr(config, "mpv_shader_preset", "") or "").strip(),
                     int(config.playback_auto_switch_source_on_failure),
+                    int(
+                        _normalize_loudness_normalization_enabled(
+                            getattr(config, "loudness_normalization_enabled", True)
+                        )
+                    ),
                     int(getattr(config, "source_health_learning_enabled", True)),
                     int(getattr(config, "source_health_sort_enabled", True)),
                     int(config.bilibili_grouped_playlist_tree_enabled),

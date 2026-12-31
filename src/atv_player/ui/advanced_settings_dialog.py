@@ -359,6 +359,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         )
         self.network_proxy_scope_label.setWordWrap(True)
         self.playback_group = QGroupBox("播放设置")
+        self.audio_settings_group = QGroupBox("音频")
         self.following_backend_group = QGroupBox("服务端追剧联动")
         self.following_backend_enabled_checkbox = QCheckBox("接入服务端追剧系统(更新即有源可播)")
         self.following_backend_auto_subscribe_checkbox = QCheckBox("本地追更自动在服务端建立订阅")
@@ -368,6 +369,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         )
         self.following_backend_hint_label.setWordWrap(True)
         self.playback_auto_switch_source_on_failure_checkbox = QCheckBox("播放失败自动切换线路")
+        self.loudness_normalization_checkbox = QCheckBox("响度均衡（EBU R128）")
         self.source_health_learning_enabled_checkbox = QCheckBox(
             "学习源健康度(记录线路播放与源搜索成败)"
         )
@@ -609,6 +611,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.playback_auto_switch_source_on_failure_checkbox.setChecked(
             config.playback_auto_switch_source_on_failure
         )
+        self.loudness_normalization_checkbox.setChecked(
+            bool(getattr(config, "loudness_normalization_enabled", True))
+        )
         self.source_health_learning_enabled_checkbox.setChecked(
             bool(getattr(config, "source_health_learning_enabled", True))
         )
@@ -761,6 +766,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
 
         playback_layout = QFormLayout()
         playback_layout.addRow(self.playback_auto_switch_source_on_failure_checkbox)
+        audio_layout = QVBoxLayout(self.audio_settings_group)
+        audio_layout.addWidget(self.loudness_normalization_checkbox)
+        playback_layout.addRow(self.audio_settings_group)
         playback_layout.addRow(self.source_health_learning_enabled_checkbox)
         playback_layout.addRow(self.source_health_sort_enabled_checkbox)
         playback_layout.addRow(self.bilibili_grouped_playlist_tree_enabled_checkbox)
@@ -1440,6 +1448,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
 
         return (
             self.playback_auto_switch_source_on_failure_checkbox.isChecked(),
+            self.loudness_normalization_checkbox.isChecked(),
             self.bilibili_grouped_playlist_tree_enabled_checkbox.isChecked(),
             self.next_episode_preload_enabled_checkbox.isChecked(),
             self.chapter_auto_skip_enabled_checkbox.isChecked(),
@@ -1574,6 +1583,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         ai_values = self._validated_ai_values()
         if ai_values is None:
             return
+        previous_theme_mode = self._config.theme_mode
         self._config.theme_mode = str(self.theme_mode_combo.currentData() or "system")
         if self._can_select_vod_token:
             vod_token = str(self.vod_token_combo.currentData() or "").strip()
@@ -1647,6 +1657,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         ) = youtube_category_values
         (
             self._config.playback_auto_switch_source_on_failure,
+            self._config.loudness_normalization_enabled,
             self._config.bilibili_grouped_playlist_tree_enabled,
             self._config.next_episode_preload_enabled,
             self._config.chapter_auto_skip_enabled,
@@ -1666,6 +1677,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self._save_config()
         if self._can_select_vod_token and callable(self._on_vod_token_changed):
             self._on_vod_token_changed(self._config.vod_token)
-        if self._apply_application_theme is not None:
+        if (
+            self._config.theme_mode != previous_theme_mode
+            and self._apply_application_theme is not None
+        ):
             self._apply_application_theme()
         self.accept()

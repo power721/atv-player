@@ -6411,6 +6411,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if hasattr(self.video_widget, "apply_runtime_video_output_settings"):
             self.video_widget.apply_runtime_video_output_settings()
 
+    def refresh_runtime_loudness_normalization(self) -> None:
+        self.video_widget.refresh_loudness_normalization()
+
     def _handle_video_file_loaded(self) -> None:
         self._refresh_chapter_markers()
         self._maybe_chapter_intro_skip_after_load()

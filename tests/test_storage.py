@@ -1062,13 +1062,21 @@ def test_settings_repository_round_trip_persists_playback_auto_switch_source_fla
         token="token-123",
         vod_token="vod-123",
         playback_auto_switch_source_on_failure=True,
+        loudness_normalization_enabled=False,
     )
 
     repo.save_config(config)
     saved = repo.load_config()
 
     assert saved.playback_auto_switch_source_on_failure is True
+    assert saved.loudness_normalization_enabled is False
     assert saved == config
+
+
+def test_settings_repository_defaults_loudness_normalization_to_enabled(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+
+    assert repo.load_config().loudness_normalization_enabled is True
 
 
 def test_settings_repository_defaults_m3u_proxy_segment_prefetch_size_to_two(tmp_path: Path) -> None:

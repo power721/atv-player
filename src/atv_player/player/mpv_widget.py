@@ -420,6 +420,7 @@ class MpvWidget(QWidget):
         self._config = config or AppConfig()
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self._player: Any | None = None
+        self._loudness_normalization_applied = False
         self._player_initializing = False
         self._player_init_generation = 0
         self._pending_load: tuple[tuple[object, ...], dict[str, object]] | None = None
@@ -756,7 +757,52 @@ class MpvWidget(QWidget):
             return
         self._player = self._create_player()
         self._player_property_cache.clear()
+        self._loudness_normalization_applied = False
         self._register_player_events()
+        self.refresh_loudness_normalization()
+
+    def refresh_loudness_normalization(self) -> None:
+        """Apply the persisted loudness filter to the active mpv session."""
+        player = self._player
+        if player is None or getattr(player, "core_shutdown", False):
+            return
+        enabled = bool(getattr(self._config, "loudness_normalization_enabled", True))
+        if enabled == self._loudness_normalization_applied:
+            return
+        command_async = getattr(player, "command_async", None)
+        if not callable(command_async):
+            logger.warning(
+                "当前 mpv 接口不支持异步响度滤镜命令",
+                extra={"log_category": "player", "log_source": "app"},
+            )
+            return
+        try:
+            if enabled:
+                future = command_async("af", "add", "@atv-loudnorm:loudnorm")
+            else:
+                future = command_async("af", "remove", "@atv-loudnorm")
+        except Exception as exc:
+            logger.warning(
+                "更新响度均衡滤镜失败: %s",
+                exc,
+                extra={"log_category": "player", "log_source": "app"},
+            )
+            return
+        self._loudness_normalization_applied = enabled
+        future.add_done_callback(self._log_loudness_filter_command_error)
+
+    @staticmethod
+    def _log_loudness_filter_command_error(future: Any) -> None:
+        try:
+            error = future.exception()
+        except Exception as exc:
+            error = exc
+        if error is not None:
+            logger.warning(
+                "mpv 响度均衡滤镜命令失败: %s",
+                error,
+                extra={"log_category": "player", "log_source": "app"},
+            )
 
     def _ensure_player_async(self) -> None:
         if self._player is not None and not getattr(self._player, "core_shutdown", False):
@@ -801,7 +847,9 @@ class MpvWidget(QWidget):
         self._player_initializing = False
         self._player = player
         self._player_property_cache.clear()
+        self._loudness_normalization_applied = False
         self._register_player_events()
+        self.refresh_loudness_normalization()
         pending_load = self._pending_load
         self._pending_load = None
         if pending_load is not None:
