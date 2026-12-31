@@ -15059,6 +15059,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._is_audio_mode = True
         self.enter_mini_player()
         self.video_widget.hide()
+        control_size = self.mini_control_bar.sizeHint().expandedTo(QSize(1, 1))
+        audio_rect = QRect(self.geometry().topLeft(), control_size)
+        self.setMinimumSize(control_size)
+        self.setGeometry(audio_rect)
+        self._arm_geometry_guard(audio_rect, kind="mini")
+        self._position_mini_control_bar()
         self._show_mini_control_bar()
 
     def enter_mini_player(self) -> None:
@@ -15538,6 +15544,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _position_mini_control_bar(self) -> None:
         parent_rect = self.video_stack.rect()
         if parent_rect.width() <= 0 or parent_rect.height() <= 0:
+            return
+        if self._is_audio_mode:
+            self.mini_control_bar.setGeometry(parent_rect)
             return
         hint = self.mini_control_bar.sizeHint()
         width = min(hint.width(), parent_rect.width() - 8)

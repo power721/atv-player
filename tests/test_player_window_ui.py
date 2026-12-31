@@ -11877,6 +11877,8 @@ def test_player_window_audio_mode_uses_compact_window_and_restores_video(qtbot) 
     assert window._is_audio_mode is True
     assert window.video_widget.isHidden()
     assert not window.mini_control_bar.isHidden()
+    assert window.height() <= 60
+    assert window.mini_control_bar.geometry().size() == window.video_stack.size()
 
     window.toggle_audio_mode()
 
