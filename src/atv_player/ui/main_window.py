@@ -1838,6 +1838,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.youtube_controller = youtube_controller or _EmptyYouTubeController()
         self._youtube_open_request_id = 0
         self._youtube_open_request_vod_id = ""
+        # 在途打开请求所指的项目(vod_id, vod_name): 失败写日志时按它标注
+        self._open_request_subject: tuple[str, str] | None = None
         self.live_controller = live_controller or _EmptyLiveController()
         self.emby_controller = emby_controller or _EmptyEmbyController()
         self.jellyfin_controller = jellyfin_controller or _EmptyJellyfinController()
@@ -5924,6 +5926,35 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if self.isHidden():
             self._show_main_again()
 
+    def _fail_open_with_placeholder(
+        self,
+        log_message: str,
+        message: str,
+        *,
+        subject_vod_id: str = "",
+        subject_vod_name: str = "",
+    ) -> bool:
+        """在途打开失败时前台若是占位窗口: 记一条日志、撤掉占位回到主窗口并弹错。
+
+        占位只为顶住"加载中"这一段, 真请求失败它就没用了——留着只会一直转圈。
+        返回是否已处理(调用方不必再走"写进播放窗口日志"的分支)。
+        """
+        active_window = self._active_playback_window()
+        if active_window is None or not self._session_is_placeholder(getattr(active_window, "session", None)):
+            return False
+        self._append_player_status_log(log_message, subject_vod_id=subject_vod_id, subject_vod_name=subject_vod_name)
+        self._show_main_again()
+        self.show_error(message)
+        return True
+
+    def _hide_main_window_behind_playback(self) -> None:
+        # 进播放/阅读窗口的那趟调用里延后一拍再藏主窗口(窗口自己还要 show)。
+        # 这一拍里用户已经回了主窗口(占位瞬间失败被撤掉, last_active_window 已改回
+        # main): 再藏就把主窗口连同刚弹出的错误框后面那层一起藏掉。
+        if self.config.last_active_window == "main":
+            return
+        self.hide()
+
     def _start_global_search_from_msearch_item(self, item: Any) -> bool:
         vod_id = str(getattr(item, "vod_id", "") or "").strip()
         if not vod_id.startswith("msearch:"):
@@ -6970,19 +7001,15 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         dialog.show()
 
     def open_history_detail(self, record: HistoryRecord) -> None:
-        if record.source_kind == "direct_parse":
-            self._start_open_request(lambda: self._build_parse_request(record.key))
-            return
-        if record.source_kind == "msub":
-            if self.msub_controller is None:
-                self.show_error("服务端追剧不可用")
-                return
+        # 打开失败时日志/弹框要能对上点的是哪条记录
+        subject = (record.key, record.vod_name)
 
-            def build_request() -> OpenPlayerRequest:
-                request = self.msub_controller.build_request(record.key)
-                return self._apply_request_playback_history_title(request)
+        def start(builder) -> int:
+            return self._start_open_request(builder, subject=subject)
 
-            self._start_open_request(build_request)
+        # 下面两种情况打开必败: 先查完再开占位, 免得占位窗口开了又得撤
+        if record.source_kind == "msub" and self.msub_controller is None:
+            self.show_error("服务端追剧不可用")
             return
         if record.source_kind == "spider_plugin":
             plugin_id = record.source_key or str(record.source_plugin_id or "")
@@ -6990,6 +7017,21 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             if controller is None:
                 self.show_error(f"没有可播放的项目: {record.source_name or record.source_plugin_name or record.key}")
                 return
+        # 详情解析可达数秒, 先开占位窗口顶着(标题/封面 + 加载中), 同收藏卡片
+        self._open_history_placeholder(record)
+        if record.source_kind == "direct_parse":
+            start(lambda: self._build_parse_request(record.key))
+            return
+        if record.source_kind == "msub":
+
+            def build_request() -> OpenPlayerRequest:
+                request = self.msub_controller.build_request(record.key)
+                return self._apply_request_playback_history_title(request)
+
+            start(build_request)
+            return
+        if record.source_kind == "spider_plugin":
+
             def build_request():
                 request = controller.build_request(record.key)
                 request.source_kind = "plugin"
@@ -6999,42 +7041,58 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                     request.clicked_index = record.episode
                 return request
 
-            self._start_open_request(build_request)
+            start(build_request)
             return
         if record.source_kind == "emby":
-            self._start_open_request(lambda: self._apply_request_playback_history_title(self.emby_controller.build_request(record.key)))
+            start(lambda: self._apply_request_playback_history_title(self.emby_controller.build_request(record.key)))
             return
         if record.source_kind == "telegram":
-            self._start_open_request(lambda: self._apply_request_playback_history_title(self.telegram_controller.build_request(record.key)))
+            start(lambda: self._apply_request_playback_history_title(self.telegram_controller.build_request(record.key)))
             return
         if record.source_kind == "telegram_channel":
-            self._start_open_request(
+            start(
                 lambda: self._apply_request_playback_history_title(self.telegram_channel_controller.build_request(record.key))
             )
             return
         if record.source_kind == "bilibili":
-            self._start_open_request(
+            start(
                 lambda: self._apply_request_playback_history_title(self.bilibili_controller.build_request(record.key))
             )
             return
         if record.source_kind == "youtube":
-            self._start_open_request(
+            start(
                 lambda: self._apply_request_playback_history_title(self.youtube_controller.build_request(record.key))
             )
             return
         if record.source_kind == "jellyfin":
-            self._start_open_request(
+            start(
                 lambda: self._apply_request_playback_history_title(self.jellyfin_controller.build_request(record.key))
             )
             return
         if record.source_kind == "feiniu":
-            self._start_open_request(lambda: self._apply_request_playback_history_title(self.feiniu_controller.build_request(record.key)))
+            start(lambda: self._apply_request_playback_history_title(self.feiniu_controller.build_request(record.key)))
             return
-        self._start_open_request(
+        start(
             lambda: self.browse_controller.build_request_from_detail(
                 record.key, source_key=record.source_key or "csp_AList"
             )
         )
+
+    def _open_history_placeholder(self, record: HistoryRecord) -> None:
+        source_kind = "plugin" if record.source_kind == "spider_plugin" else record.source_kind or "browse"
+        placeholder = self._build_placeholder_player_request(
+            VodItem(
+                vod_id=record.key,
+                vod_name=record.vod_name or record.key,
+                vod_pic=record.vod_pic,
+                vod_remarks=record.vod_remarks,
+                # 漫画阅读进度(no_sync 记录)的占位直接进阅读窗口, 不先闪一下播放窗口
+                vod_tag=MANGA_VOD_TAG if record.no_sync else "",
+            ),
+            source_kind=source_kind,
+            source_key=record.source_key,
+        )
+        self._open_player_immediately(placeholder)
 
     def open_favorite_detail(self, record: FavoriteRecord) -> None:
         if record.source_kind == "direct_parse":
@@ -7101,9 +7159,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             request.source_key = record.source_key
         return request
 
-    def _start_open_request(self, builder) -> int:
+    def _start_open_request(self, builder, *, subject: tuple[str, str] | None = None) -> int:
         self._open_request_id += 1
         request_id = self._open_request_id
+        self._open_request_subject = subject
 
         def run() -> None:
             try:
@@ -7149,10 +7208,32 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._youtube_open_request_vod_id = ""
         if request_id != self._open_request_id:
             return
-        if self._active_playback_window() is not None:
-            self._append_player_status_log(f"详情加载失败: {message}")
+        subject_vod_id, subject_vod_name = self._open_request_subject or ("", "")
+        if self._fail_open_with_placeholder(
+            f"详情加载失败: {message}",
+            message,
+            subject_vod_id=subject_vod_id,
+            subject_vod_name=subject_vod_name,
+        ):
             return
-        self.show_error(message)
+        active_window = self._active_playback_window()
+        if active_window is None:
+            self.show_error(message)
+            return
+        # 请求是从主窗口发起的: 主窗口还看得见(小窗/音频模式下 browse, 或从播放器回到
+        # 主界面)就当场弹错——只写进播放窗口日志的话点了像没反应。主窗口隐藏(播放/阅读
+        # 窗口在前)才只送到那个窗口里。
+        main_visible = self.isVisible()
+        if main_visible:
+            self.show_error(message)
+        if active_window is self.player_window:
+            self._append_player_status_log(
+                f"详情加载失败: {message}",
+                subject_vod_id=subject_vod_id,
+                subject_vod_name=subject_vod_name,
+            )
+        elif not main_visible:
+            self._append_player_status_log(f"详情加载失败: {message}")
 
     def _handle_plugin_open_request_succeeded(self, request_id: int, request: OpenPlayerRequest) -> None:
         if request_id != self._plugin_open_request_id:
@@ -7293,7 +7374,13 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             drive_files_loader=request.drive_files_loader,
         )
 
-    def _append_player_status_log(self, message: str) -> None:
+    def _append_player_status_log(
+        self,
+        message: str,
+        *,
+        subject_vod_id: str = "",
+        subject_vod_name: str = "",
+    ) -> None:
         if not message:
             return
         window = self._active_playback_window() or self.player_window
@@ -7307,7 +7394,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return
         append_status_log = getattr(window, "append_status_log", None)
         if callable(append_status_log):
-            append_status_log(message)
+            append_status_log(message, subject_vod_id=subject_vod_id, subject_vod_name=subject_vod_name)
 
     def _plugin_page_context_by_id(self, plugin_id: str) -> tuple[PosterGridPage, _PluginController] | None:
         for page, controller, current_plugin_id in self._plugin_pages:
@@ -7595,7 +7682,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.player_window.show()
         self.player_window.raise_()
         self.player_window.activateWindow()
-        QTimer.singleShot(0, self.hide)
+        QTimer.singleShot(0, self._hide_main_window_behind_playback)
         if request.source_mode == "tv":
             self._start_tv_additional_sources(request, session)
 
@@ -7707,7 +7794,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         window.show()
         window.raise_()
         window.activateWindow()
-        QTimer.singleShot(0, self.hide)
+        QTimer.singleShot(0, self._hide_main_window_behind_playback)
 
     def _handle_manga_window_closed(self, manga_window: object) -> None:
         if self.manga_window is manga_window:
@@ -7780,6 +7867,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._discard_restore_placeholder_and_return_to_main()
             self.config.last_active_window = "main"
             self._save_config()
+        if self._fail_open_with_placeholder(f"播放打开失败: {message}", message):
+            return
         if self._active_playback_window() is not None:
             # 播放窗口开着(如相关推荐原地换剧失败):错误写进播放器日志,不弹主窗错误框
             self._append_player_status_log(f"播放打开失败: {message}")
@@ -7833,9 +7922,11 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._remember_tv_mode_channel()
             placeholder_window = self._playback_placeholder_window()
             if placeholder_window is not None:
-                # 返回主窗口即放弃恢复:作废在途恢复/开会话请求,否则迟到的后台
-                # 恢复链路会重新弹出播放窗口并把用户拉离主窗口。
+                # 返回主窗口即放弃这个占位:作废在途的恢复/详情请求(恢复、播放记录、收藏、
+                # 插件卡片同一回事),否则迟到的后台链路会重新弹出播放窗口并把用户拉离主窗口。
                 self._restore_request_id += 1
+                self._open_request_id += 1
+                self._plugin_open_request_id += 1
                 self._next_player_session_request_id()
                 self._close_playback_window(placeholder_window)
             for window in (self.player_window, self.manga_window):

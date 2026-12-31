@@ -1523,7 +1523,13 @@ def test_main_window_favorite_click_opens_placeholder_player_immediately(qtbot, 
             if message:
                 self.logs.append(message)
 
-        def append_status_log(self, message: str) -> None:
+        def append_status_log(
+            self,
+            message: str,
+            *,
+            subject_vod_id: str = "",
+            subject_vod_name: str = "",
+        ) -> None:
             self.logs.append(message)
 
         def show(self) -> None:
@@ -1933,6 +1939,26 @@ def _history_record(name: str, key: str = "history-1", source_kind: str = "teleg
         source_kind=source_kind,
         source_name="电报影视" if source_kind == "telegram" else "",
     )
+
+
+class _NoopPlayerWindow:
+    """播放记录一点就先开占位窗口: 只关心请求路由的用例用它顶掉真播放窗口。"""
+
+    def __init__(self, controller, config, save_config, **kwargs) -> None:
+        del controller, config, save_config, kwargs
+        self.session = None
+
+    def open_session(self, session, start_paused: bool = False) -> None:
+        self.session = session
+
+    def show(self) -> None:
+        return None
+
+    def raise_(self) -> None:
+        return None
+
+    def activateWindow(self) -> None:
+        return None
 
 
 def _popup_history_texts(window: MainWindow) -> list[str]:
@@ -3166,7 +3192,13 @@ def test_main_window_plugin_restore_opens_placeholder_player_while_restore_reque
             if message:
                 self.logs.append(message)
 
-        def append_status_log(self, message: str) -> None:
+        def append_status_log(
+            self,
+            message: str,
+            *,
+            subject_vod_id: str = "",
+            subject_vod_name: str = "",
+        ) -> None:
             self.logs.append(message)
 
         def show(self) -> None:
@@ -5394,7 +5426,12 @@ def test_main_window_global_search_history_result_opens_existing_history_route(q
         plugin_manager=FakePluginManager(),
     )
     opened: list[OpenPlayerRequest] = []
-    monkeypatch.setattr(window, "_start_open_request", lambda builder: opened.append(builder()) or len(opened))
+    monkeypatch.setattr(
+        window,
+        "_start_open_request",
+        lambda builder, *, subject=None: opened.append(builder()) or len(opened),
+    )
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _NoopPlayerWindow)
 
     qtbot.addWidget(window)
     window.show()
@@ -7306,6 +7343,7 @@ def test_main_window_history_detail_routes_youtube_parse_urls_to_ytdlp(qtbot, mo
         ),
     )
     monkeypatch.setattr(window, "open_player", lambda request, restore_paused_state=False: opened.append(request))
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _NoopPlayerWindow)
     qtbot.addWidget(window)
     window.show()
 
@@ -9477,10 +9515,11 @@ def test_main_window_open_history_detail_routes_msub_to_msub_controller(
     )
     queued_builders = []
 
-    def queue_builder(build_request) -> None:
+    def queue_builder(build_request, *, subject=None) -> None:
         queued_builders.append(build_request)
 
     monkeypatch.setattr(window, "_start_open_request", queue_builder)
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _NoopPlayerWindow)
     qtbot.addWidget(window)
 
     window.open_history_detail(
@@ -12495,9 +12534,11 @@ def test_main_window_open_history_detail_uses_saved_history_title_as_telegram_me
         )
     )
 
-    qtbot.waitUntil(lambda: window.player_window is not None and len(window.player_window.opened) == 1)
+    # 第一个是先开的占位会话, 真会话后到
+    qtbot.waitUntil(lambda: window.player_window is not None and len(window.player_window.opened) == 2)
+    assert window.player_window.opened[0][0]["is_placeholder"] is True
 
-    session = window.player_window.opened[0][0]
+    session = window.player_window.opened[1][0]
     assert session["playlist"][0].media_title == "纸上紫微"
     assert session["metadata_scrape_service"] is scrape_service
 

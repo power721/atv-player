@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, Signal
 import atv_player.ui.main_window as main_window_module
 from atv_player.controllers.player_controller import PlayerController, PlayerSession
 from atv_player.manga import MANGA_VOD_TAG
-from atv_player.models import AppConfig, OpenPlayerRequest, PlayItem, VodItem
+from atv_player.models import AppConfig, HistoryRecord, OpenPlayerRequest, PlayItem, VodItem
 from atv_player.ui.main_window import MainWindow
 from tests.test_main_window_ui import (
     FakeFavoritesController,
@@ -40,7 +40,13 @@ class StubPlayerWindow(QObject):
         self.session = session
         self.opened.append(session)
 
-    def append_status_log(self, message: str) -> None:
+    def append_status_log(
+        self,
+        message: str,
+        *,
+        subject_vod_id: str = "",
+        subject_vod_name: str = "",
+    ) -> None:
         self.logs.append(message)
 
     def show(self) -> None:
@@ -124,7 +130,7 @@ class MangaPluginController(FakeSpiderController):
 
 
 def make_main_window(
-    qtbot, monkeypatch, favorites_controller=None, **config_kwargs
+    qtbot, monkeypatch, favorites_controller=None, spider_plugins=None, **config_kwargs
 ) -> tuple[MainWindow, AppConfig, RecordingPlayerController]:
     monkeypatch.setattr(main_window_module, "PlayerWindow", StubPlayerWindow)
     monkeypatch.setattr(main_window_module, "MangaWindow", StubMangaWindow)
@@ -133,6 +139,8 @@ def make_main_window(
     extra: dict[str, object] = {}
     if favorites_controller is not None:
         extra["favorites_controller"] = favorites_controller
+    if spider_plugins is not None:
+        extra["spider_plugins"] = spider_plugins
     window = MainWindow(
         douban_controller=FakeStaticController(),
         telegram_controller=FakeStaticController(),
@@ -207,6 +215,47 @@ def test_tagged_list_item_opens_manga_window_without_ever_creating_player_window
     assert config.last_active_window == "manga"
     assert (config.last_playback_source, config.last_playback_source_key) == ("plugin", "plugin-1")
     assert (config.last_playback_mode, config.last_playback_vod_id) == ("detail", "m1")
+    assert errors == []
+
+
+def test_manga_reading_progress_history_opens_placeholder_in_manga_window(qtbot, monkeypatch) -> None:
+    controller = MangaPluginController()
+    window, _config, _player_controller = make_main_window(
+        qtbot,
+        monkeypatch,
+        spider_plugins=[{"id": "plugin-1", "title": "拷贝漫画", "controller": controller, "search_enabled": False}],
+    )
+    errors: list[str] = []
+    monkeypatch.setattr(window, "show_error", lambda message: errors.append(message))
+
+    window.open_history_detail(
+        HistoryRecord(
+            id=0,
+            key="m1",
+            vod_name="测试漫画",
+            vod_pic="",
+            vod_remarks="1 / 2 页",
+            episode=0,
+            episode_url="",
+            position=0,
+            opening=0,
+            ending=0,
+            speed=1.0,
+            create_time=1,
+            source_kind="spider_plugin",
+            source_key="plugin-1",
+            no_sync=True,
+        )
+    )
+
+    # 漫画阅读进度(no_sync 记录)的占位直接进阅读窗口: 不先闪播放窗口
+    assert window.player_window is None
+    assert window.manga_window is not None
+    assert window.manga_window.session is not None and window.manga_window.session.is_placeholder
+    _real_session_arrives(qtbot, window)
+
+    assert window.player_window is None
+    assert controller.open_calls == ["m1"]
     assert errors == []
 
 

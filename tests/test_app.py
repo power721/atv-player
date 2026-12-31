@@ -3246,7 +3246,13 @@ def test_main_window_youtube_card_opens_fast_request_without_waiting_for_detail(
             if message:
                 self.logs.append(message)
 
-        def append_status_log(self, message: str) -> None:
+        def append_status_log(
+            self,
+            message: str,
+            *,
+            subject_vod_id: str = "",
+            subject_vod_name: str = "",
+        ) -> None:
             self.logs.append(message)
 
         def show(self) -> None:
@@ -3867,7 +3873,13 @@ def test_main_window_plugin_card_opens_placeholder_player_immediately_and_hydrat
             if message:
                 self.logs.append(message)
 
-        def append_status_log(self, message: str) -> None:
+        def append_status_log(
+            self,
+            message: str,
+            *,
+            subject_vod_id: str = "",
+            subject_vod_name: str = "",
+        ) -> None:
             self.logs.append(message)
 
         def show(self) -> None:
@@ -3974,7 +3986,13 @@ def test_main_window_plugin_card_failure_keeps_placeholder_player_open_and_logs_
             if message:
                 self.logs.append(message)
 
-        def append_status_log(self, message: str) -> None:
+        def append_status_log(
+            self,
+            message: str,
+            *,
+            subject_vod_id: str = "",
+            subject_vod_name: str = "",
+        ) -> None:
             self.logs.append(message)
 
         def show(self) -> None:
@@ -4064,6 +4082,236 @@ def test_main_window_opens_remote_history_detail_asynchronously(qtbot, monkeypat
 
     assert opened[0].vod.vod_name == "History Movie"
     assert opened[0].source_vod_id == "history-vod-1"
+
+
+def _history_record(**overrides) -> HistoryRecord:
+    fields = dict(
+        id=9,
+        key="history-vod-1",
+        vod_name="History Movie",
+        vod_pic="",
+        vod_remarks="Ep",
+        episode=0,
+        episode_url="",
+        position=0,
+        opening=0,
+        ending=0,
+        speed=1.0,
+        create_time=1,
+        source_kind="remote",
+    )
+    fields.update(overrides)
+    return HistoryRecord(**fields)
+
+
+class _HistoryPlayerWindow:
+    """播放窗口替身: 占位会话与真实会话都经 open_session 进来, 逐个记下。"""
+
+    def __init__(self, controller, config, save_config, **kwargs) -> None:
+        self.session = None
+        self.opened: list[object] = []
+        self.logs: list[tuple[str, str, str]] = []
+
+    def open_session(self, session, start_paused: bool = False) -> None:
+        self.session = session
+        self.opened.append(session)
+        if session.initial_log_message:
+            self.logs.append((session.initial_log_message, "", ""))
+
+    def append_status_log(
+        self,
+        message: str,
+        *,
+        subject_vod_id: str = "",
+        subject_vod_name: str = "",
+    ) -> None:
+        self.logs.append((message, subject_vod_id, subject_vod_name))
+
+    def show(self) -> None:
+        return None
+
+    def raise_(self) -> None:
+        return None
+
+    def activateWindow(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.session = None
+
+
+def _history_window(qtbot, monkeypatch, browse_controller) -> MainWindow:
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _HistoryPlayerWindow)
+    window = MainWindow(
+        douban_controller=FakeDoubanController(),
+        telegram_controller=FakeTelegramController(),
+        live_controller=FakeLiveController(),
+        emby_controller=FakeEmbyController(),
+        jellyfin_controller=FakeJellyfinController(),
+        browse_controller=browse_controller,
+        history_controller=FakeHistoryController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+    )
+    qtbot.addWidget(window)
+    window.show()
+    return window
+
+
+def test_main_window_history_detail_opens_placeholder_player_immediately_and_hydrates_later(qtbot, monkeypatch) -> None:
+    browse_controller = AsyncHistoryBrowseController()
+    window = _history_window(qtbot, monkeypatch, browse_controller)
+
+    window.open_history_detail(_history_record())
+    # 详情还没回来, 播放窗口已经顶着这条记录的标题开了(同收藏卡片)
+    player = window.player_window
+    assert player is not None and len(player.opened) == 1
+    assert player.opened[0].is_placeholder is True
+    assert player.opened[0].vod.vod_id == "history-vod-1"
+    assert player.opened[0].vod.vod_name == "History Movie"
+    assert player.logs == [("正在加载详情...", "", "")]
+
+    _wait_for_history_detail_call(qtbot, browse_controller, "history-vod-1")
+    browse_controller.finish_detail("history-vod-1")
+
+    qtbot.waitUntil(lambda: len(player.opened) == 2, timeout=1000)
+    assert player.opened[1].is_placeholder is False
+
+
+def test_main_window_history_detail_failure_discards_placeholder_and_shows_error(qtbot, monkeypatch) -> None:
+    browse_controller = AsyncHistoryBrowseController()
+    window = _history_window(qtbot, monkeypatch, browse_controller)
+    errors: list[str] = []
+    monkeypatch.setattr(window, "show_error", lambda message: errors.append(message))
+
+    window.open_history_detail(_history_record())
+    player = window.player_window
+    _wait_for_history_detail_call(qtbot, browse_controller, "history-vod-1")
+    browse_controller.finish_detail("history-vod-1", exc=RuntimeError("detail boom"))
+
+    # 占位只为顶住"加载中": 真请求失败就撤掉它回到主窗口弹错, 不能留着一值转圈
+    qtbot.waitUntil(lambda: errors == ["detail boom"], timeout=1000)
+    assert window.player_window is None
+    assert window.isHidden() is False
+    # 日志按正在打开的那条记录标注
+    assert ("详情加载失败: detail boom", "history-vod-1", "History Movie") in player.logs
+
+
+def test_main_window_history_detail_placeholder_abandoned_ignores_late_request(qtbot, monkeypatch) -> None:
+    browse_controller = AsyncHistoryBrowseController()
+    window = _history_window(qtbot, monkeypatch, browse_controller)
+    errors: list[str] = []
+    monkeypatch.setattr(window, "show_error", lambda message: errors.append(message))
+
+    window.open_history_detail(_history_record())
+    late_request_id = window._open_request_id
+    _wait_for_history_detail_call(qtbot, browse_controller, "history-vod-1")
+    # 用户等不及, 在占位窗口里按了返回
+    window._show_main_again()
+    assert window.player_window is None
+
+    # 迟到的结果(按作废前的请求号送达)不许再把播放窗口弹出来把用户拉离主窗口
+    window._open_request_signals.succeeded.emit(late_request_id, _make_history_request("history-vod-1"))
+    window._open_request_signals.failed.emit(late_request_id, "late boom")
+    browse_controller.finish_detail("history-vod-1")
+    qtbot.wait(50)
+
+    assert window.player_window is None
+    assert window.isHidden() is False
+    assert errors == []
+
+
+def test_main_window_spider_plugin_history_detail_placeholder_carries_plugin_source(qtbot, monkeypatch) -> None:
+    controller = AsyncPluginController(_make_telegram_request)
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _HistoryPlayerWindow)
+    window = MainWindow(
+        douban_controller=FakeDoubanController(),
+        telegram_controller=FakeTelegramController(),
+        live_controller=FakeLiveController(),
+        emby_controller=FakeEmbyController(),
+        jellyfin_controller=FakeJellyfinController(),
+        browse_controller=FakeBrowseController(),
+        history_controller=FakeHistoryController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        spider_plugins=[{"id": "plugin-1", "title": "插件一", "controller": controller, "search_enabled": False}],
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    window.open_history_detail(
+        _history_record(key="series-1@1004", vod_name="豪情在天", source_kind="spider_plugin", source_key="plugin-1", episode=4)
+    )
+    placeholder = window.player_window.opened[0]
+    assert placeholder.is_placeholder is True
+    assert placeholder.source_kind == "plugin"
+    assert placeholder.source_key == "plugin-1"
+
+    _wait_for_request_call(qtbot, controller, "series-1@1004")
+    controller.finish_request("series-1@1004", request=_make_telegram_request("series-1@1004", vod_name="豪情在天"))
+
+    qtbot.waitUntil(lambda: len(window.player_window.opened) == 2, timeout=1000)
+    real = window.player_window.opened[1]
+    assert real.is_placeholder is False
+    assert real.source_kind == "plugin"
+    assert real.source_key == "plugin-1"
+    assert real.start_index == 4
+
+
+def test_main_window_history_detail_without_plugin_does_not_open_placeholder(qtbot, monkeypatch) -> None:
+    browse_controller = AsyncHistoryBrowseController()
+    window = _history_window(qtbot, monkeypatch, browse_controller)
+    errors: list[str] = []
+    monkeypatch.setattr(window, "show_error", lambda message: errors.append(message))
+
+    # 打开必败的情况先查再开占位, 免得占位窗口开了又得撤
+    window.open_history_detail(_history_record(source_kind="spider_plugin", source_key="missing-plugin"))
+
+    assert len(errors) == 1
+    assert errors[0].startswith("没有可播放的项目")
+    assert window.player_window is None
+
+
+def test_player_window_status_log_about_another_item_does_not_inherit_current_session(qtbot) -> None:
+    class RecordingLogService:
+        def __init__(self) -> None:
+            self.events: list[object] = []
+
+        def write_event(self, event) -> None:
+            self.events.append(event)
+
+    service = RecordingLogService()
+    window = PlayerWindow(FakePlayerController(), config=AppConfig(), app_log_service=service)
+    qtbot.addWidget(window)
+    window.session = PlayerSession(
+        vod=VodItem(vod_id="song-1", vod_name="你"),
+        playlist=[PlayItem(title="雨过后的风景", url="https://media.example/song.flac")],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        opening_seconds=0,
+        ending_seconds=0,
+    )
+    window.current_index = 0
+
+    window.append_status_log("详情加载失败: 没有可播放的项目: series-1@1004")
+    window.append_status_log(
+        "详情加载失败: 没有可播放的项目: series-1@1004",
+        subject_vod_id="series-1@1004",
+        subject_vod_name="豪情在天",
+    )
+
+    own, other = service.events
+    assert own.vod_id == "song-1"
+    assert own.vod_name == "你"
+    assert own.episode_title == "雨过后的风景"
+    # 说的是正在打开的另一个项目: 不能挂当前会话, 否则日志里看着像在播的这条出了错
+    assert other.vod_id == "series-1@1004"
+    assert other.vod_name == "豪情在天"
+    assert other.episode_title == ""
+    assert other.session_id == ""
+    assert other.url_summary == ""
+    assert other.playlist_index == -1
 
 
 def test_main_window_opens_telegram_history_detail_asynchronously(qtbot, monkeypatch) -> None:
@@ -4262,6 +4510,8 @@ def test_main_window_opens_direct_parse_history_detail_asynchronously(qtbot, mon
     )
     qtbot.addWidget(window)
     window.show()
+    # 播放记录先开占位窗口: 这里只关心真请求, 播放窗口用替身
+    monkeypatch.setattr(main_window_module, "PlayerWindow", _HistoryPlayerWindow)
 
     opened: list[OpenPlayerRequest] = []
     monkeypatch.setattr(window, "open_player", lambda request, restore_paused_state=False: opened.append(request))
