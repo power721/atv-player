@@ -121,6 +121,7 @@ _RESUME_STATE_COLUMNS = frozenset(
     {
         "main_window_geometry",
         "player_window_geometry",
+        "mini_player_geometry",
         "player_main_splitter_state",
         "browse_content_splitter_state",
     }

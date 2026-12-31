@@ -126,6 +126,7 @@ class AppConfig:
     preferred_danmaku_outline_strength: str = "strong"
     main_window_geometry: bytes | None = None
     player_window_geometry: bytes | None = None
+    mini_player_geometry: bytes | None = None
     player_main_splitter_state: bytes | None = None
     browse_content_splitter_state: bytes | None = None
     last_selected_tab: str = "douban"

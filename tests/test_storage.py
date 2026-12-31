@@ -137,7 +137,7 @@ def test_settings_repository_normalizes_manga_reader_appearance(tmp_path: Path) 
     config = repo.load_config()
     config.manga_background = "neon"
     config.manga_brightness = 55  # 只认右键菜单里那几档
-    config.manga_auto_scroll_speed = "turbo"
+    config.manga_auto_scroll_speed = "warp"  # "turbo" 已是合法档位(5f299a97 提速), 用真非法值
     repo.save_config(config)
 
     loaded = repo.load_config()

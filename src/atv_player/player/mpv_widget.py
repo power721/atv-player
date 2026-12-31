@@ -398,6 +398,9 @@ class Chapter:
 class MpvWidget(QWidget):
     double_clicked = Signal()
     left_clicked = Signal()
+    # 左键按下/抬起: wid 嵌入时 Qt 收不到鼠标事件, 经 mpv 按键绑定转发(小窗拖动用)。
+    left_pressed = Signal()
+    left_released = Signal()
     playback_finished = Signal()
     playback_failed = Signal(str)
     file_loaded = Signal()
@@ -1019,8 +1022,14 @@ class MpvWidget(QWidget):
         def handle_right_click(*_args) -> None:
             self.context_menu_requested.emit()
 
-        def handle_left_click(*_args) -> None:
+        def handle_left_click(*args) -> None:
             # wid 嵌入时 mpv 子窗口直接拦截鼠标,Qt 收不到事件,左键语义经信号转发。
+            # python-mpv 回调首参是按键状态: "up"=抬起, 其余("down"/"repeat")按按下处理。
+            key_state = str(args[0]) if args else ""
+            if key_state.lower().startswith("up"):
+                self.left_released.emit()
+            else:
+                self.left_pressed.emit()
             self.left_clicked.emit()
             self.context_menu_dismiss_requested.emit()
 

@@ -4019,3 +4019,53 @@ def test_mpv_widget_audio_starvation_watchdog_disables_without_audio_pts_support
     for _ in range(6):
         _tick_starvation(widget, player, {"now": time.monotonic()})
     assert starved == []
+
+
+def test_mpv_widget_left_button_binding_forwards_press_and_release(qtbot, monkeypatch) -> None:
+    # wid 嵌入时视频区的鼠标事件被 mpv 子窗口吃掉, 按下/抬起只能经按键绑定转发;
+    # python-mpv 回调首参是按键状态("down"/"up"/"repeat")
+    class FakePlayer:
+        def __init__(self) -> None:
+            self._right_click_handler = None
+            self._left_click_handler = None
+
+        def event_callback(self, *_event_types):
+            def register(callback):
+                return callback
+
+            return register
+
+        def observe_property(self, _name: str, _handler) -> None:
+            return None
+
+        def register_key_binding(self, keydef: str, callback, mode: str = "force") -> None:
+            assert mode == "force"
+            if keydef == "MBTN_RIGHT":
+                self._right_click_handler = callback
+                return
+            if keydef == "MBTN_LEFT":
+                self._left_click_handler = callback
+                return
+            raise AssertionError(keydef)
+
+        def play(self, _url: str) -> None:
+            return None
+
+    widget = MpvWidget()
+    qtbot.addWidget(widget)
+    player = FakePlayer()
+    monkeypatch.setattr(widget, "_create_player", lambda: player)
+    pressed = {"count": 0}
+    released = {"count": 0}
+    widget.left_pressed.connect(lambda: pressed.__setitem__("count", pressed["count"] + 1))
+    widget.left_released.connect(lambda: released.__setitem__("count", released["count"] + 1))
+
+    widget.load("http://m/1.m3u8")
+
+    player._left_click_handler("down", "MBTN_LEFT", None, None, None)
+    assert (pressed["count"], released["count"]) == (1, 0)
+    player._left_click_handler("up", "MBTN_LEFT", None, None, None)
+    assert (pressed["count"], released["count"]) == (1, 1)
+    # 不带状态的旧式调用按按下处理, 抬起只能来自明确的 "up"
+    player._left_click_handler()
+    assert (pressed["count"], released["count"]) == (2, 1)

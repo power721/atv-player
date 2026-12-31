@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 import httpx
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, QRect, QSize, QTimer, Qt, QUrl, QUrlQuery, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, QTimer, Qt, QUrl, QUrlQuery, Signal
 from PySide6.QtGui import (
     QActionGroup,
     QBrush,
@@ -32,6 +32,7 @@ from PySide6.QtGui import (
     QCursor,
     QDesktopServices,
     QFontMetrics,
+    QGuiApplication,
     QIcon,
     QImage,
     QKeyEvent,
@@ -212,8 +213,8 @@ from atv_player.ui.theme import (
     current_theme_manager,
 )
 from atv_player.ui.toggle_switch import ToggleSwitch
-from atv_player.ui.window_chrome import ThemedDialogBase, ThemedWidgetWindowBase
-from atv_player.ui.x11_window import set_x11_window_above
+from atv_player.ui.window_chrome import ThemedDialogBase, ThemedWidgetWindowBase, _ResizeRegion
+from atv_player.ui.x11_window import query_x11_button1_pressed, set_x11_window_above
 from atv_player.yt_dlp_service import looks_like_youtube_video_id
 
 _DANMAKU_SEARCH_PROVIDER_OPTIONS: list[tuple[str, str]] = [
@@ -1082,6 +1083,19 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         ("gamma", "伽马"),
     )
     _CURSOR_HIDE_DELAY_MS = 2000
+    # 小窗(mini player)模式的默认尺寸与最小尺寸;普通模式的 800x600 最小值
+    # 在进入小窗时临时替换、退出时还原,两者互不污染。
+    _MINI_PLAYER_DEFAULT_SIZE = QSize(480, 270)
+    _MINI_PLAYER_MINIMUM_SIZE = QSize(360, 202)
+    # 存下来的小窗几何超过所在屏幕可用区的这个比例即无效(多半是异常路径存下的最大化窗口)
+    _MINI_PLAYER_MAX_SCREEN_FRACTION = 0.6
+    _MINI_DRAG_TICK_MS = 16
+    # 进入/退出小窗后的几何收敛守卫: 逐次核对的间隔(毫秒), 连续两次核对通过才收手。
+    # 为什么不能发完几何就信: 标题栏"最大化"在 xcb 上是伪最大化(几何≈整屏), Muffin
+    # 对它的全屏判定晚到(实测 30~80ms 且不定), 会把客户端刚发的几何变更整个作废
+    # (最大化后 0~600ms 内进小窗, 窗口停在最大化尺寸永不缩小)。WM 内部时序无法
+    # 建模, 只能按结果收敛: 不对就(先退全屏/最大化再)重发, 间隔用完(约 4.5 秒)即放弃。
+    _GEOMETRY_GUARD_DELAYS_MS = (150, 300, 450, 600, 800, 1000, 1200)
     _MANUAL_SUBTITLE_SWITCH_REFRESH_WINDOW_SECONDS = 1.0
     _VIDEO_CONTEXT_MENU_DUPLICATE_WINDOW_MS = 250
     _VIDEO_CONTEXT_MENU_DUPLICATE_DISTANCE = 8
@@ -1236,6 +1250,19 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._restore_pseudo_maximized_on_show = False
         self._restored_pseudo_normal_geometry: QRect | None = None
         self._always_on_top_reapply_pending = False
+        # 小窗(mini player)模式状态: 见 enter_mini_player / exit_mini_player
+        self._is_mini_player = False
+        self._mini_danmaku_suppressed = False
+        self._mini_restore_on_top_enabled = False
+        self._mini_player_saved_minimum_size = QSize(800, 600)
+        self._mini_player_normal_geometry: QRect | None = None
+        self._mini_geometry_settle_attempts = 0
+        self._mini_drag_offset: QPoint | None = None
+        self._mini_drag_source: str | None = None
+        self._geometry_guard_target: QRect | None = None
+        self._geometry_guard_kind: str = ""
+        self._geometry_guard_attempt = 0
+        self._geometry_guard_confirmed = 0
         self._video_pointer_inside = False
         self._app_event_filter_installed = False
         self._last_cursor_pos = None
@@ -1525,6 +1552,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.video_widget.context_menu_requested.connect(self._show_video_context_menu_at_cursor)
         self.video_widget.context_menu_dismiss_requested.connect(self._dismiss_video_context_menu_at_cursor)
         self.video_widget.left_clicked.connect(self._release_focus_for_video_press)
+        self.video_widget.left_pressed.connect(self._handle_video_left_pressed)
+        self.video_widget.left_released.connect(self._end_mini_window_drag)
         self.video_widget.playback_failed.connect(self._handle_playback_failed)
         self.video_widget.external_audio_attach_failed.connect(self._handle_external_audio_attach_failed)
         self.video_widget.external_audio_starved.connect(self._handle_external_audio_starved)
@@ -1597,6 +1626,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mute_button = self._create_icon_button("volume-on.svg", "静音", "M", role="secondary")
         self.wide_button = self._create_icon_button("grid.svg", "宽屏", "W", role="secondary")
         self.fullscreen_button = self._create_icon_button("maximize.svg", "全屏", "Enter", role="secondary")
+        self.mini_player_button = self._create_icon_button("mini-player.svg", "小窗", role="secondary")
         self.wide_button.setCheckable(True)
         if self.config is not None:
             self.wide_button.setChecked(bool(self.config.player_wide_mode))
@@ -1864,6 +1894,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._cursor_hide_timer = QTimer(self)
         self._cursor_hide_timer.setInterval(100)
         self._cursor_hide_timer.timeout.connect(self._poll_cursor_idle_state)
+        # 小窗拖动: 轮询全局指针位置驱动窗口跟随(视频区的移动事件到不了 Qt)
+        self._mini_drag_timer = QTimer(self)
+        self._mini_drag_timer.setInterval(self._MINI_DRAG_TICK_MS)
+        self._mini_drag_timer.timeout.connect(self._mini_drag_tick)
         # 直播节目单的定时重查: 每次查完排到下一个整分, 节目换的时候面板跟着换
         self._live_epg_refresh_timer = QTimer(self)
         self._live_epg_refresh_timer.setSingleShot(True)
@@ -1913,6 +1947,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         control_group_layout.addWidget(self.refresh_button)
         control_group_layout.addWidget(self.wide_button)
         control_group_layout.addWidget(self.fullscreen_button)
+        control_group_layout.addWidget(self.mini_player_button)
         control_group_layout.addWidget(self.danmaku_source_button)
         control_group_layout.addWidget(self.danmaku_settings_button)
         control_group_layout.addWidget(self.metadata_scrape_button)
@@ -2061,6 +2096,57 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         danmaku_input_layout.addWidget(self.danmaku_input_send_button)
         danmaku_input_layout.addWidget(self.danmaku_input_status_label)
         self.danmaku_input_bar.hide()
+        # 小窗(mini player)悬浮控制栏: 进入小窗后随鼠标活动浮现,静止或移出隐藏;
+        # 空白区域按住可拖动小窗。挂法同 skip banner(独立浮层,不占布局),
+        # 普通模式恒隐藏,不参与任何布局计算。
+        self.mini_control_bar = QWidget(self.video_stack)
+        self.mini_control_bar.setObjectName("miniPlayerControlBar")
+        # 栏的空白处(与时间/频道文字)是拖动把手; 子按钮各有自己的指针形状
+        self.mini_control_bar.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.mini_control_bar.setAttribute(
+            Qt.WidgetAttribute.WA_StyledBackground, True
+        )
+        mini_bar_layout = QHBoxLayout(self.mini_control_bar)
+        mini_bar_layout.setContentsMargins(10, 5, 10, 5)
+        mini_bar_layout.setSpacing(6)
+        self.mini_play_button = QPushButton("")
+        self.mini_play_button.setToolTip("播放/暂停")
+        self.mini_prev_button = QPushButton("")
+        self.mini_prev_button.setToolTip("上一集")
+        self.mini_prev_button.setIcon(load_icon(self._icons_dir / "previous.svg"))
+        self.mini_next_button = QPushButton("")
+        self.mini_next_button.setToolTip("下一集")
+        self.mini_next_button.setIcon(load_icon(self._icons_dir / "next.svg"))
+        for mini_bar_button in (
+            self.mini_play_button,
+            self.mini_prev_button,
+            self.mini_next_button,
+        ):
+            mini_bar_button.setIconSize(QSize(16, 16))
+            mini_bar_button.setFixedSize(28, 28)
+            mini_bar_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mini_progress = ClickableSlider(Qt.Orientation.Horizontal)
+        self.mini_progress.setFixedHeight(14)
+        self.mini_progress.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mini_time_label = QLabel("00:00 / 00:00")
+        self.mini_channel_label = QLabel("")
+        self.mini_restore_button = QPushButton("恢复")
+        self.mini_restore_button.setToolTip("恢复普通播放窗口")
+        self.mini_close_button = QPushButton("✕")
+        self.mini_close_button.setToolTip("关闭播放器,返回主窗口")
+        for mini_bar_button in (self.mini_restore_button, self.mini_close_button):
+            mini_bar_button.setFixedHeight(28)
+            mini_bar_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        mini_bar_layout.addWidget(self.mini_play_button)
+        mini_bar_layout.addWidget(self.mini_prev_button)
+        mini_bar_layout.addWidget(self.mini_next_button)
+        mini_bar_layout.addWidget(self.mini_progress, 1)
+        mini_bar_layout.addWidget(self.mini_time_label)
+        # 直播会话没有上一集/下一集/进度的概念, 频道名替换进度行
+        mini_bar_layout.addWidget(self.mini_channel_label, 1)
+        mini_bar_layout.addWidget(self.mini_restore_button)
+        mini_bar_layout.addWidget(self.mini_close_button)
+        self.mini_control_bar.hide()
         # 刚发出的弹幕乐观回显:osd-overlay 逐帧推进(与直播弹幕同通道、独立 id)
         self._self_danmaku_preview: dict[str, object] | None = None
         self._self_danmaku_preview_timer = QTimer(self)
@@ -2156,7 +2242,16 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.danmaku_source_button.clicked.connect(self._open_danmaku_source_dialog)
         self.danmaku_settings_button.clicked.connect(self._open_danmaku_settings_dialog)
         self.metadata_scrape_button.clicked.connect(self._open_metadata_scrape_dialog)
-        self.video_widget.double_clicked.connect(self.toggle_fullscreen)
+        self.mini_player_button.clicked.connect(self.toggle_mini_player)
+        self.mini_play_button.clicked.connect(self.toggle_playback)
+        self.mini_prev_button.clicked.connect(self.play_previous)
+        self.mini_next_button.clicked.connect(self.play_next)
+        self.mini_progress.sliderPressed.connect(self._handle_mini_slider_pressed)
+        self.mini_progress.sliderReleased.connect(self._seek_from_mini_slider)
+        self.mini_progress.clicked_value.connect(self._seek_to_position)
+        self.mini_restore_button.clicked.connect(self.exit_mini_player)
+        self.mini_close_button.clicked.connect(self._return_to_main)
+        self.video_widget.double_clicked.connect(self._handle_video_double_click)
         self.video_widget.playback_finished.connect(self._handle_playback_finished)
         self.video_widget.subtitle_tracks_changed.connect(self._refresh_subtitle_state)
         self.video_widget.audio_tracks_changed.connect(self._refresh_audio_state)
@@ -2353,6 +2448,38 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             """
         self.skip_banner.setStyleSheet(overlay_banner_qss)
         self.interactive_notice.setStyleSheet(overlay_banner_qss)
+        # 小窗悬浮控制栏: 面板同跳过横幅, 按钮用播放器控制按钮样式
+        # (图标按钮不加内边距, 文字按钮补水平内边距, 同 banner_button_qss 的后置规则)。
+        self.mini_control_bar.setStyleSheet(
+            f"""
+            QWidget#miniPlayerControlBar {{
+                background-color: {player_tokens.player_overlay_bg};
+                border: 1px solid {player_tokens.player_button_border};
+                border-radius: 18px;
+            }}
+            QWidget#miniPlayerControlBar QLabel {{
+                background-color: transparent;
+                color: {player_tokens.player_text_on_dark};
+                font-size: 12px;
+            }}
+            """
+        )
+        mini_bar_icon_button_qss = build_player_control_button_qss(
+            player_tokens,
+            border_radius=14,
+        )
+        mini_bar_text_button_qss = (
+            mini_bar_icon_button_qss
+            + "\nQPushButton { padding-left: 8px; padding-right: 8px; }"
+        )
+        for mini_bar_button in (
+            self.mini_play_button,
+            self.mini_prev_button,
+            self.mini_next_button,
+        ):
+            mini_bar_button.setStyleSheet(mini_bar_icon_button_qss)
+        for mini_bar_button in (self.mini_restore_button, self.mini_close_button):
+            mini_bar_button.setStyleSheet(mini_bar_text_button_qss)
         skip_banner_button_qss = build_player_control_button_qss(
             player_tokens,
             border_radius=12,
@@ -2499,6 +2626,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.mute_button,
             self.wide_button,
             self.fullscreen_button,
+            self.mini_player_button,
             self.toggle_playlist_button,
             self.toggle_poster_button,
             self.toggle_details_button,
@@ -2667,6 +2795,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if (
             not self._uses_xcb_pseudo_maximize()
             or self._pseudo_maximized
+            # 小窗内绝不能伪最大化: 退最大化在 X11 上异步, 置顶重挂路径
+            # 撞上这一瞬会把小窗顶回全屏矩形
+            or self._is_mini_player
             or not self.isVisible()
             or not self.isMaximized()
             or self.isMinimized()
@@ -2723,6 +2854,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         handle.setFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
 
     def _should_apply_always_on_top(self) -> bool:
+        # 小窗是窗口形态而不是播放状态: 暂停也保持置顶
+        if self._is_mini_player:
+            return True
         return self._always_on_top_enabled and self.is_playing
 
     def _sync_native_always_on_top(self, *, failure_message: str) -> bool:
@@ -2869,7 +3003,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _update_play_button_icon(self) -> None:
         icon_name = "pause.svg" if self.is_playing else "play.svg"
-        self.play_button.setIcon(load_icon(self._icons_dir / icon_name))
+        icon = load_icon(self._icons_dir / icon_name)
+        self.play_button.setIcon(icon)
+        self.mini_play_button.setIcon(icon)
 
     def _resolve_pending_pause(
         self, pending_pause: bool, intent_generation: int
@@ -2985,6 +3121,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return " - ".join(parts)
 
     def _refresh_window_title(self) -> None:
+        if self._is_mini_player:
+            # 小窗内换集/换台(如直播 PageUp/Down 换台)也要刷新悬浮栏内容
+            self._sync_mini_control_bar_content()
         if not self.is_playing:
             self.setWindowTitle(self._default_window_title())
             return
@@ -3937,6 +4076,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 widget.deleteLater()
 
     def _show_related_overlay(self) -> None:
+        if self._is_mini_player:
+            # 播完的相关推荐铺不满小窗, 也不该打断小窗挂看; 退出小窗后照旧
+            return
         self._clear_related_overlay_cards()
         vod = self._current_metadata_vod()
         if vod is None:
@@ -5100,6 +5242,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         )
 
     def _set_video_cursor_hidden(self, hidden: bool) -> None:
+        if hidden and self._is_mini_player:
+            # 光标静止隐藏时悬浮控制栏一并隐藏, 与光标同一节律
+            self._hide_mini_control_bar()
         cursor_shape = Qt.CursorShape.BlankCursor if hidden else Qt.CursorShape.ArrowCursor
         for widget in self._video_surface_widgets():
             widget.setCursor(cursor_shape)
@@ -5128,6 +5273,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._last_cursor_pos = QCursor.pos()
         self._last_cursor_activity_ms = now_ms
         self._set_video_cursor_hidden(False)
+        if self._is_mini_player and self._video_pointer_inside:
+            # 小窗内任何鼠标活动都唤出悬浮控制栏(调用方已先刷新指针状态)
+            self._show_mini_control_bar()
         if self.is_playing:
             if hasattr(self.video, "set_cursor_autohide"):
                 self.video.set_cursor_autohide(self._CURSOR_HIDE_DELAY_MS)
@@ -5137,6 +5285,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._restore_video_cursor()
 
     def _handle_video_leave(self) -> None:
+        if self._is_mini_player:
+            self._hide_mini_control_bar()
         self._video_pointer_inside = False
         if self.is_playing:
             self._restore_video_cursor(stop_timer=False, disable_native_autohide=False)
@@ -5152,7 +5302,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _refresh_video_pointer_inside_state(self) -> None:
         global_pos = QCursor.pos()
         local_pos = self.video_widget.mapFromGlobal(global_pos)
+        was_inside = self._video_pointer_inside
         self._video_pointer_inside = self.video_widget.rect().contains(local_pos)
+        if was_inside and not self._video_pointer_inside and self._is_mini_player:
+            # 指针已离开小窗: 收起悬浮控制栏
+            self._hide_mini_control_bar()
 
     def _poll_cursor_idle_state(self, now_ms: int | None = None) -> None:
         now_ms = self._cursor_now_ms() if now_ms is None else now_ms
@@ -5273,6 +5427,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 item.danmaku_tmdb_season_key = key_by_title[base_title]
 
     def open_session(self, session, start_paused: bool = False) -> None:
+        if self._is_mini_player:
+            # 新会话从普通模式开始(正常流程 _return_to_main 已退出小窗, 这里兜底);
+            # 新会话的起播流程按偏好自己配弹幕
+            self.exit_mini_player(restore_danmaku=False)
         self._pending_file_loaded_danmaku_item = None
         self._reset_auto_switched_failure_sources()
         self._ytdlp_full_resolve_recovery_item = None
@@ -9095,7 +9253,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return value if value in {"off", "soft", "strong"} else "strong"
 
     def _preferred_danmaku_combo_index(self) -> int:
-        if not self._preferred_danmaku_enabled():
+        # 小窗里自动关弹幕: 自动配置路径(起播/换集/在途任务完成)在这里读到"关"
+        if self._mini_player_suppresses_danmaku() or not self._preferred_danmaku_enabled():
             return 1
         line_count = self._preferred_danmaku_line_count()
         return 0 if line_count == 1 else line_count + 1
@@ -9110,7 +9269,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._reset_danmaku_combo(
                 enabled=True,
                 live=True,
-                current_index=0 if self._live_danmaku_enabled() else 1,
+                current_index=0 if (
+                    self._live_danmaku_enabled() and not self._mini_player_suppresses_danmaku()
+                ) else 1,
             )
             return
         self._reset_danmaku_combo(enabled=self.danmaku_combo.isEnabled(), current_index=self._preferred_danmaku_combo_index())
@@ -9161,6 +9322,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if not enabled:
             self._clear_active_danmaku()
             return
+        self._mini_danmaku_suppressed = False
         try:
             self._enable_danmaku(normalized)
         except Exception as exc:
@@ -10752,6 +10914,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._clear_active_danmaku()
             return
         line_count = self._danmaku_line_count_from_combo_index(index)
+        self._mini_danmaku_suppressed = False
         try:
             self._enable_danmaku(line_count)
         except Exception as exc:
@@ -12867,6 +13030,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 直播会话收起了弹幕源按钮, 快捷键 D 也不开(其余被收起的控件同理, 见 _live_session_hidden_controls)
         if self._is_live_session():
             return
+        if self._is_mini_player:
+            # 小窗里自动关弹幕(见 _suppress_danmaku_for_mini_player)。换弹幕源是多步对话框,
+            # 小窗放不下也没意义, 要换先恢复普通窗口; 想当场看弹幕用右键菜单选行数即可。
+            self._append_log("小窗模式已关闭弹幕, 换弹幕源请先恢复普通窗口")
+            return
         current_item = self._current_play_item()
         if current_item is None:
             return
@@ -14088,7 +14256,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             (QKeySequence(Qt.Key.Key_Space), self.toggle_playback),
             (QKeySequence(Qt.Key.Key_Return), self.toggle_fullscreen),
             (QKeySequence(Qt.Key.Key_Enter), self.toggle_fullscreen),
-            (QKeySequence("W"), self.wide_button.click),
+            (QKeySequence("W"), self._toggle_wide_mode_shortcut),
             (QKeySequence("D"), self._open_danmaku_source_dialog),
             (QKeySequence("B"), self._toggle_danmaku_input),
             (QKeySequence("S"), self._open_metadata_scrape_dialog),
@@ -14213,6 +14381,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _show_skip_banner(self) -> None:
         self._skip_banner_last_tick = time.monotonic()
+        if self._is_mini_player:
+            # 小窗放不下横幅: 不显示, 但倒计时照走, 到点仍自动切集/返回原进度
+            if not self._skip_banner_timer.isActive():
+                self._skip_banner_timer.start()
+            return
         self._position_skip_banner()
         self.skip_banner.show()
         self.skip_banner.raise_()
@@ -14255,6 +14428,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         url = ""
         if item is not None:
             url = str(getattr(item, "interactive_video_url", "") or "").strip()
+        if self._is_mini_player:
+            # 小窗容不下提示条; 不计入"已提示"名单, 该条目下次触发时仍会提示
+            self._hide_interactive_video_notice()
+            return
         if not url:
             self._hide_interactive_video_notice()
             return
@@ -14327,6 +14504,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             shortcut.setEnabled(enabled)
 
     def _toggle_danmaku_input(self) -> None:
+        if self._is_mini_player:
+            # 小窗没有放输入条的地方; 退出小窗后 B 键照常
+            return
         if not self.danmaku_input_bar.isHidden():
             self._close_danmaku_input()
             return
@@ -14516,7 +14696,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _sync_live_danmaku_for_current_item(self) -> bool:
         room = (
             self._live_danmaku_room_for_current_session()
-            if self._live_danmaku_enabled()
+            if self._live_danmaku_enabled() and not self._mini_player_suppresses_danmaku()
             else None
         )
         if room is None:
@@ -14574,6 +14754,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _apply_live_danmaku_enabled(self, enabled: bool) -> None:
         """右键菜单与控制栏下拉框共用的直播弹幕开关(持久化到本地配置)。"""
+        if enabled:
+            self._mini_danmaku_suppressed = False
         changed = getattr(self.config, "live_danmaku_enabled", True) != enabled
         if self.config is not None and changed:
             self.config.live_danmaku_enabled = enabled
@@ -14660,7 +14842,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._seek_to_position(int(restore_position))
 
     def _update_telemetry_badge(self) -> None:
-        if not self._telemetry_visible:
+        if not self._telemetry_visible or self._is_mini_player:
             return
         snapshot = self.video.telemetry_snapshot() if hasattr(self.video, "telemetry_snapshot") else {}
         text = _format_telemetry_text(snapshot if isinstance(snapshot, dict) else {})
@@ -14736,8 +14918,18 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.progress.set_buffer_value(buffer_end)
         self.current_time_label.setText(self._format_time(position))
         self.duration_label.setText(self._format_time(effective_duration))
+        if self._is_mini_player and not self.mini_progress.isHidden():
+            self.mini_progress.setMaximum(max(effective_duration, 0))
+            self.mini_progress.setValue(max(min(position, self.mini_progress.maximum()), 0))
+            self.mini_progress.set_buffer_value(buffer_end)
+            self.mini_time_label.setText(
+                f"{self._format_time(position)} / {self._format_time(effective_duration)}"
+            )
 
     def toggle_fullscreen(self) -> None:
+        if self._is_mini_player:
+            # 小窗内不允许切全屏; 双击/Esc/悬浮栏"恢复"按钮先退出小窗
+            return
         if self.isFullScreen():
             if self._was_maximized_before_fullscreen:
                 self.showMaximized()
@@ -14751,9 +14943,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._apply_visibility_state()
 
     def _apply_visibility_state(self) -> None:
-        is_fullscreen = self.isFullScreen()
-        self.set_title_bar_visible(not is_fullscreen)
-        sidebar_hidden = is_fullscreen or self.wide_button.isChecked()
+        # 小窗与全屏同为"纯视频"形态(侧栏/详情/日志/底部控制栏/标题栏全收),
+        # 区别只在窗口几何与置顶, 那归小窗状态机管, 这里只管可见性。
+        chrome_hidden = self.isFullScreen() or self._is_mini_player
+        self.set_title_bar_visible(not chrome_hidden)
+        sidebar_hidden = chrome_hidden or self.wide_button.isChecked()
         metadata_visible = self.toggle_details_button.isChecked()
         poster_visible = self.toggle_poster_button.isChecked()
         log_visible = self.toggle_log_button.isChecked()
@@ -14762,7 +14956,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         tree_mode = self._grouped_playlist_tree_enabled()
         self._update_log_section_host_layout()
         self.refresh_bottom_area_visibility()
-        self.sidebar_actions_widget.setHidden(is_fullscreen)
+        self.sidebar_actions_widget.setHidden(chrome_hidden)
         self.sidebar_container.setHidden(sidebar_hidden)
         if playlist_panel_visible:
             self.playlist_panel.setHidden(False)
@@ -14787,13 +14981,455 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.playlist_subgroup_combo.setHidden(True)
         self._render_playlist_sort_combo()
         self._render_playlist_title_tabs()
-        self.details.setHidden(is_fullscreen or not metadata_visible)
-        self.metadata_section.setHidden(is_fullscreen or not metadata_visible)
-        self._poster_row_widget.setHidden(is_fullscreen or not metadata_visible or not poster_visible)
-        self.log_section.setHidden(is_fullscreen or not log_visible)
+        self.details.setHidden(chrome_hidden or not metadata_visible)
+        self.metadata_section.setHidden(chrome_hidden or not metadata_visible)
+        self._poster_row_widget.setHidden(chrome_hidden or not metadata_visible or not poster_visible)
+        self.log_section.setHidden(chrome_hidden or not log_visible)
         self._refresh_metadata_original_toggle()
         self._refresh_width_adaptive_control_visibility()
         self._update_log_section_max_height()
+
+    # ── 小窗(mini player)模式 ─────────────────────────────────────────
+    #
+    # 设计文档: docs/superpowers/specs/2026-05-17-mini-player-design.md。
+    # 播放窗口出厂即无边框(window_chrome 的 frameless), 进入/退出小窗只改
+    # 几何与可见性, 不做任何会重建原生窗口层级的操作——那会顺带杀死渲染在
+    # 原生子窗口里的 libmpv(907fdf58 的教训); 置顶复用 _set_always_on_top
+    # 的既有非重建路径。
+
+    def _is_mini_player_mode(self) -> bool:
+        return self._is_mini_player
+
+    def toggle_mini_player(self) -> None:
+        if self._is_mini_player:
+            self.exit_mini_player()
+        else:
+            self.enter_mini_player()
+
+    def enter_mini_player(self) -> None:
+        """进入小窗: 窗口切为置顶的小尺寸纯视频形态, 播放不中断。"""
+        if self._is_mini_player or self.session is None:
+            return
+        self._disarm_geometry_guard()
+        self._end_mini_window_drag()
+        # 全屏先退出: 小窗只从普通态进, 退出也只回普通模式(设计: 不自动回全屏/最大化)。
+        if self.isFullScreen():
+            self.showNormal()
+        # 退出小窗要恢复的普通几何。真最大化时窗口此刻还是最大化尺寸,
+        # 不能直接取 geometry()(会拿到全屏矩形), Qt 同步持有最大化前的
+        # 普通矩形在 normalGeometry(); 伪最大化用进入伪最大化前的记录。
+        if self._pseudo_maximized:
+            normal_geometry = (
+                self._normal_geometry_before_pseudo_maximize
+                or QRect(self.normalGeometry())
+            )
+            self._pseudo_maximized = False
+            self._update_window_chrome_state()
+        elif self.isMaximized():
+            normal_geometry = QRect(self.normalGeometry())
+        else:
+            normal_geometry = QRect(self.geometry())
+        self._remember_sidebar_sizes()
+        self._mini_player_normal_geometry = QRect(normal_geometry)
+        self._is_mini_player = True
+        self._mini_geometry_settle_attempts = 0
+        # 小窗是窗口形态而非播放状态: 期间强制置顶(暂停也置顶),
+        # 记住用户的"播放时置顶"开关, 退出时还原。
+        self._mini_restore_on_top_enabled = self._is_always_on_top()
+        if not self._mini_restore_on_top_enabled:
+            self._set_always_on_top(True)
+        # 原本就开着"播放时置顶"的用户可能停在暂停态(置顶未真正应用),
+        # 小窗要求即刻置顶, 这里强制对账。
+        self._sync_native_always_on_top(failure_message="小窗置顶失败")
+        self._mini_player_saved_minimum_size = self.minimumSize()
+        self.setMinimumSize(self._MINI_PLAYER_MINIMUM_SIZE)
+        self.telemetry_label.hide()
+        self._suppress_danmaku_for_mini_player()
+        self._sync_mini_control_bar_content()
+        self._apply_visibility_state()
+        self._settle_mini_player_geometry()
+        self._show_mini_control_bar()
+        self._append_log("已进入小窗模式(双击或 Esc 恢复普通窗口)")
+
+    def _settle_mini_player_geometry(self) -> None:
+        """等窗口从最大化/全屏退回普通态, 再应用小窗几何。"""
+        if not self._is_mini_player:
+            return
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+            # 请求后再查一次: 同步生效的平台直接走; X11 上 WM 没落地(状态仍为真)
+            # 才轮询重试, 约 1 秒封顶。
+            if (
+                self.isMaximized() or self.isFullScreen()
+            ) and self._mini_geometry_settle_attempts < 20:
+                self._mini_geometry_settle_attempts += 1
+                QTimer.singleShot(50, self._settle_mini_player_geometry)
+                return
+        self._mini_geometry_settle_attempts = 0
+        target = self._restored_mini_player_geometry()
+        if target is None:
+            target = self._default_mini_player_geometry()
+            self.setGeometry(target)
+        self._arm_geometry_guard(target, kind="mini")
+        self._position_mini_control_bar()
+
+    def _restored_mini_player_geometry(self) -> QRect | None:
+        """从配置恢复上次的小窗几何并应用; 载荷无效时返回 None(调用方落默认位置)。
+
+        先解析校验再恢复: 库里可能存着被污染的几何(实测有库存着最大化窗口),
+        直接 restoreGeometry 会先把大窗口应用出来, 再收拾就多一轮闪动。"""
+        saved = (
+            self.config.mini_player_geometry
+            if self.config is not None
+            else None
+        )
+        if not saved:
+            return None
+        saved = bytes(saved)
+        decoded = self._decode_saved_window_geometry(saved)
+        if decoded is None:
+            return None
+        rect, maximized, fullscreen = decoded
+        if maximized or fullscreen or not self._mini_geometry_is_acceptable(rect):
+            self._append_log(
+                f"已丢弃无效的小窗位置记录({rect.width()}x{rect.height()}"
+                f"{', 最大化' if maximized else ''}{', 全屏' if fullscreen else ''})"
+            )
+            return None
+        if not self.restoreGeometry(to_qbytearray(saved)):
+            return None
+        rect = QRect(self.geometry())
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+            return None
+        if not self._mini_geometry_is_acceptable(rect):
+            return None
+        self._ensure_mini_window_on_screen()
+        return QRect(self.geometry())
+
+    @staticmethod
+    def _decode_saved_window_geometry(saved: bytes) -> tuple[QRect, bool, bool] | None:
+        """解析 QWidget.saveGeometry() 载荷: (窗口矩形, 是否最大化, 是否全屏); 不认识返回 None。
+
+        大端: 魔数 u32(0x1D9D0CB)、版本 u16×2、frameGeometry(QRect 序列化:
+        left/top/right/bottom 各 u32)、normalGeometry 同上、屏幕号 u32、
+        最大化 u8(Qt::WindowMaximized=0x2)、全屏 u8(Qt::WindowFullScreen=0x4)。"""
+        if len(saved) < 46 or not saved.startswith(b"\x01\xd9\xd0\xcb"):
+            return None
+        left, top, right, bottom = struct.unpack(">4I", saved[8:24])
+        if right < left or bottom < top:
+            return None
+        return (
+            QRect(left, top, right - left + 1, bottom - top + 1),
+            bool(saved[44] & 0x2),
+            bool(saved[45] & 0x4),
+        )
+
+    def _mini_geometry_is_acceptable(self, rect: QRect) -> bool:
+        """小窗几何的合理范围: 不小于小窗最小尺寸, 也不超过所在屏幕可用区的六成
+        (下限抬到默认尺寸的两倍, 小屏上默认位置本身必须合法)——超出多半是
+        异常路径存下的最大化/全屏窗口, 不能当小窗恢复, 也不能落库。"""
+        minimum = self._MINI_PLAYER_MINIMUM_SIZE
+        if rect.width() < minimum.width() or rect.height() < minimum.height():
+            return False
+        screen = QApplication.screenAt(rect.center()) or self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else rect
+        widest = max(
+            int(available.width() * self._MINI_PLAYER_MAX_SCREEN_FRACTION),
+            self._MINI_PLAYER_DEFAULT_SIZE.width() * 2,
+        )
+        tallest = max(
+            int(available.height() * self._MINI_PLAYER_MAX_SCREEN_FRACTION),
+            self._MINI_PLAYER_DEFAULT_SIZE.height() * 2,
+        )
+        return rect.width() <= widest and rect.height() <= tallest
+
+    def _mini_geometry_persistable(self) -> bool:
+        return (
+            not self.isMaximized()
+            and not self.isFullScreen()
+            and not self.isMinimized()
+            and self._mini_geometry_is_acceptable(self.geometry())
+        )
+
+    def _arm_geometry_guard(self, target: QRect, *, kind: str) -> None:
+        """进入/退出小窗后, 按结果收敛窗口几何(见 _GEOMETRY_GUARD_DELAYS_MS 注释)。"""
+        self._geometry_guard_target = QRect(target)
+        self._geometry_guard_kind = kind
+        self._geometry_guard_attempt = 0
+        self._geometry_guard_confirmed = 0
+        self._schedule_geometry_guard(self._GEOMETRY_GUARD_DELAYS_MS[0])
+
+    def _disarm_geometry_guard(self) -> None:
+        self._geometry_guard_target = None
+        self._geometry_guard_kind = ""
+
+    def _schedule_geometry_guard(self, delay_ms: int) -> None:
+        QTimer.singleShot(delay_ms, self._run_geometry_guard)
+
+    def _run_geometry_guard(self) -> None:
+        target = self._geometry_guard_target
+        if target is None:
+            return
+        kind = self._geometry_guard_kind
+        if (kind == "mini") != self._is_mini_player:
+            self._disarm_geometry_guard()
+            return
+        self._geometry_guard_attempt += 1
+        delays = self._GEOMETRY_GUARD_DELAYS_MS
+        if self._mini_drag_offset is not None or self._active_resize_region != _ResizeRegion.NONE:
+            # 用户正在拖动/缩放窗口: 不插手, 也算作未确认
+            self._geometry_guard_confirmed = 0
+        elif self.isFullScreen() or self.isMaximized():
+            if kind != "mini":
+                # 退出小窗后用户自己最大化/全屏了, 收手
+                self._disarm_geometry_guard()
+                return
+            # WM 晚到的全屏判定压过了小窗几何(标题栏"最大化"是伪最大化,
+            # Muffin 会异步把它判成全屏), 再退一次
+            self.showNormal()
+            self._geometry_guard_confirmed = 0
+        elif self.size() == target.size():
+            self._geometry_guard_confirmed += 1
+            if self._geometry_guard_confirmed >= 2:
+                self._disarm_geometry_guard()
+                return
+        else:
+            self._geometry_guard_confirmed = 0
+            self.setGeometry(target)
+        if self._geometry_guard_attempt < len(delays):
+            self._schedule_geometry_guard(delays[self._geometry_guard_attempt])
+        else:
+            self._disarm_geometry_guard()
+
+    def exit_mini_player(self, *, restore_danmaku: bool = True) -> None:
+        """退出小窗: 恢复进入前的普通播放器窗口形态。
+
+        restore_danmaku 关掉时用于"退出后马上停播/换会话"的路径(返回主窗口、开新会话):
+        那里随后的播放流程会按偏好自己配置弹幕, 不必先挂一遍再卸。
+        参数必须关键字传: 本方法直接连着按钮的 clicked(bool), 位置参数会被那个布尔吃掉。"""
+        if not self._is_mini_player:
+            return
+        self._end_mini_window_drag()
+        self._persist_geometry()  # 此刻仍是小窗: 落库小窗几何(内部校验, 异常几何不落)
+        self._disarm_geometry_guard()
+        self._is_mini_player = False
+        self._hide_mini_control_bar()
+        restore_on_top = self._mini_restore_on_top_enabled
+        if self._is_always_on_top() != restore_on_top:
+            self._set_always_on_top(restore_on_top)
+        # 小窗强制置顶可能与应用态有漂移(比如暂停时进入小窗), 退出时对账
+        self._sync_native_always_on_top(failure_message="播放时置顶同步失败")
+        self.setMinimumSize(self._mini_player_saved_minimum_size)
+        self._apply_visibility_state()
+        normal_geometry = self._mini_player_normal_geometry
+        self._mini_player_normal_geometry = None
+        if (
+            normal_geometry is not None
+            and normal_geometry.width() > 0
+            and normal_geometry.height() > 0
+        ):
+            target = QRect(normal_geometry)
+        else:
+            target = QRect(self.geometry().topLeft(), QSize(1280, 800))
+        self.setGeometry(target)
+        # WM 卡在最大化未落地/把几何变更作废时不落库, 免得把异常状态存进普通几何
+        if self.size() == target.size() and not self.isMaximized() and not self.isFullScreen():
+            self._persist_geometry()
+        self._arm_geometry_guard(target, kind="normal")
+        if self._mini_danmaku_suppressed and restore_danmaku:
+            self._restore_danmaku_after_mini_player()
+        else:
+            self._mini_danmaku_suppressed = False
+        self._append_log("已退出小窗模式")
+
+    def _default_mini_player_geometry(self) -> QRect:
+        # 默认落在当前屏幕可用区的右下角, 不与常见窗口布局抢中心
+        screen = self.screen() or QApplication.primaryScreen()
+        available = (
+            screen.availableGeometry()
+            if screen is not None
+            else QRect(80, 80, 1120, 620)
+        )
+        size = self._MINI_PLAYER_DEFAULT_SIZE
+        return QRect(
+            max(available.left(), available.right() - size.width() - 48 + 1),
+            max(available.top(), available.bottom() - size.height() - 48 + 1),
+            size.width(),
+            size.height(),
+        )
+
+    def _ensure_mini_window_on_screen(self) -> None:
+        # 恢复的几何可能落在已拔掉的显示器上: 小窗没有可抓的标题栏,
+        # 拉不回可见区, 中心点不在任何屏幕时退回默认位置
+        center = self.geometry().center()
+        for screen in QApplication.screens():
+            if screen.availableGeometry().contains(center):
+                return
+        self.setGeometry(self._default_mini_player_geometry())
+
+    # ---- 小窗关弹幕(用户定稿) ----
+    #
+    # 小窗画面只有几百像素宽, 弹幕会把画面盖满: 进入即关。只动"当前挂没挂",
+    # 不动用户的弹幕偏好; 自动加载路径(起播/换集/在途异步渲染/直播轮询)在小窗里
+    # 一律不挂, 退出时按偏好重新挂上。右键菜单里显式选行数、开直播弹幕视为明确
+    # 意图, 本次会议内不再自动关。
+
+    def _mini_player_suppresses_danmaku(self) -> bool:
+        return self._is_mini_player and self._mini_danmaku_suppressed
+
+    def _suppress_danmaku_for_mini_player(self) -> None:
+        self._mini_danmaku_suppressed = True
+        # _clear_active_danmaku 卸掉弹幕轨、还原字幕相关属性, 并作废在途的异步渲染;
+        # 弹幕解析本身照常在后台跑, 退出小窗时结果已在条目上, 直接能挂。
+        self._clear_active_danmaku()
+        self._stop_live_danmaku()
+        self._refresh_danmaku_combo_from_preferences()
+
+    def _restore_danmaku_after_mini_player(self) -> None:
+        self._mini_danmaku_suppressed = False
+        if self.session is None:
+            return
+        if self._danmaku_combo_live:
+            self._apply_live_danmaku_enabled(self._live_danmaku_enabled())
+            return
+        self._configure_danmaku_for_current_item()
+
+    # ---- 小窗拖动: 视频区(mpv 转发左键) / 悬浮栏空白区(Qt 事件) ----
+    #
+    # wid 嵌入时视频区的鼠标事件被 mpv 子窗口吃掉, Qt 收不到移动; 两条来源都只
+    # 提供"按下/抬起", 位移由定时器轮询 QCursor.pos()(向 X 服务器查全局指针,
+    # 不依赖事件送达)驱动, 窗口跟随光标。
+
+    def _begin_mini_window_drag(self, global_pos: QPoint, *, source: str) -> None:
+        if not self._is_mini_player:
+            return
+        if self._mini_drag_offset is None:
+            self._mini_drag_offset = global_pos - self.frameGeometry().topLeft()
+        self._mini_drag_source = source
+        if not self._mini_drag_timer.isActive():
+            self._mini_drag_timer.start()
+
+    def _end_mini_window_drag(self) -> None:
+        was_dragging = self._mini_drag_offset is not None
+        self._mini_drag_offset = None
+        self._mini_drag_source = None
+        self._mini_drag_timer.stop()
+        if was_dragging and self._is_mini_player:
+            self._persist_geometry()
+
+    def _handle_video_left_pressed(self) -> None:
+        # mpv 转发的左键按下(视频区): 小窗内即拖动窗口的起点
+        if self._is_mini_player:
+            self._begin_mini_window_drag(QCursor.pos(), source="mpv")
+
+    def _mini_drag_tick(self) -> None:
+        offset = self._mini_drag_offset
+        if offset is None or not self._is_mini_player:
+            self._end_mini_window_drag()
+            return
+        if not self._mini_drag_button_held():
+            # 抬起事件丢了(mpv 核心中途销毁等): 物理按键已松开也不能让窗口黏着鼠标跑
+            self._end_mini_window_drag()
+            return
+        self.move(QCursor.pos() - offset)
+
+    def _mini_drag_button_held(self) -> bool:
+        # mpv 来源: mpv 子窗口持有 X 指针抓取, Qt 不知道按键状态, 只能问 X 服务器;
+        # 问不到(非 xcb)就信 mpv 的抬起事件。Qt 来源: Qt 自己记着按键状态。
+        if self._mini_drag_source == "mpv":
+            if QApplication.platformName().strip().lower() != "xcb":
+                return True
+            pressed = query_x11_button1_pressed()
+            return True if pressed is None else pressed
+        return bool(QGuiApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+
+    def _handle_video_double_click(self) -> None:
+        # 小窗内双击=恢复普通模式; 普通模式行为不变(双击切全屏)
+        if self._is_mini_player:
+            self.exit_mini_player()
+            return
+        self.toggle_fullscreen()
+
+    def _toggle_wide_mode_shortcut(self) -> None:
+        # 设计: 小窗与全屏/宽屏互斥, 小窗内 W 不切宽屏
+        if self._is_mini_player:
+            return
+        self.wide_button.click()
+
+    def _handle_mini_slider_pressed(self) -> None:
+        self._slider_dragging = True
+
+    def _seek_from_mini_slider(self) -> None:
+        self._slider_dragging = False
+        self._seek_to_position(self.mini_progress.value())
+
+    def _sync_mini_control_bar_content(self) -> None:
+        """直播会话(含电视模式)没有"上一集/下一集/进度"的概念, 小窗里这三样换成频道名。"""
+        live = self._is_live_session()
+        for widget in (
+            self.mini_prev_button,
+            self.mini_next_button,
+            self.mini_progress,
+            self.mini_time_label,
+        ):
+            widget.setHidden(live)
+        self.mini_channel_label.setHidden(not live)
+        if live:
+            self.mini_channel_label.setText(self._mini_bar_channel_text())
+
+    def _mini_bar_channel_text(self) -> str:
+        if self._is_tv_mode_session():
+            channel = self._current_tv_channel_name()
+            if channel:
+                return channel
+        if self.session is not None:
+            return str(self.session.vod.vod_name or "").strip()
+        return ""
+
+    def _show_mini_control_bar(self) -> None:
+        if not self._is_mini_player or not self.mini_control_bar.isHidden():
+            return
+        self._position_mini_control_bar()
+        self.mini_control_bar.show()
+        self.mini_control_bar.raise_()
+
+    def _hide_mini_control_bar(self) -> None:
+        if self._is_mini_player:
+            if self._mini_drag_offset is not None:
+                # 拖动小窗途中不收悬浮栏: 栏一隐藏, X 系统级的指针自动抓取
+                # 就断了, 后续移动事件不再送达, 拖动会中途冻住
+                return
+            if not self.is_playing:
+                # 暂停/停止时悬浮栏常显(用户定稿): 光标静止、移出小窗都不收起
+                return
+        self.mini_control_bar.hide()
+
+    def _sync_mini_control_bar_for_playback_state(self) -> None:
+        """小窗里暂停/停止时悬浮栏常显(暂停多半就是要操作它), 恢复播放后回到悬停显隐。"""
+        if (
+            not getattr(self, "_is_mini_player", False)
+            or not hasattr(self, "mini_control_bar")
+        ):
+            return
+        if not self.is_playing:
+            self._show_mini_control_bar()
+        elif not self._video_pointer_inside:
+            # 恢复播放时指针不在小窗里: 不会有鼠标活动来收它, 直接收起
+            self._hide_mini_control_bar()
+
+    def _position_mini_control_bar(self) -> None:
+        parent_rect = self.video_stack.rect()
+        if parent_rect.width() <= 0 or parent_rect.height() <= 0:
+            return
+        hint = self.mini_control_bar.sizeHint()
+        width = min(hint.width(), parent_rect.width() - 8)
+        self.mini_control_bar.setGeometry(
+            max(0, (parent_rect.width() - width) // 2),
+            4,
+            width,
+            hint.height(),
+        )
 
     @property
     def is_playing(self) -> bool:
@@ -14805,6 +15441,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 同步底部控制栏可见性,避免后续新增翻转点漏同步。
         self._is_playing = bool(value)
         self.refresh_bottom_area_visibility()
+        self._sync_mini_control_bar_for_playback_state()
 
     def refresh_bottom_area_visibility(self) -> None:
         # 全屏恒隐藏(原有语义);非全屏时按配置在播放中隐藏,暂停/停止即恢复。
@@ -14812,6 +15449,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         self.bottom_area.setHidden(
             self.isFullScreen()
+            or self._is_mini_player
             or (self.is_playing and self._hide_controls_during_playback())
         )
 
@@ -14869,6 +15507,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _should_dock_log_to_sidebar_bottom(self) -> bool:
         return (
             not self.isFullScreen()
+            and not self._is_mini_player
             and not self.wide_button.isChecked()
             and not self.toggle_details_button.isChecked()
             and self.toggle_log_button.isChecked()
@@ -15178,6 +15817,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _persist_geometry(self) -> None:
         if self.config is None:
             return
+        if self._is_mini_player:
+            # 小窗期间只更新小窗几何; 普通几何保持进入小窗前的记录, 互不覆盖。
+            # 窗口被 WM 压在最大化/全屏、或尺寸超出小窗范围(进入失败的那种状态)时不落库,
+            # 否则下次进入会把这个大窗口当"上次的小窗"恢复出来(污染一旦写入就永久复现)。
+            if self._mini_geometry_persistable():
+                self.config.mini_player_geometry = qbytearray_to_bytes(self.saveGeometry())
+                self._save_config()
+            return
         if (
             self._pseudo_maximized
             and self._normal_geometry_before_pseudo_maximize is not None
@@ -15322,6 +15969,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return False
 
     def _return_to_main(self) -> None:
+        if self._is_mini_player:
+            # 返回主窗口的隐藏/恢复链路都按普通模式走, 先退出小窗(随后就停播,
+            # 弹幕不用先挂一遍再卸; 再进播放器时起播流程按偏好自己配)
+            self.exit_mini_player(restore_danmaku=False)
         self._close_help_dialog()
         self._close_danmaku_source_dialog()
         self._close_danmaku_settings_dialog()
@@ -15408,6 +16059,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         if not self.related_overlay.isHidden():
             self._hide_related_overlay()
+            return
+        if self._is_mini_player:
+            # 小窗内 Esc 先退出小窗, 不直接返回主窗口(设计)
+            self.exit_mini_player()
             return
         if self.isFullScreen():
             self.toggle_fullscreen()
@@ -15780,6 +16435,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.telemetry_timer.stop()
             self._live_epg_refresh_timer.stop()
             self._live_watchdog_timer.stop()
+            self._end_mini_window_drag()
             self._restore_video_cursor()
             self.video_widget.shutdown()
             app = QApplication.instance()
@@ -15825,6 +16481,28 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._sync_live_danmaku_canvas()
             if not self.related_overlay.isHidden():
                 self._position_related_overlay()
+            if self._is_mini_player:
+                self._position_mini_control_bar()
+        mini_control_bar = getattr(self, "mini_control_bar", None)
+        if (
+            self._is_mini_player
+            and watched is mini_control_bar
+            and isinstance(event, QMouseEvent)
+        ):
+            # 悬浮控制栏空白区 = 小窗拖动把手(按下/抬起只负责起停, 位移由
+            # _mini_drag_tick 轮询驱动); 窗口边缘 6px 优先归缩放热区
+            # (chrome mixin 的 resize 过滤器在未被这里消费时才接手)。
+            if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                global_pos = event.globalPosition().toPoint()
+                if not self._resize_region_at(self.mapFromGlobal(global_pos)):
+                    self._begin_mini_window_drag(global_pos, source="qt")
+                    event.accept()
+                    return True
+            elif event.type() == QEvent.Type.MouseButtonRelease and self._mini_drag_offset is not None:
+                # 抬起落在按钮/滑块上时走不到这里, 由 tick 的按键状态查询兜底收尾
+                self._end_mini_window_drag()
+                event.accept()
+                return True
         danmaku_input_edit = getattr(self, "danmaku_input_edit", None)
         if (
             watched is danmaku_input_edit
@@ -15876,6 +16554,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                     return False
                 if event.button() == Qt.MouseButton.LeftButton:
                     self._release_focus_for_video_press()
+                    if self._is_mini_player:
+                        # Qt 收得到视频区按下时(没有 mpv 子窗口挡着), 同样是拖动起点;
+                        # 有 mpv 子窗口时走 left_pressed 信号, 两条来源互斥。
+                        self._begin_mini_window_drag(
+                            event.globalPosition().toPoint(), source="qt"
+                        )
                     if self._close_video_context_menu():
                         event.accept()
                         return True
@@ -15883,6 +16567,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                     self._show_video_context_menu_from_widget(watched, event.position().toPoint())
                     event.accept()
                     return True
+            elif event.type() == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
+                if self._mini_drag_offset is not None:
+                    self._end_mini_window_drag()
             elif event.type() == QEvent.Type.ContextMenu and isinstance(event, QContextMenuEvent):
                 self._show_video_context_menu_from_global_pos(event.globalPos())
                 event.accept()

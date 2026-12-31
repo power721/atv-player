@@ -623,6 +623,7 @@ class SettingsRepository:
                     preferred_danmaku_outline_strength TEXT NOT NULL DEFAULT 'strong',
                     main_window_geometry BLOB,
                     player_window_geometry BLOB,
+                    mini_player_geometry BLOB,
                     player_main_splitter_state BLOB,
                     browse_content_splitter_state BLOB,
                     last_selected_tab TEXT NOT NULL DEFAULT 'douban',
@@ -1001,6 +1002,10 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN player_window_geometry BLOB"
                 )
+            if "mini_player_geometry" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN mini_player_geometry BLOB"
+                )
             if "player_main_splitter_state" not in columns:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN player_main_splitter_state BLOB"
@@ -1208,6 +1213,7 @@ class SettingsRepository:
                     preferred_danmaku_outline_strength,
                     main_window_geometry,
                     player_window_geometry,
+                    mini_player_geometry,
                     player_main_splitter_state,
                     browse_content_splitter_state,
                     last_selected_tab,
@@ -1234,7 +1240,7 @@ class SettingsRepository:
                     VALUES (
                     1, 'http://127.0.0.1:4567', '', '', '', 'system', 1, 1, 1, '[]', '[]', 0, 0, '[]', '', '', '', '', 'direct', '', '["localhost","127.0.0.1","::1","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",".local"]', '', 1080, 'vp9', '', '', '', '', 'builtin', '', '', 0, '', 'auto', 512, 1, 2048, 'auto-safe', 15, 20, '', '', 0, 1, 1, 0, 2, 'smart', 1, 1, '/', 'main', 'browse', '', '', '', '', '',
                     0, 100, 0, 0, 1, 0, 0, 1, NULL, '', 1, 1, 'static', 'source', '#FFFFFF', 'top', 1.0, 32, 85, 'strong',
-                    NULL, NULL, NULL, NULL, 'douban', '', '', '', '[]', '360', 0, '', '', '', 30, 1, 1, 1, 1, 'poster', 1, 0, 0, 'browse'
+                    NULL, NULL, NULL, NULL, NULL, 'douban', '', '', '', '[]', '360', 0, '', '', '', 30, 1, 1, 1, 1, 'poster', 1, 0, 0, 'browse'
                 )
                 ON CONFLICT(id) DO NOTHING
                 """
@@ -1372,6 +1378,7 @@ class SettingsRepository:
                     preferred_danmaku_outline_strength,
                     main_window_geometry,
                     player_window_geometry,
+                    mini_player_geometry,
                     player_main_splitter_state,
                     browse_content_splitter_state,
                     last_selected_tab,
@@ -1495,6 +1502,7 @@ class SettingsRepository:
             preferred_danmaku_outline_strength,
             main_window_geometry,
             player_window_geometry,
+            mini_player_geometry,
             player_main_splitter_state,
             browse_content_splitter_state,
             last_selected_tab,
@@ -1651,6 +1659,7 @@ class SettingsRepository:
             preferred_danmaku_outline_strength=_normalize_danmaku_outline_strength(preferred_danmaku_outline_strength),
             main_window_geometry=main_window_geometry,
             player_window_geometry=player_window_geometry,
+            mini_player_geometry=mini_player_geometry,
             player_main_splitter_state=player_main_splitter_state,
             browse_content_splitter_state=browse_content_splitter_state,
             last_selected_tab=last_selected_tab,
@@ -1791,6 +1800,7 @@ class SettingsRepository:
                     preferred_danmaku_outline_strength = ?,
                     main_window_geometry = ?,
                     player_window_geometry = ?,
+                    mini_player_geometry = ?,
                     player_main_splitter_state = ?,
                     browse_content_splitter_state = ?,
                     last_selected_tab = ?,
@@ -1937,6 +1947,7 @@ class SettingsRepository:
                     _normalize_danmaku_outline_strength(config.preferred_danmaku_outline_strength),
                     config.main_window_geometry,
                     config.player_window_geometry,
+                    config.mini_player_geometry,
                     config.player_main_splitter_state,
                     config.browse_content_splitter_state,
                     config.last_selected_tab,

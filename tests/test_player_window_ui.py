@@ -11785,6 +11785,728 @@ def test_player_window_logs_failed_topmost_reapply_without_stealing_activation(
     assert window._always_on_top_applied is False
 
 
+def _mini_player_session(start_index: int = 0) -> PlayerSession:
+    # .mp4 地址不走 m3u8 的异步预准备线程, open_session 同步起播
+    return PlayerSession(
+        vod=VodItem(vod_id="mini-1", vod_name="Movie"),
+        playlist=[
+            PlayItem(title="Episode 1", url="http://m/1.mp4"),
+            PlayItem(title="Episode 2", url="http://m/2.mp4"),
+            PlayItem(title="Episode 3", url="http://m/3.mp4"),
+        ],
+        start_index=start_index,
+        start_position_seconds=0,
+        speed=1.0,
+        opening_seconds=0,
+        ending_seconds=0,
+    )
+
+
+def _open_mini_player_test_window(
+    qtbot, config: AppConfig | None = None, start_index: int = 0
+) -> PlayerWindow:
+    window = PlayerWindow(
+        FakePlayerController(), config=config or AppConfig(), save_config=lambda: None
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.open_session(_mini_player_session(start_index=start_index))
+    return window
+
+
+def test_player_window_enter_mini_player_hides_chrome_and_shrinks_window(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+
+    window.mini_player_button.click()
+
+    assert window._is_mini_player is True
+    assert window.session is not None, "enter needs an open session"
+    assert window.title_bar().isHidden() is True
+    assert window.sidebar_container.isHidden() is True
+    assert window.sidebar_actions_widget.isHidden() is True
+    assert window.bottom_area.isHidden() is True
+    assert window.details.isHidden() is True
+    assert window.log_section.isHidden() is True
+    assert window.width() <= 640 and window.height() <= 400
+    assert window.minimumSize().width() == PlayerWindow._MINI_PLAYER_MINIMUM_SIZE.width()
+    assert window.mini_control_bar.isHidden() is False, "bar shows right after entering"
+    # 小窗是窗口形态: 强制"播放时置顶", 即使暂停也置顶
+    assert window._is_always_on_top() is True
+    assert window._should_apply_always_on_top() is True
+    window.is_playing = False
+    assert window._should_apply_always_on_top() is True
+
+    window.exit_mini_player()
+    assert window._is_always_on_top() is False, "user's original toggle restored"
+
+
+def test_player_window_exit_mini_player_restores_window_state(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    normal_geometry = QRect(window.geometry())
+
+    window.enter_mini_player()
+    window.exit_mini_player()
+
+    assert window._is_mini_player is False
+    assert window.geometry() == normal_geometry
+    assert window.title_bar().isVisible() is True
+    assert window.sidebar_container.isHidden() is False
+    assert window.bottom_area.isHidden() is False
+    assert window.minimumSize().width() == 800
+    assert window.mini_control_bar.isHidden() is True
+    # 退出后普通几何落库, 小窗几何单独保存, 两者互不覆盖
+    assert window.config.mini_player_geometry is not None
+    assert window.config.player_window_geometry is not None
+
+
+def test_player_window_mini_player_geometry_persisted_and_restored(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+
+    window.enter_mini_player()
+    window.move(140, 150)
+    window.resize(520, 300)
+    window.exit_mini_player()
+    saved_mini_geometry = window.config.mini_player_geometry
+    assert saved_mini_geometry is not None
+
+    window.enter_mini_player()
+    assert window._is_mini_player is True
+    assert (window.x(), window.y()) == (140, 150)
+    assert (window.width(), window.height()) == (520, 300)
+
+
+def test_player_window_mini_player_double_click_exits_without_fullscreen(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+
+    window.video_widget.double_clicked.emit()
+
+    assert window._is_mini_player is False
+    assert window.isFullScreen() is False
+
+    # 普通模式下双击仍然切全屏(既有行为不变)
+    window.video_widget.double_clicked.emit()
+    assert window.isFullScreen() is True
+    window.toggle_fullscreen()
+
+
+def test_player_window_mini_player_escape_exits_instead_of_returning_to_main(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+
+    window._handle_escape()
+
+    assert window._is_mini_player is False
+    assert window.session is not None, "Esc must not leave the player"
+    assert window.isHidden() is False
+
+
+def test_player_window_mini_player_control_bar_hover_show_hide(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    window._hide_mini_control_bar()
+    assert window.mini_control_bar.isHidden() is True
+
+    # 鼠标活动唤出(指针在视频区内)
+    window._video_pointer_inside = True
+    window._handle_video_mouse_activity()
+    assert window.mini_control_bar.isHidden() is False
+
+    # 指针移出小窗隐藏
+    window._video_pointer_inside = False
+    window._handle_video_leave()
+    assert window.mini_control_bar.isHidden() is True
+
+    # 光标静止隐藏时一并隐藏
+    window._video_pointer_inside = True
+    window._handle_video_mouse_activity()
+    window._set_video_cursor_hidden(True)
+    assert window.mini_control_bar.isHidden() is True
+
+
+def test_player_window_mini_control_bar_stays_visible_while_paused(qtbot) -> None:
+    # 用户定稿: 小窗里暂停时悬浮栏常显(暂停多半就是要操作它),
+    # 光标静止、移出小窗这些"播放中才收起"的路径一律不生效
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    window._hide_mini_control_bar()
+    assert window.mini_control_bar.isHidden() is True
+
+    window.mini_play_button.click()
+    assert window.is_playing is False
+    assert window.mini_control_bar.isHidden() is False, "暂停即唤出"
+
+    window._set_video_cursor_hidden(True)
+    window._handle_video_leave()
+    window._refresh_video_pointer_inside_state()
+    assert window.mini_control_bar.isHidden() is False
+
+    # 恢复播放时指针不在小窗里: 直接收起
+    window._video_pointer_inside = False
+    window.mini_play_button.click()
+    assert window.is_playing is True
+    assert window.mini_control_bar.isHidden() is True
+
+    # 指针在小窗里恢复播放: 留在屏上, 之后交给光标闲置节律去收
+    # (toggle_playback 末尾会按 QCursor.pos() 重判指针在不在区内, 光标要真放进去)
+    QCursor.setPos(window.video_widget.mapToGlobal(window.video_widget.rect().center()))
+    window.mini_play_button.click()
+    assert window.is_playing is False
+    assert window.mini_control_bar.isHidden() is False
+    window.mini_play_button.click()
+    assert window.is_playing is True
+    assert window._video_pointer_inside is True
+    assert window.mini_control_bar.isHidden() is False
+    window._set_video_cursor_hidden(True)
+    assert window.mini_control_bar.isHidden() is True
+
+
+def test_player_window_mini_control_bar_follows_mpv_pause_state(qtbot) -> None:
+    # mpv 的 pause 事件是播放状态的事实来源(脚本/延迟加载改了暂停也要跟)
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    window._hide_mini_control_bar()
+    assert window.mini_control_bar.isHidden() is True
+
+    window._handle_pause_state_changed(True)
+    assert window.is_playing is False
+    assert window.mini_control_bar.isHidden() is False
+
+    window._handle_pause_state_changed(False)
+    assert window.is_playing is True
+
+
+def test_player_window_mini_player_bar_buttons_drive_playback(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot, start_index=1)
+    window.enter_mini_player()
+
+    window.mini_play_button.click()
+    assert window.is_playing is False
+
+    window.mini_next_button.click()
+    assert window.current_index == 2
+
+    window.mini_prev_button.click()
+    assert window.current_index == 1
+
+    window.mini_restore_button.click()
+    assert window._is_mini_player is False
+
+    # 悬浮栏"关闭" = 返回主窗口: 先退出小窗, 窗口隐藏、会话保留
+    window.enter_mini_player()
+    window.mini_close_button.click()
+    assert window._is_mini_player is False
+    assert window.isHidden() is True
+    assert window.session is not None
+
+
+def test_player_window_mini_player_live_session_bar_shows_channel_name(qtbot) -> None:
+    window = PlayerWindow(FakePlayerController(), config=AppConfig(), save_config=lambda: None)
+    qtbot.addWidget(window)
+    window.show()
+    session = PlayerSession(
+        vod=VodItem(vod_id="tv", vod_name="电视频道表", detail_style="live"),
+        playlist=[
+            PlayItem(title="CCTV-1 综合", url="http://live/cctv1.m3u8", live_channel_name="CCTV-1 综合"),
+            PlayItem(title="CCTV-5 体育", url="http://live/cctv5.m3u8", live_channel_name="CCTV-5 体育"),
+        ],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        opening_seconds=0,
+        ending_seconds=0,
+        source_mode="tv",
+    )
+    window.open_session(session)
+
+    window.enter_mini_player()
+
+    assert window._is_mini_player is True
+    assert window.mini_prev_button.isHidden() is True
+    assert window.mini_next_button.isHidden() is True
+    assert window.mini_progress.isHidden() is True
+    assert window.mini_time_label.isHidden() is True
+    assert window.mini_channel_label.isHidden() is False
+    assert window.mini_channel_label.text() == "CCTV-1 综合"
+
+    # 小窗内上下换台(PageUp/Down), 频道名跟着刷新
+    window.play_next()
+    assert window.current_index == 1
+    assert window.mini_channel_label.text() == "CCTV-5 体育"
+
+
+def test_player_window_mini_player_suppresses_related_overlay_and_telemetry(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window._set_telemetry_visible(True)
+    window.enter_mini_player()
+
+    window._show_related_overlay()
+    assert window.related_overlay.isHidden() is True
+
+    window._update_telemetry_badge()
+    assert window.telemetry_label.isHidden() is True
+
+    # 片尾倒计时横幅不显示, 但计时器照走(到点仍会自动切集)
+    window._begin_ending_skip_countdown()
+    assert window.skip_banner.isHidden() is True
+    assert window._skip_banner_timer.isActive() is True
+    assert window._skip_banner_kind == "ending"
+    window._hide_skip_banner()
+
+    # B站弹幕输入条入口失效
+    window._toggle_danmaku_input()
+    assert window.danmaku_input_bar.isHidden() is True
+
+
+def test_player_window_mini_player_blocks_fullscreen_and_wide_mode(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+
+    window.toggle_fullscreen()
+    assert window.isFullScreen() is False
+
+    # 宽屏快捷键入口(W)被挡; 按钮状态不被翻转
+    window._toggle_wide_mode_shortcut()
+    assert window.wide_button.isChecked() is False
+
+    # 退出小窗后恢复原行为
+    window.exit_mini_player()
+    window._toggle_wide_mode_shortcut()
+    assert window.wide_button.isChecked() is True
+    window._toggle_wide_mode_shortcut()
+
+
+def test_player_window_return_to_main_exits_mini_player(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+
+    window._return_to_main()
+
+    assert window._is_mini_player is False
+    assert window.isHidden() is True
+    assert window.session is not None
+
+    # 回到播放器仍是普通模式
+    window.resume_from_main()
+    assert window._is_mini_player is False
+    assert window.sidebar_container.isHidden() is False
+
+
+def test_player_window_mini_player_bar_drag_moves_window(qtbot) -> None:
+    from PySide6.QtTest import QTest
+
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    bar = window.mini_control_bar
+    assert bar.cursor().shape() == Qt.CursorShape.SizeAllCursor
+    # 栏左内边距的空白处(布局 margin 10px, 第一个按钮从 x=10 起)是拖动把手
+    blank = QPoint(5, bar.height() // 2)
+    press_global = bar.mapToGlobal(blank)
+    QCursor.setPos(press_global)
+    origin = window.frameGeometry().topLeft()
+
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, blank)
+    assert window._mini_drag_offset is not None
+    assert window._mini_drag_source == "qt"
+
+    # 位移由 16ms 轮询读全局指针驱动, 不依赖移动事件送达
+    QCursor.setPos(press_global + QPoint(60, 40))
+    qtbot.waitUntil(lambda: window.pos() == origin + QPoint(60, 40))
+
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, blank + QPoint(60, 40))
+    assert window._mini_drag_offset is None
+    assert window._mini_drag_timer.isActive() is False
+
+
+def test_player_window_mini_player_video_drag_follows_pointer(qtbot) -> None:
+    # wid 嵌入时视频区的按下/抬起到不了 Qt, 经 mpv 按键绑定转发; 位移靠轮询全局指针
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    origin = window.frameGeometry().topLeft()
+    QCursor.setPos(origin + QPoint(100, 100))
+
+    window.video_widget.left_pressed.emit()
+    assert window._mini_drag_offset is not None
+    assert window._mini_drag_source == "mpv"
+
+    QCursor.setPos(origin + QPoint(10, 130))
+    qtbot.waitUntil(lambda: window.pos() == origin + QPoint(-90, 30))
+
+    window.video_widget.left_released.emit()
+    assert window._mini_drag_offset is None
+    assert window._mini_drag_timer.isActive() is False
+    # 松手后指针再动, 窗口不跟
+    QCursor.setPos(origin + QPoint(400, 400))
+    qtbot.wait(60)
+    assert window.pos() == origin + QPoint(-90, 30)
+
+
+def test_player_window_mini_player_without_session_is_noop(qtbot) -> None:
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    window.show()
+
+    window.mini_player_button.click()
+
+    assert window._is_mini_player is False
+
+
+def test_player_window_enter_mini_player_from_maximized_applies_mini_geometry(qtbot) -> None:
+    # 最大化时 geometry() 是全屏矩形, 普通几何必须取 normalGeometry()
+    window = _open_mini_player_test_window(qtbot)
+    normal_geometry = QRect(320, 240, 1000, 700)
+    window.setGeometry(normal_geometry)
+    window.showMaximized()
+    assert window.isMaximized() is True
+
+    window.enter_mini_player()
+
+    assert window._is_mini_player is True
+    assert window.isMaximized() is False
+    assert window.isFullScreen() is False
+    assert window._pseudo_maximized is False
+    assert window.width() <= 640 and window.height() <= 400
+    # 普通几何没有把最大化矩形存进去
+    assert window._mini_player_normal_geometry == normal_geometry
+
+    window.exit_mini_player()
+    assert window.geometry() == normal_geometry
+
+
+def test_player_window_mini_player_waits_for_slow_wm_unmaximize(qtbot, monkeypatch) -> None:
+    # X11 上 showNormal 是异步协商: WM 未落地前 isMaximized() 仍为真,
+    # 小窗几何必须等状态落地才应用, 且置顶重挂路径不得把窗口转回伪最大化。
+    window = _open_mini_player_test_window(qtbot)
+    maximized = {"value": True}
+    monkeypatch.setattr(window, "isMaximized", lambda: maximized["value"])
+    monkeypatch.setattr(PlayerWindow, "_uses_xcb_pseudo_maximize", lambda _self: True)
+    show_normal_calls: list[str] = []
+    monkeypatch.setattr(window, "showNormal", lambda: show_normal_calls.append("showNormal"))
+    # 伪最大化 + WM 又把它真最大化(Muffin 对全屏几何的启发式)
+    window._pseudo_maximized = True
+    window._normal_geometry_before_pseudo_maximize = QRect(320, 240, 1000, 700)
+
+    window.enter_mini_player()
+
+    # WM 还没落地: 已请求退最大化, 但几何尚未应用, 也没被转回伪最大化
+    assert show_normal_calls == ["showNormal"]
+    assert window._pseudo_maximized is False
+    assert window._always_on_top_applied is True
+    assert window.geometry().width() >= 900, "小窗几何不得在 WM 未落地时应用"
+
+    maximized["value"] = False
+    qtbot.waitUntil(lambda: window.width() <= 640 and window.height() <= 400)
+    assert window._is_mini_player is True
+    assert window._mini_geometry_settle_attempts == 0
+
+    # 退出恢复的是伪最大化前的普通矩形, 不是全屏矩形
+    window.exit_mini_player()
+    assert window.geometry() == QRect(320, 240, 1000, 700)
+
+
+def test_player_window_mini_player_bar_buttons_have_icons(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+
+    for button in (
+        window.mini_play_button,
+        window.mini_prev_button,
+        window.mini_next_button,
+    ):
+        assert not button.icon().isNull(), button.toolTip()
+
+
+def test_player_window_mini_control_bar_not_hidden_mid_drag(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    window._video_pointer_inside = True
+    window._handle_video_mouse_activity()
+    assert window.mini_control_bar.isHidden() is False
+
+    # 拖动途中光标静止: 悬浮栏不得收起(收起会掐断 X 指针自动抓取, 拖动冻住)
+    window._mini_drag_offset = QPoint(10, 10)
+    window._set_video_cursor_hidden(True)
+    assert window.mini_control_bar.isHidden() is False
+
+    # 不在拖动时照常隐藏
+    window._mini_drag_offset = None
+    window._set_video_cursor_hidden(True)
+    assert window.mini_control_bar.isHidden() is True
+
+
+def _saved_geometry_bytes(rect: QRect, *, maximized: bool = False, fullscreen: bool = False) -> bytes:
+    """手工拼一份 QWidget.saveGeometry 载荷(Qt 6.11 格式), 模拟库里被污染的记录。"""
+    import struct
+
+    left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+    payload = b"\x01\xd9\xd0\xcb" + struct.pack(">HH", 3, 0)
+    payload += struct.pack(">9I", left, top, right, bottom, left, top, right, bottom, 0)
+    payload += bytes([(0x2 if maximized else 0), (0x4 if fullscreen else 0)])
+    return payload + b"\x00" * 20
+
+
+def test_player_window_decode_saved_window_geometry_reads_qt_payload(qtbot) -> None:
+    # 用真 Qt 生成的载荷核对解析器: 矩形按 QRect 序列化存 left/top/right/bottom。
+    # 载荷存的是 frameGeometry; 不 show 探针窗口(离屏会给显示过的窗口加假边框),
+    # 播放窗口本身是无边框, 两者相等。
+    probe = QWidget()
+    qtbot.addWidget(probe)
+    probe.setGeometry(11, 22, 333, 444)
+
+    decoded = PlayerWindow._decode_saved_window_geometry(bytes(probe.saveGeometry()))
+
+    assert decoded is not None
+    rect, maximized, fullscreen = decoded
+    assert (rect.x(), rect.y(), rect.width(), rect.height()) == (11, 22, 333, 444)
+    assert (maximized, fullscreen) == (False, False)
+    assert PlayerWindow._decode_saved_window_geometry(b"") is None
+    assert PlayerWindow._decode_saved_window_geometry(b"not-a-geometry-blob") is None
+    flagged = PlayerWindow._decode_saved_window_geometry(
+        _saved_geometry_bytes(QRect(100, 100, 480, 270), maximized=True, fullscreen=True)
+    )
+    assert flagged is not None and flagged[1:] == (True, True)
+
+
+def test_player_window_mini_player_ignores_poisoned_big_saved_geometry(qtbot) -> None:
+    # 用户库里实际出现过的污染: 最大化窗口(2558x1400)被当成"上次的小窗"存了下来,
+    # 之后每次进入都忠实地把它恢复出来 —— "后面一直是最大窗口"。
+    config = AppConfig()
+    config.mini_player_geometry = _saved_geometry_bytes(QRect(1921, 0, 2558, 1400))
+    window = _open_mini_player_test_window(qtbot, config=config)
+
+    window.enter_mini_player()
+
+    assert window._is_mini_player is True
+    assert window.width() <= 640 and window.height() <= 400
+    window.exit_mini_player()
+    # 污染记录被合法的小窗几何覆盖, 不会再生
+    decoded = PlayerWindow._decode_saved_window_geometry(bytes(config.mini_player_geometry))
+    assert decoded is not None
+    assert (decoded[0].width(), decoded[0].height()) == (480, 270)
+
+
+def test_player_window_mini_player_ignores_saved_geometry_with_window_state_flags(qtbot) -> None:
+    # 尺寸合法但带最大化标志: restoreGeometry 会让窗口真最大化, 必须先解析拦下
+    config = AppConfig()
+    config.mini_player_geometry = _saved_geometry_bytes(QRect(100, 100, 480, 270), maximized=True)
+    window = _open_mini_player_test_window(qtbot, config=config)
+    shown_normal: list[str] = []
+    window.showNormal = lambda: shown_normal.append("showNormal")
+
+    window.enter_mini_player()
+
+    assert shown_normal == []
+    assert window.isMaximized() is False
+    assert window._is_mini_player is True
+    # 落的是默认位置(屏幕右下角), 不是载荷里的 (100,100)
+    assert window.geometry() == window._default_mini_player_geometry()
+    assert window.pos() != QPoint(100, 100)
+
+
+def test_player_window_mini_player_does_not_persist_invalid_geometry(qtbot, monkeypatch) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+
+    # 窗口被 WM 压在全屏: 不落库
+    monkeypatch.setattr(window, "isFullScreen", lambda: True)
+    window._persist_geometry()
+    assert window.config.mini_player_geometry is None
+    monkeypatch.setattr(window, "isFullScreen", lambda: False)
+
+    # 进入失败时窗口停在大尺寸(几何变更被 WM 作废): 同样不落库
+    window.setGeometry(40, 40, 1900, 1000)
+    window._persist_geometry()
+    assert window.config.mini_player_geometry is None
+
+    window.setGeometry(40, 40, 480, 270)
+    window._persist_geometry()
+    assert window.config.mini_player_geometry is not None
+
+
+def test_player_window_mini_geometry_guard_reapplies_after_wm_rollback(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    target = QRect(window.geometry())
+    assert window._geometry_guard_kind == "mini"
+
+    # Muffin 晚到的全屏判定把窗口顶回大尺寸, 之后又自称普通态(真机实测行为)
+    window.setGeometry(0, 0, 1920, 1080)
+    window._run_geometry_guard()
+    assert window.geometry() == target
+    assert window._geometry_guard_target is not None
+
+    # 连续两次核对通过才收手(晚到判定可能还在路上)
+    window._run_geometry_guard()
+    assert window._geometry_guard_target is not None
+    window._run_geometry_guard()
+    assert window._geometry_guard_target is None
+
+    # 已收手后 WM 再作废几何, 不会再被纠正(间隔用完即放弃)
+    window.setGeometry(0, 0, 1920, 1080)
+    window._run_geometry_guard()
+    assert window.geometry() == QRect(0, 0, 1920, 1080)
+
+
+def test_player_window_mini_geometry_guard_leaves_late_fullscreen(qtbot, monkeypatch) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    calls: list[str] = []
+    monkeypatch.setattr(window, "isFullScreen", lambda: True)
+    monkeypatch.setattr(window, "showNormal", lambda: calls.append("showNormal"))
+
+    window._run_geometry_guard()
+
+    assert calls == ["showNormal"]
+    assert window._geometry_guard_target is not None
+
+
+def test_player_window_exit_geometry_guard_stops_when_user_maximizes(qtbot, monkeypatch) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window.enter_mini_player()
+    window.exit_mini_player()
+    assert window._geometry_guard_kind == "normal"
+    calls: list[str] = []
+    monkeypatch.setattr(window, "isMaximized", lambda: True)
+    monkeypatch.setattr(window, "showNormal", lambda: calls.append("showNormal"))
+
+    window._run_geometry_guard()
+
+    assert calls == []
+    assert window._geometry_guard_target is None
+
+
+class _DanmakuTrackingVideo(RecordingVideo):
+    """记录弹幕轨的挂/卸。假视频走同步渲染路径(_should_render_danmaku_async 只对真 MpvWidget 为真)。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loaded_danmaku_paths: list[str] = []
+        self.removed_subtitle_tracks: list[int | None] = []
+        self._next_track_id = 1
+
+    def load_external_subtitle(self, path: str, *, select_for_secondary: bool = False) -> int | None:
+        self.loaded_danmaku_paths.append(path)
+        track_id = self._next_track_id
+        self._next_track_id += 1
+        return track_id
+
+    def remove_subtitle_track(self, track_id: int | None) -> None:
+        self.removed_subtitle_tracks.append(track_id)
+
+    def subtitle_tracks(self) -> list[object]:
+        return []
+
+
+def _open_mini_danmaku_window(qtbot) -> tuple[PlayerWindow, _DanmakuTrackingVideo]:
+    config = AppConfig()
+    config.preferred_danmaku_enabled = True
+    window = PlayerWindow(FakePlayerController(), config=config, save_config=lambda: None)
+    qtbot.addWidget(window)
+    video = _DanmakuTrackingVideo()
+    window.video = video
+    window.show()
+    window.open_session(
+        PlayerSession(
+            vod=VodItem(vod_id="dm", vod_name="剧"),
+            playlist=[
+                PlayItem(title="第1集", url="http://m/1.mp4", danmaku_xml='<i><d p="1,1,25,16777215">hi</d></i>'),
+                PlayItem(title="第2集", url="http://m/2.mp4", danmaku_xml='<i><d p="1,1,25,16777215">yo</d></i>'),
+            ],
+            start_index=0,
+            start_position_seconds=0,
+            speed=1.0,
+            opening_seconds=0,
+            ending_seconds=0,
+        )
+    )
+    window._configure_danmaku_for_current_item()
+    assert window._danmaku_active is True
+    return window, video
+
+
+def test_player_window_mini_player_turns_off_danmaku_and_restores_on_exit(qtbot) -> None:
+    # 用户定稿: 小窗关闭弹幕。只动"当前挂没挂", 不动用户的弹幕偏好
+    window, video = _open_mini_danmaku_window(qtbot)
+    loaded_before = len(video.loaded_danmaku_paths)
+
+    window.enter_mini_player()
+
+    assert window._danmaku_active is False
+    assert video.removed_subtitle_tracks[-1] is not None
+    assert window.danmaku_combo.currentIndex() == 1
+    assert window.config.preferred_danmaku_enabled is True
+    # 小窗里换集 / 自动配置路径都不挂
+    window.play_next()
+    window._configure_danmaku_for_current_item()
+    assert window._danmaku_active is False
+    assert len(video.loaded_danmaku_paths) == loaded_before
+
+    # 退出(走悬浮栏"恢复"按钮, 它的 clicked(bool) 不能被当成参数吃掉): 按偏好重新挂上
+    window.mini_restore_button.click()
+    assert window._is_mini_player is False
+    assert window._danmaku_active is True
+    assert len(video.loaded_danmaku_paths) == loaded_before + 1
+    assert window.danmaku_combo.currentIndex() == 0
+
+
+def test_player_window_mini_player_explicit_danmaku_choice_lifts_suppression(qtbot) -> None:
+    # 右键菜单/下拉框里显式选了行数 = 明确意图: 本次会议内不再自动关
+    window, video = _open_mini_danmaku_window(qtbot)
+    window.enter_mini_player()
+    loaded_before = len(video.loaded_danmaku_paths)
+
+    window._change_danmaku_selection(3)  # "2行"
+
+    assert window._mini_danmaku_suppressed is False
+    assert window._danmaku_active is True
+    assert len(video.loaded_danmaku_paths) == loaded_before + 1
+    window.play_next()
+    window._configure_danmaku_for_current_item()
+    assert window._danmaku_active is True
+
+    # 返回主窗口不挂(随后就停播), 再回播放器由起播流程按偏好配置
+    window.enter_mini_player()
+    loaded_before = len(video.loaded_danmaku_paths)
+    window._return_to_main()
+    assert len(video.loaded_danmaku_paths) == loaded_before
+    assert window._mini_danmaku_suppressed is False
+
+
+def test_player_window_mini_player_blocks_danmaku_source_dialog(qtbot) -> None:
+    window, _video = _open_mini_danmaku_window(qtbot)
+    window.enter_mini_player()
+
+    window._open_danmaku_source_dialog()
+
+    assert window._danmaku_source_dialog is None
+    assert "小窗模式已关闭弹幕" in window.log_view.toPlainText()
+
+
+def test_player_window_mini_player_stops_live_danmaku_and_restarts_on_exit(qtbot, monkeypatch) -> None:
+    window = PlayerWindow(FakePlayerController(), config=AppConfig(), save_config=lambda: None)
+    qtbot.addWidget(window)
+    window.show()
+    started: list[tuple[str, str]] = []
+    stopped: list[int] = []
+    monkeypatch.setattr(window, "_start_live_danmaku", lambda room: started.append(room) or True)
+    monkeypatch.setattr(window, "_stop_live_danmaku", lambda: stopped.append(1))
+    window.open_session(_make_live_player_session())
+    assert started == [("douyu", "12345")], "直播会话默认开着弹幕, 起播即连上"
+    stopped.clear()
+
+    window.enter_mini_player()
+
+    assert stopped == [1]
+    assert window.danmaku_combo.currentIndex() == 1
+    # 换线路等触发的重新同步也不启动
+    assert window._sync_live_danmaku_for_current_item() is False
+    assert len(started) == 1
+
+    window.exit_mini_player()
+
+    assert len(started) == 2
+    assert window.danmaku_combo.currentIndex() == 0
+
+
 def test_player_window_always_on_top_does_not_persist_to_config(qtbot) -> None:
     saved: list[bool] = []
     config = AppConfig()

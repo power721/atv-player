@@ -53,7 +53,7 @@ _PLAYER_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("Ctrl+D", "打开弹幕设置"),
     ShortcutEntry("I", "显示视频信息"),
     ShortcutEntry("Ctrl+P", "返回主窗口"),
-    ShortcutEntry("Esc", "退出全屏或返回主窗口"),
+    ShortcutEntry("Esc", "退出全屏或返回主窗口；小窗模式下先退出小窗"),
     ShortcutEntry("PgUp", "播放上一集"),
     ShortcutEntry("PgDn", "播放下一集"),
     ShortcutEntry("Left", "后退 15 秒"),

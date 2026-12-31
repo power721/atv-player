@@ -8,6 +8,7 @@ _NET_WM_STATE_REMOVE = 0
 _NET_WM_STATE_ADD = 1
 _SUBSTRUCTURE_NOTIFY_MASK = 1 << 19
 _SUBSTRUCTURE_REDIRECT_MASK = 1 << 20
+_BUTTON1_MASK = 1 << 8
 
 
 class _XClientMessageData(ctypes.Union):
@@ -38,11 +39,15 @@ class _XEvent(ctypes.Union):
     ]
 
 
-def _configure_x11_functions(x11) -> None:
+def _configure_x11_display_functions(x11) -> None:
     x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
     x11.XOpenDisplay.restype = ctypes.c_void_p
     x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
     x11.XDefaultRootWindow.restype = ctypes.c_ulong
+
+
+def _configure_x11_functions(x11) -> None:
+    _configure_x11_display_functions(x11)
     x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
     x11.XInternAtom.restype = ctypes.c_ulong
     x11.XSendEvent.argtypes = [
@@ -57,6 +62,73 @@ def _configure_x11_functions(x11) -> None:
     x11.XFlush.restype = ctypes.c_int
     x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
     x11.XCloseDisplay.restype = ctypes.c_int
+
+
+def _configure_x11_pointer_functions(x11) -> None:
+    _configure_x11_display_functions(x11)
+    x11.XQueryPointer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    x11.XQueryPointer.restype = ctypes.c_int
+
+
+_POINTER_QUERY_DISPLAY: tuple[object, object] | None = None
+
+
+def _open_pointer_query_display() -> tuple[object, object] | None:
+    # 拖动期间每帧都要查按键状态, X 连接开一次常驻(进程退出随 X 服务器回收)
+    global _POINTER_QUERY_DISPLAY
+    if _POINTER_QUERY_DISPLAY is not None:
+        return _POINTER_QUERY_DISPLAY
+    library_name = ctypes.util.find_library("X11")
+    if not library_name:
+        return None
+    x11 = ctypes.CDLL(library_name)
+    _configure_x11_pointer_functions(x11)
+    display = x11.XOpenDisplay(None)
+    if not display:
+        return None
+    _POINTER_QUERY_DISPLAY = (display, x11)
+    return _POINTER_QUERY_DISPLAY
+
+
+def query_x11_button1_pressed() -> bool | None:
+    """物理左键当前是否按着(问 X 服务器, 不依赖哪个窗口持有指针抓取); 不可用时返回 None。"""
+    opened = _open_pointer_query_display()
+    if opened is None:
+        return None
+    display, x11 = opened
+    root_window = x11.XDefaultRootWindow(display)
+    if not root_window:
+        return None
+    root_return = ctypes.c_ulong()
+    child_return = ctypes.c_ulong()
+    root_x = ctypes.c_int()
+    root_y = ctypes.c_int()
+    win_x = ctypes.c_int()
+    win_y = ctypes.c_int()
+    mask = ctypes.c_uint()
+    if not x11.XQueryPointer(
+        display,
+        root_window,
+        ctypes.byref(root_return),
+        ctypes.byref(child_return),
+        ctypes.byref(root_x),
+        ctypes.byref(root_y),
+        ctypes.byref(win_x),
+        ctypes.byref(win_y),
+        ctypes.byref(mask),
+    ):
+        return None
+    return bool(mask.value & _BUTTON1_MASK)
 
 
 def set_x11_window_above(window_id: int, enabled: bool) -> None:
