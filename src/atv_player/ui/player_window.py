@@ -2115,9 +2115,17 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mini_control_bar.setAttribute(
             Qt.WidgetAttribute.WA_StyledBackground, True
         )
-        mini_bar_layout = QHBoxLayout(self.mini_control_bar)
+        mini_bar_layout = QVBoxLayout(self.mini_control_bar)
         mini_bar_layout.setContentsMargins(10, 5, 10, 5)
         mini_bar_layout.setSpacing(6)
+        self.mini_title_label = QLabel("")
+        self.mini_title_label.setObjectName("miniPlayerTitle")
+        self.mini_title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.mini_title_label.setVisible(False)
+        mini_bar_layout.addWidget(self.mini_title_label)
+        mini_controls_layout = QHBoxLayout()
+        mini_controls_layout.setContentsMargins(0, 0, 0, 0)
+        mini_controls_layout.setSpacing(6)
         self.mini_play_button = QPushButton("")
         self.mini_play_button.setToolTip("播放/暂停")
         self.mini_prev_button = QPushButton("")
@@ -2139,22 +2147,26 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mini_progress.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mini_time_label = QLabel("00:00 / 00:00")
         self.mini_channel_label = QLabel("")
-        self.mini_restore_button = QPushButton("恢复")
+        self.mini_restore_button = QPushButton("")
+        self.mini_restore_button.setIcon(load_icon(self._icons_dir / "logout.svg"))
+        self.mini_restore_button.setIconSize(QSize(16, 16))
         self.mini_restore_button.setToolTip("恢复普通播放窗口")
         self.mini_close_button = QPushButton("✕")
         self.mini_close_button.setToolTip("关闭播放器,返回主窗口")
+        self.mini_restore_button.setFixedSize(28, 28)
+        self.mini_close_button.setFixedSize(28, 28)
         for mini_bar_button in (self.mini_restore_button, self.mini_close_button):
-            mini_bar_button.setFixedHeight(28)
             mini_bar_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        mini_bar_layout.addWidget(self.mini_play_button)
-        mini_bar_layout.addWidget(self.mini_prev_button)
-        mini_bar_layout.addWidget(self.mini_next_button)
-        mini_bar_layout.addWidget(self.mini_progress, 1)
-        mini_bar_layout.addWidget(self.mini_time_label)
+        mini_controls_layout.addWidget(self.mini_play_button)
+        mini_controls_layout.addWidget(self.mini_prev_button)
+        mini_controls_layout.addWidget(self.mini_next_button)
+        mini_controls_layout.addWidget(self.mini_progress, 1)
+        mini_controls_layout.addWidget(self.mini_time_label)
         # 直播会话没有上一集/下一集/进度的概念, 频道名替换进度行
-        mini_bar_layout.addWidget(self.mini_channel_label, 1)
-        mini_bar_layout.addWidget(self.mini_restore_button)
-        mini_bar_layout.addWidget(self.mini_close_button)
+        mini_controls_layout.addWidget(self.mini_channel_label, 1)
+        mini_controls_layout.addWidget(self.mini_restore_button)
+        mini_controls_layout.addWidget(self.mini_close_button)
+        mini_bar_layout.addLayout(mini_controls_layout)
         self.mini_control_bar.hide()
         # 刚发出的弹幕乐观回显:osd-overlay 逐帧推进(与直播弹幕同通道、独立 id)
         self._self_danmaku_preview: dict[str, object] | None = None
@@ -2486,9 +2498,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.mini_play_button,
             self.mini_prev_button,
             self.mini_next_button,
+            self.mini_restore_button,
         ):
             mini_bar_button.setStyleSheet(mini_bar_icon_button_qss)
-        for mini_bar_button in (self.mini_restore_button, self.mini_close_button):
+        for mini_bar_button in (self.mini_close_button,):
             mini_bar_button.setStyleSheet(mini_bar_text_button_qss)
         skip_banner_button_qss = build_player_control_button_qss(
             player_tokens,
@@ -15492,6 +15505,22 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _sync_mini_control_bar_content(self) -> None:
         """直播会话(含电视模式)没有"上一集/下一集/进度"的概念, 小窗里这三样换成频道名。"""
+        self.mini_title_label.setVisible(self._is_audio_mode)
+        if self._is_audio_mode:
+            title = ""
+            if self.session is not None:
+                item = self._current_play_item()
+                title = str(getattr(item, "title", "") or "").strip()
+                if not title:
+                    title = str(self.session.vod.vod_name or "").strip()
+            self.mini_title_label.setToolTip(title)
+            self.mini_title_label.setText(
+                self.mini_title_label.fontMetrics().elidedText(
+                    title or "正在播放",
+                    Qt.TextElideMode.ElideRight,
+                    380,
+                )
+            )
         live = self._is_live_session()
         for widget in (
             self.mini_prev_button,
@@ -15500,8 +15529,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.mini_time_label,
         ):
             widget.setHidden(live)
-        self.mini_channel_label.setHidden(not live)
-        if live:
+        self.mini_channel_label.setHidden(not live or self._is_audio_mode)
+        if live and not self._is_audio_mode:
             self.mini_channel_label.setText(self._mini_bar_channel_text())
 
     def _mini_bar_channel_text(self) -> str:

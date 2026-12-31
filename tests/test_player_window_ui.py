@@ -11877,9 +11877,15 @@ def test_player_window_audio_mode_uses_compact_window_and_restores_video(qtbot) 
     assert window._is_audio_mode is True
     assert window.video_widget.isHidden()
     assert not window.mini_control_bar.isHidden()
-    assert 38 <= window.mini_control_bar.height() <= 44
-    assert window.height() <= 60
+    assert 55 <= window.mini_control_bar.height() <= 65
+    assert window.height() <= 80
     assert window.mini_control_bar.geometry().size() == window.video_stack.size()
+    assert window.mini_title_label.text() == window.session.playlist[window.current_index].title
+    assert window.mini_restore_button.text() == ""
+    assert not window.mini_restore_button.icon().isNull()
+    window.session.playlist[window.current_index].title = "下一首"
+    window._sync_mini_control_bar_content()
+    assert window.mini_title_label.text() == "下一首"
 
     window.toggle_audio_mode()
 
