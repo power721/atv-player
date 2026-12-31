@@ -11924,6 +11924,16 @@ def test_player_window_mini_player_control_bar_hover_show_hide(qtbot) -> None:
     assert window.mini_control_bar.isHidden() is True
 
 
+def test_player_window_mini_control_bar_hides_on_entry_when_pointer_is_outside(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    QCursor.setPos(window.mapToGlobal(QPoint(-20, -20)))
+
+    window.enter_mini_player()
+
+    assert window._video_pointer_inside is False
+    assert window.mini_control_bar.isHidden() is True
+
+
 def test_player_window_mini_control_bar_stays_visible_while_paused(qtbot) -> None:
     # 用户定稿: 小窗里暂停时悬浮栏常显(暂停多半就是要操作它),
     # 光标静止、移出小窗这些"播放中才收起"的路径一律不生效

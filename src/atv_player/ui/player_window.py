@@ -15049,6 +15049,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._apply_visibility_state()
         self._settle_mini_player_geometry()
         self._show_mini_control_bar()
+        self._refresh_video_pointer_inside_state()
+        if self._video_pointer_inside:
+            self._handle_video_mouse_activity()
+        else:
+            self._hide_mini_control_bar()
         self._append_log("已进入小窗模式(双击或 Esc 恢复普通窗口)")
 
     def _settle_mini_player_geometry(self) -> None:
