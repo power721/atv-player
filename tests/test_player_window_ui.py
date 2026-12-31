@@ -9,6 +9,7 @@ from PySide6.QtGui import QAction, QColor, QContextMenuEvent, QCursor, QIcon, QI
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDoubleSpinBox, QLabel, QMenu, QPushButton, QSpinBox, QStyle, QStyleOptionComboBox, QTableWidget, QToolButton, QWidget
 from PySide6.QtWidgets import QSplitter, QToolTip
 from atv_player.controllers.player_controller import PlayerController, PlayerSession
+from atv_player.external_players import ExternalPlayer
 from atv_player.danmaku.models import DanmakuSourceGroup, DanmakuSourceOption, DanmakuSourceSearchResult
 from atv_player.metadata.cache import MetadataCache
 from atv_player.metadata.hydrator import MetadataHydrator
@@ -15146,7 +15147,8 @@ def test_player_window_shader_menu_lists_presets_and_persists_choice(qtbot) -> N
     assert saved == [True]
 
 
-def test_player_window_builds_video_context_menu_with_track_submenus(qtbot) -> None:
+def test_player_window_builds_video_context_menu_with_track_submenus(qtbot, monkeypatch) -> None:
+    monkeypatch.setattr(player_window_module, "detect_external_players", lambda: [])
     class FakeVideo:
         def load(self, url: str, pause: bool = False, start_seconds: int = 0) -> None:
             return None
@@ -16087,7 +16089,8 @@ def test_player_window_context_menu_position_actions_update_video_layer(qtbot) -
     assert window.video.secondary_subtitle_position_value == 45
 
 
-def test_player_window_context_menu_includes_primary_and_secondary_subtitle_size_submenus(qtbot) -> None:
+def test_player_window_context_menu_includes_primary_and_secondary_subtitle_size_submenus(qtbot, monkeypatch) -> None:
+    monkeypatch.setattr(player_window_module, "detect_external_players", lambda: [])
     class FakeVideo:
         def load(self, url: str, pause: bool = False, start_seconds: int = 0) -> None:
             return None
@@ -29622,3 +29625,24 @@ def test_player_window_interactive_notice_button_never_takes_focus(qtbot, monkey
     # 点击已生效(跳网页并收起提示条),焦点却没落到按钮上
     assert window.interactive_notice.isHidden() is True
     assert window.focusWidget() is not window.interactive_notice_button
+
+
+def test_player_window_context_menu_opens_current_item_in_detected_external_player(qtbot, monkeypatch) -> None:
+    player = ExternalPlayer("mpv", "mpv", "/usr/bin/mpv")
+    launched = []
+    monkeypatch.setattr(player_window_module, "detect_external_players", lambda: [player])
+    monkeypatch.setattr(player_window_module, "launch_external_player", lambda *args: launched.append(args))
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    window.open_session(make_player_session(start_index=1))
+
+    menu = window._build_video_context_menu()
+    submenu_action = next(action for action in menu.actions() if action.text() == "用外部播放器打开")
+    submenu = submenu_action.menu()
+    submenu.actions()[0].trigger()
+
+    assert len(launched) == 1
+    assert launched[0][0] == player
+    assert launched[0][1] == "http://m/2.m3u8"
+    assert launched[0][2] == "Episode 2"
+    assert window.is_playing is False

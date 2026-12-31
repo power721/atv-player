@@ -83,6 +83,7 @@ from atv_player.chapter_skip import (
     normalize_chapters,
     outro_skip_target,
 )
+from atv_player.external_players import detect_external_players, launch_external_player
 from atv_player.danmaku.cache import load_or_create_danmaku_ass_cache
 from atv_player.danmaku.generic import normalize_danmaku_episode_url
 from atv_player.danmaku.preferences import build_danmaku_tmdb_season_key, merged_source_preference
@@ -11728,6 +11729,15 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         menu.addMenu(self._build_subtitle_scale_menu(menu, title="主字幕大小", secondary=False))
         menu.addMenu(self._build_subtitle_scale_menu(menu, title="次字幕大小", secondary=True))
         menu.addMenu(self._build_audio_menu(menu))
+        current_item = self._current_play_item()
+        external_players = detect_external_players() if current_item is not None and current_item.url else []
+        if external_players:
+            external_menu = menu.addMenu("用外部播放器打开")
+            for external_player in external_players:
+                external_menu.addAction(
+                    external_player.name,
+                    lambda _checked=False, player=external_player: self._open_current_item_externally(player),
+                )
         menu.addMenu(self._build_subtitle_delay_menu(menu))
         menu.addMenu(self._build_audio_delay_menu(menu))
         menu.addMenu(self._build_picture_menu(menu))
@@ -11769,6 +11779,25 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._sync_always_on_top_controls(menu_action=always_on_top_action)
         menu.addAction("退出播放", self._return_to_main)
         return menu
+
+    def _open_current_item_externally(self, player) -> None:
+        item = self._current_play_item()
+        if item is None or not item.url:
+            self._append_log("当前播放项没有可用地址")
+            return
+        try:
+            launch_external_player(
+                player,
+                item.url,
+                item.media_title or item.title,
+                dict(item.headers or {}),
+            )
+        except (OSError, ValueError) as exc:
+            self._append_log(f"启动外部播放器失败: {exc}")
+            return
+        if self.is_playing:
+            self.toggle_playback()
+        self._append_log(f"已用 {player.name} 打开当前视频")
 
     def _current_play_item(self) -> PlayItem | None:
         if self.session is None or not self.session.playlist:
