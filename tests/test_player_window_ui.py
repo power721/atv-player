@@ -11930,6 +11930,9 @@ def test_player_window_audio_mode_button_moves_after_mini_button_when_wide(qtbot
 
     assert window.audio_mode_button.property("icon_name") == "headphones.svg"
     assert window.audio_mode_button.size() == window.mini_player_button.size()
+    assert window.audio_mode_button.property("use_tinted_icon") is True
+    assert window.mini_player_button.property("use_tinted_icon") is True
+    assert window.fullscreen_button.property("use_tinted_icon") is True
     assert window.player_control_group_layout.indexOf(window.audio_mode_button) == (
         window.player_control_group_layout.indexOf(window.mini_player_button) + 1
     )
