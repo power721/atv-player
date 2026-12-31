@@ -2689,14 +2689,17 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         )
 
     def _announce_position(self) -> None:
-        """界面隐藏/全屏时翻页、换章后报一下「章节 · 页码」;界面可见时标题栏和底栏本来就有。"""
+        """界面隐藏/全屏时显示全书章序与本章页码;界面可见时标题栏和底栏本来就有。"""
         session = self.session
         if self._chrome_visible or not self._pages or session is None:
             return
         if not 0 <= self.current_index < len(session.playlist):
             return
         chapter = playlist_item_display_title(session.playlist[self.current_index], "original")
-        self._show_position_toast(f"{chapter} · {self._page_index + 1} / {self._page_count}")
+        self._show_position_toast(
+            f"第 {self.current_index + 1} / {len(session.playlist)} 章 · {chapter} · "
+            f"{self._page_index + 1} / {self._page_count}"
+        )
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():

@@ -1360,7 +1360,7 @@ def test_manga_window_position_toast_appears_only_while_chrome_is_hidden(qtbot) 
     window.toggle_chrome()
     assert window.position_toast.text() == "已隐藏界面:右键或按 H 恢复"
     window._turn_page(-1)
-    assert window.position_toast.text() == "第1话 · 1 / 2"
+    assert window.position_toast.text() == "第 1 / 3 章 · 第1话 · 1 / 2"
     # 顶部居中;对鼠标透明,不挡下面的点击分区
     assert window.position_toast.y() < window.view_stack.height() // 2
     assert abs(window.position_toast.x() - (window.view_stack.width() - window.position_toast.width()) // 2) <= 1
@@ -1372,7 +1372,10 @@ def test_manga_window_position_toast_appears_only_while_chrome_is_hidden(qtbot) 
     window.toggle_chrome()
     assert window.position_toast.isHidden()
     window._turn_page(1)
-    assert (window.position_toast.isHidden(), window.position_toast.text()) == (True, "第1话 · 1 / 2")  # 没再改文字
+    assert (window.position_toast.isHidden(), window.position_toast.text()) == (
+        True,
+        "第 1 / 3 章 · 第1话 · 1 / 2",
+    )  # 没再改文字
 
 
 def test_manga_window_announces_the_ends_of_the_book(qtbot) -> None:
