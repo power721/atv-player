@@ -533,7 +533,7 @@ def test_manga_window_retries_failed_page_on_tap(qtbot) -> None:
     first = pages_of("c1")[0]
 
     loader.deliver(first, None)
-    assert status_text(window) == "图片加载失败,点击重试"
+    assert "自动重试" in status_text(window)
     QTest.mouseClick(window.page_view._viewport, Qt.MouseButton.LeftButton, pos=QPoint(10, 10))
     assert loader.requests.count(first) == 2
     loader.deliver(first, make_image(40, 60))
@@ -632,10 +632,32 @@ def test_manga_window_refetches_page_whose_prefetch_failed(qtbot) -> None:
     assert loader.prefetch_requests.count(second) == 1  # 这一次是前台请求
 
     loader.deliver(second, None)  # 当前页加载失败:压在旧页上提示可重试
-    assert status_text(window) == "图片加载失败,点击重试"
+    assert "自动重试" in status_text(window)
     assert window.page_view._image is not None
     loader.deliver(second, make_image(50, 70))
     assert window.page_view._image.size().width() == 50
+
+
+def test_manga_window_retries_current_page_twice_then_keeps_manual_retry(qtbot, monkeypatch) -> None:
+    monkeypatch.setattr(manga_window_module, "_PAGE_RETRY_DELAYS_MS", (20, 20))
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
+    window, loader, _controller = open_window(qtbot, session)
+    first, second, _third = pages_of("c1", 3)
+    loader.deliver(first, make_image(40, 60))
+    window._turn_page(1)
+
+    loader.deliver(second, None)
+    qtbot.waitUntil(lambda: loader.requests.count(second) == 2, timeout=1000)
+    loader.deliver(second, None)
+    qtbot.waitUntil(lambda: loader.requests.count(second) == 3, timeout=1000)
+    loader.deliver(second, None)
+
+    qtbot.waitUntil(lambda: status_text(window) == "图片加载失败,点击重试", timeout=1000)
+    qtbot.wait(80)
+    assert loader.requests.count(second) == 3
+
+    window._retry_current_page()
+    assert loader.requests.count(second) == 4
 
 
 def test_manga_window_refetches_page_evicted_from_loader_memory(qtbot) -> None:

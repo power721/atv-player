@@ -194,6 +194,8 @@ _LAST_PAGE = -1
 # 向前预取的页数:当前页之后的 12 张图都提前备好,翻过去时直接命中。
 # 本章剩下的不够 12 张时,差的部分从下一章的开头补齐,只到下一章为止(MangaWindow._prefetch_ahead)。
 _PRELOAD_PAGE_COUNT = 12
+# 当前阅读页发生瞬时错误时最多自动重试两次,预取页仍只在真正翻到时重试。
+_PAGE_RETRY_DELAYS_MS = (800, 2000)
 # 翻进正在预取的那一章时最多等预取这么久;超时(源站卡住)就自己再请求一次。
 _PREFETCH_JOIN_TIMEOUT_SECONDS = 10.0
 # 章节列表里同一章接连被点(双击的第二下、回车连发)时,这么久以内不重复请求源站;
@@ -927,6 +929,14 @@ class MangaContinuousView(_ReaderSurface):
         self._render_pass()
         self._sync_notice()
 
+    def retry_page(self, url: str) -> None:
+        """自动重试当前页时只重排这一张,不打断视口里其他已失败页的手动重试状态。"""
+        for index in self._indices_of.get(url, ()):
+            if self._states[index] == "failed":
+                self._states[index] = "idle"
+        self._render_pass()
+        self._sync_notice()
+
     # ── 翻页与定位 ────────────────────────────────────────────────────────
 
     def scroll_to_page(self, index: int, *, bottom: bool = False) -> None:
@@ -1335,6 +1345,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._prefetch_skipped: set[int] = set()
         # 本章内加载失败过的图片:不再作为预取自动重试,换章后清空。
         self._failed_pages: set[str] = set()
+        self._page_retry_attempts: dict[str, int] = {}
+        self._page_retry_url: str | None = None
         self._chrome_visible = True
         self._context_menu: QMenu | None = None  # 打开中的右键菜单(Esc 留给它自己关)
         self.help_dialog: ShortcutHelpDialog | None = None
@@ -1350,6 +1362,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._progress_timer.setInterval(600)
         self._progress_timer.setSingleShot(True)
         self._progress_timer.timeout.connect(self._report_progress)
+        self._page_retry_timer = QTimer(self)
+        self._page_retry_timer.setSingleShot(True)
+        self._page_retry_timer.timeout.connect(self._retry_active_page)
         self._build_ui()
         self._restore_reading_preferences()
         # 自动滚动:定时器把阅读区往下推;挂在应用上的过滤器负责"任何按键/点击即停"。
@@ -1955,6 +1970,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         session = self.session
         if session is None or not (0 <= index < len(session.playlist)):
             return
+        self._cancel_page_retry()
+        self._page_retry_attempts.clear()
         self._flush_progress()
         item = session.playlist[index]
         self.current_index = index
@@ -2193,6 +2210,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         index = min(max(0, int(index)), self._page_count - 1)
         moved = index != self._page_index
+        if moved:
+            self._cancel_page_retry()
         self._page_index = index
         # 这一页显示时停在哪头(往回翻落在末尾);图还没到时记着,等图到了再按它落位。
         self._anchor_bottom = bottom
@@ -2236,18 +2255,70 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _handle_page_loaded(self, _token: int, url: str, image: QImage | None) -> None:
         if image is None:
             self._failed_pages.add(url)
+        else:
+            self._page_retry_attempts.pop(url, None)
+            if self._page_retry_url == url:
+                self._cancel_page_retry()
         if self._continuous():
             # 连读:整章的页都排在同一列里,任何一页到了都要更新高度和位图。
             self.continuous_view.page_loaded(url, image)
+            if image is None:
+                if self._current_page_url() == url:
+                    self._schedule_page_retry(url)
+                return
             return
         if not self._pages or self._pages[self._page_index] != url:
             return  # 预取或已翻走的页;预取到的图已在加载器内存里,翻到时直接命中
         if image is None:
-            self.page_view.set_status("图片加载失败,点击重试", failed=True)
+            self._schedule_page_retry(url)
             return
         self.page_view.set_image(image, bottom=self._anchor_bottom)
 
+    def _current_page_url(self) -> str | None:
+        if not self._pages:
+            return None
+        index = self.continuous_view.current_page if self._continuous() else self._page_index
+        if 0 <= index < len(self._pages):
+            return self._pages[index]
+        return None
+
+    def _schedule_page_retry(self, url: str) -> None:
+        attempts = self._page_retry_attempts.get(url, 0)
+        if attempts >= len(_PAGE_RETRY_DELAYS_MS):
+            self._active_view().set_status("图片加载失败,点击重试", failed=True)
+            return
+        self._page_retry_attempts[url] = attempts + 1
+        self._page_retry_url = url
+        delay_ms = _PAGE_RETRY_DELAYS_MS[attempts]
+        delay_seconds = max(1, round(delay_ms / 1000))
+        self._active_view().set_status(
+            f"图片加载失败,{delay_seconds} 秒后自动重试 ({attempts + 1}/{len(_PAGE_RETRY_DELAYS_MS)})",
+            failed=True,
+        )
+        self._page_retry_timer.start(delay_ms)
+
+    def _retry_active_page(self) -> None:
+        url = self._page_retry_url
+        self._page_retry_url = None
+        if url is None or self._current_page_url() != url:
+            return
+        self._active_view().set_status("正在重试图片…")
+        if self._continuous():
+            self.continuous_view.retry_page(url)
+        else:
+            self._request_image(url, self._page_headers)
+
+    def _cancel_page_retry(self) -> None:
+        self._page_retry_timer.stop()
+        if self._page_retry_url is not None:
+            self._page_retry_attempts.pop(self._page_retry_url, None)
+        self._page_retry_url = None
+
     def _retry_current_page(self) -> None:
+        self._cancel_page_retry()
+        current_url = self._current_page_url()
+        if current_url is not None:
+            self._page_retry_attempts.pop(current_url, None)
         if not self._pages:
             # 章节本身没加载出来(解析失败/没有图片):点一下重新加载这一章,仍落到原来要读的页。
             if self.session is not None and 0 <= self.current_index < len(self.session.playlist):
@@ -2324,6 +2395,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _handle_continuous_page_changed(self, index: int) -> None:
         # 连读靠滚动阅读:视口顶到了哪一页,那一页就是当前页(进度、滑块、跨章预取都跟着它走)。
+        if index != self._page_index:
+            self._cancel_page_retry()
         self._page_index = index
         self._prefetch_ahead()
         self._update_controls()
