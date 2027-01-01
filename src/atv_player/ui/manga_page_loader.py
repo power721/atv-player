@@ -15,6 +15,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
@@ -37,8 +38,20 @@ MANGA_PAGE_CONCURRENCY = 4
 MANGA_PAGE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024
 # 磁盘上的原始字节缓存上限,超出后按最久未访问删到一半。
 MANGA_PAGE_DISK_LIMIT_BYTES = 512 * 1024 * 1024
+MAX_LOOKAHEAD_PAGES = 12
+_PREFETCH_BUDGET_BYTES = 96 * 1024 * 1024
 _PRUNE_EVERY_WRITES = 40
 _MAX_CACHEABLE_PAGE_BYTES = 64 * 1024 * 1024
+
+
+def _prefetch_budget(memory_limit_bytes: int) -> int:
+    # 给正在显示的页、回翻和渲染留出空间。部分平台不提供物理内存查询。
+    budget = min(_PREFETCH_BUDGET_BYTES, memory_limit_bytes // 2)
+    try:
+        physical_bytes = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return budget
+    return min(budget, physical_bytes // 32) if physical_bytes > 0 else budget
 
 
 def manga_page_cache_dir() -> Path:
@@ -163,6 +176,9 @@ class MangaPageLoader(QObject):
         self._memory_sizes: dict[str, int] = {}
         self._memory_bytes = 0
         self._memory_limit_bytes = memory_limit_bytes
+        self._prefetch_budget = _prefetch_budget(memory_limit_bytes)
+        self._download_seconds: float | None = None
+        self._page_bytes = 0
         # 排队中或在途的任务数,按图片地址计:同一页不重复下载。
         self._pending: dict[str, int] = {}
         self._writes_since_prune = 0
@@ -179,10 +195,27 @@ class MangaPageLoader(QObject):
         self._ensure_workers()
         self._jobs.put((token, image_url, dict(headers or {})), prefetch=prefetch)
 
-    def discard_prefetches(self) -> None:
+    @property
+    def lookahead_count(self) -> int:
+        """按近期下载耗时和解码后的页大小估算预取量,至少备两页。"""
+        with self._lock:
+            seconds = self._download_seconds or 0
+            page_bytes = self._page_bytes
+        limit = MAX_LOOKAHEAD_PAGES
+        if seconds >= 2:
+            limit = 3
+        elif seconds >= 1:
+            limit = 6
+        if page_bytes:
+            limit = min(limit, self._prefetch_budget // page_bytes)
+        return max(2, limit)
+
+    def discard_prefetches(self) -> list[str]:
         """作废还没开始的预取(读者已经翻走,那些页不用再下);正在下载的照常完成。"""
-        for image_url in self._jobs.discard_prefetches():
+        dropped = self._jobs.discard_prefetches()
+        for image_url in dropped:
             self._release(image_url)
+        return dropped
 
     def is_pending(self, image_url: str) -> bool:
         """这一页是否已排上队或正在下载/解码。"""
@@ -269,6 +302,7 @@ class MangaPageLoader(QObject):
         return image
 
     def _download(self, image_url: str, headers: dict[str, str] | None) -> bytes | None:
+        started = monotonic()
         try:
             response = self._get(
                 image_url,
@@ -281,6 +315,14 @@ class MangaPageLoader(QObject):
         except Exception as exc:  # noqa: BLE001 - httpx 的异常体系随版本变化,统一按失败处理
             logger.warning("Manga page download failed url=%s error=%s", _summarize_url(image_url), exc)
             return None
+        finally:
+            # 只统计实际网络请求,内存或磁盘命中不会冲淡慢网样本。
+            elapsed = monotonic() - started
+            with self._lock:
+                if self._download_seconds is None:
+                    self._download_seconds = elapsed
+                else:
+                    self._download_seconds = (3 * self._download_seconds + elapsed) / 4
         return response.content
 
     def _memory_get(self, key: str) -> QImage | None:
@@ -293,6 +335,8 @@ class MangaPageLoader(QObject):
     def _memory_put(self, key: str, image: QImage) -> None:
         size = max(1, image.sizeInBytes())
         with self._lock:
+            # 大图立即收紧预取范围,随后按较小的页逐渐恢复。
+            self._page_bytes = max(size, (3 * self._page_bytes + size) // 4)
             if size > self._memory_limit_bytes:
                 # 单页就超限的超长条漫不常驻,下次从磁盘缓存重新解码。
                 return

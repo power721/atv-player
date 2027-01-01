@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QContextMenuEvent, QImage, QKeyEvent, QKeySequ
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMenu
 
+import atv_player.ui.manga_page_loader as page_loader_module
 import atv_player.ui.manga_window as manga_window_module
 from atv_player.controllers.player_controller import PlayerController, PlayerSession
 from atv_player.models import (
@@ -46,6 +47,7 @@ class FakePageLoader(QObject):
     """按真实加载器的契约记账:请求后即在途,送达(成功或失败)后离队;还没送达的预取可被作废。"""
 
     loaded = Signal(int, str, object)
+    lookahead_count = 12
 
     def __init__(self) -> None:
         super().__init__()
@@ -63,9 +65,9 @@ class FakePageLoader(QObject):
             self.prefetch_requests.append(image_url)
         self.pending.add(image_url)
 
-    def discard_prefetches(self) -> None:
-        # 桩里的请求一发出就算在途:只有真实加载器才会丢弃"还没开始"的预取,那条路径见集成用例。
-        return None
+    def discard_prefetches(self) -> list[str]:
+        # 桩里的请求一发出就算在途。
+        return []
 
     def is_pending(self, image_url: str) -> bool:
         return image_url in self.pending
@@ -2305,6 +2307,57 @@ def open_continuous_window(qtbot, loader, session: PlayerSession):
     window.open_session(session)
     qtbot.waitUntil(lambda: window.continuous_view._width > 0, timeout=3000)
     return window, window.continuous_view
+
+
+def test_page_loader_limits_prefetch_by_network_time_and_decoded_size(qtbot, tmp_path, monkeypatch) -> None:
+    first, second = pages_of("c1")
+    get = FakeGet({first: _png_bytes(40, 60), second: _png_bytes(400, 600)})
+    loader = MangaPageLoader(cache_dir=tmp_path, get=get, memory_limit_bytes=8 * 1024 * 1024)
+    times = iter([0, 1.5, 2, 3.5])
+    monkeypatch.setattr(page_loader_module, "monotonic", lambda: next(times))
+
+    assert loader.lookahead_count == 12
+    loader.load(first)
+    assert loader.lookahead_count == 6
+    loader.load(second)
+    assert loader.lookahead_count == 4
+    loader.load(first)
+    assert loader.lookahead_count == 4
+
+
+def test_single_page_reading_limits_next_chapter_lookahead_after_slow_download(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2"), pages=20)
+    window, loader, _controller = open_window(qtbot, session)
+    loader.lookahead_count = 3
+    loader.deliver(pages_of("c1", 20)[0], make_image(40, 58))
+    window._turn_page_to(18)
+    next_chapter = pages_of("c2", 20)
+    assert [url for url in loader.prefetch_requests if url in next_chapter] == next_chapter[:2]
+
+
+def test_continuous_reading_reschedules_dropped_pages_when_scrolling(qtbot) -> None:
+    class QueuedLoader(FakePageLoader):
+        def discard_prefetches(self) -> list[str]:
+            dropped = self.pending.intersection(self.prefetch_requests)
+            self.pending.difference_update(dropped)
+            return list(dropped)
+
+    loader = QueuedLoader()
+    urls = pages_of("c1", 20)
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=20)
+    window, view = open_continuous_window(qtbot, loader, session)
+    assert urls[10] in loader.pending
+    loader.lookahead_count = 2
+    loader.deliver(urls[0], make_image(40, 58))
+    assert urls[10] not in loader.pending
+    assert urls[1] in loader.pending
+
+    window._turn_page_to(10)
+    assert urls[10] in loader.pending
+    loader.lookahead_count = 12
+    loader.deliver(urls[10], make_image(40, 58))
+    assert urls[19] in loader.pending
+    assert 10 in view._tiled
 
 
 def test_continuous_reading_does_not_request_a_page_again_while_its_result_awaits_delivery(qtbot) -> None:

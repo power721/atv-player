@@ -65,7 +65,7 @@ from atv_player.episode_titles import playlist_item_display_title
 from atv_player.ui.async_guard import AsyncGuardMixin
 from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
 from atv_player.ui.icon_cache import load_icon, tint_icon
-from atv_player.ui.manga_page_loader import MangaPageLoader
+from atv_player.ui.manga_page_loader import MAX_LOOKAHEAD_PAGES, MangaPageLoader
 from atv_player.ui.poster_loader import _decode_image_from_bytes
 from atv_player.ui.theme import (
     build_combobox_popup_qss,
@@ -191,9 +191,6 @@ _WHEEL_TURN_INTERVAL_SECONDS = 0.2
 _TAP_DRAG_TOLERANCE = 6
 # _pending_page 的哨兵:章节图片页还没拿到时表示"落在末页"。
 _LAST_PAGE = -1
-# 向前预取的页数:当前页之后的 12 张图都提前备好,翻过去时直接命中。
-# 本章剩下的不够 12 张时,差的部分从下一章的开头补齐,只到下一章为止(MangaWindow._prefetch_ahead)。
-_PRELOAD_PAGE_COUNT = 12
 # 当前阅读页发生瞬时错误时最多自动重试两次,预取页仍只在真正翻到时重试。
 _PAGE_RETRY_DELAYS_MS = (800, 2000)
 # 翻进正在预取的那一章时最多等预取这么久;超时(源站卡住)就自己再请求一次。
@@ -222,7 +219,7 @@ _MODE_CONTINUOUS = "continuous"
 # 连读:视口上下各一屏以内提前渲染位图,远于两屏的释放位图、只留高度。
 _CONTINUOUS_RENDER_MARGIN = 1.0
 _CONTINUOUS_RELEASE_MARGIN = 2.0
-# 连读:当前页前 6 页到后 12 页(即向前预取的页数)都在加载窗口内。
+# 连读时最多向后保留 6 页供回翻。
 _CONTINUOUS_LOAD_BEHIND = 6
 _CONTINUOUS_SCROLL_SETTLE_SECONDS = 0.6
 # 连读:图片解码前按这个高宽比预留高度(常见漫画页约 1.4),解码后换成真实高度。
@@ -808,6 +805,7 @@ class MangaContinuousView(_ReaderSurface):
         self._width = 0  # 列宽(视口宽 × 缩放)
         self._mode = _MODE_AUTO
         self._current = 0
+        self._lookahead_count = MAX_LOOKAHEAD_PAGES
         # 排好版之后要落在哪一页的哪一头:阅读区还没显示出来时视口宽为 0,要等首次排版再落位。
         self._landing: tuple[int, bool] = (0, False)
         self._pending_shift = 0  # 视口上方内容的高度变了,布局更新后要补的滚动量
@@ -830,6 +828,15 @@ class MangaContinuousView(_ReaderSurface):
     def current_page(self) -> int:
         return self._current
 
+    def set_lookahead_count(self, count: int, dropped: list[str]) -> None:
+        self._lookahead_count = count
+        # 只重置确实从队列撤下的页。已解码的结果还可能在主线程的事件队列里。
+        for url in dropped:
+            for index in self._indices_of.get(url, ()):
+                if self._states[index] == "loading":
+                    self._states[index] = "idle"
+        self._ensure_loaded()
+
     def set_mode(self, mode: str) -> None:
         if mode == self._mode:
             return
@@ -841,9 +848,12 @@ class MangaContinuousView(_ReaderSurface):
 
     # ── 整章内容 ──────────────────────────────────────────────────────────
 
-    def set_pages(self, urls, headers=None, *, start: int = 0, at_end: bool = False) -> None:
+    def set_pages(
+        self, urls, headers=None, *, start: int = 0, at_end: bool = False, lookahead_count: int = MAX_LOOKAHEAD_PAGES
+    ) -> None:
         """排一章。``start`` 是落点页;``at_end`` 落在该页末尾(往回跨章时接着上一章结尾读)。"""
         self.clear()
+        self._lookahead_count = lookahead_count
         self._urls = list(urls)
         self._headers = dict(headers or {})
         count = len(self._urls)
@@ -1123,19 +1133,21 @@ class MangaContinuousView(_ReaderSurface):
                     self._mark_ready(index, image)
 
     def _ensure_loaded(self) -> None:
-        """当前页前 6 页到后 12 页都在加载窗口内;视口里的页按前台请求,其余作为预取。
+        """预取范围随加载器调整,视口内的页始终按前台请求。
 
         每页同时只挂一个请求:loading 的页结果迟早送得到(还在排队、在途,或已解码等主线程送达),再要一遍只是
         多解码一次。已解码的页也不在这里重取——加载器内存装不下整个窗口时(大页、长条漫),页会互相挤掉,
         在这里重取就是无休止地重新解码;滚到视口附近、真要画它时由 _render 放回 idle 再取。
         """
-        if self._loader is None or not self._urls:
+        if self._loader is None or not self._urls or self._width <= 0:
             return
         top = self._scroll.verticalScrollBar().value()
-        bottom = top + self._viewport.height()
-        first = max(0, self._current - _CONTINUOUS_LOAD_BEHIND)
-        last = min(len(self._urls), self._current + _PRELOAD_PAGE_COUNT + 1)
-        for index in range(first, last):
+        bottom = top + max(1, self._viewport.height())
+        behind = min(_CONTINUOUS_LOAD_BEHIND, self._lookahead_count)
+        visible = range(self._page_at(top), self._page_at(bottom - 1) + 1)
+        nearby = range(max(0, self._current - behind), min(len(self._urls), self._current + self._lookahead_count + 1))
+        # 跳页落位前视口可能还在远处,只取两段的并集,可见页优先。
+        for index in dict.fromkeys((*visible, *nearby)):
             url = self._urls[index]
             # 同一张图排在好几页上:别的页已经在要(或已经要到)就不再要
             if any(self._states[other] != "idle" for other in self._indices_of[url]):
@@ -1143,8 +1155,7 @@ class MangaContinuousView(_ReaderSurface):
             self._states[index] = "loading"
             if self._loader.is_pending(url):
                 continue  # 单页阅读区已经为这张图排了请求(刚切到连读):结果送达时一起落位
-            visible = self._top(index) < bottom and self._top(index) + self._heights[index] > top
-            self._loader.request(0, url, self._headers, prefetch=not visible)
+            self._loader.request(0, url, self._headers, prefetch=index not in visible)
 
     def _on_scrolled(self) -> None:
         if self._relayouting:
@@ -1357,6 +1368,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._connect_async_signal(self._signals.chapter_loaded, self._handle_chapter_loaded)
         self._connect_async_signal(self._signals.chapter_prefetched, self._handle_chapter_prefetched)
         self._page_loader = page_loader or MangaPageLoader()
+        self._active_lookahead_count = self._page_loader.lookahead_count
         self._connect_async_signal(self._page_loader.loaded, self._handle_page_loaded)
         self._progress_timer = QTimer(self)
         self._progress_timer.setInterval(600)
@@ -2035,7 +2047,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         page = self._page_count - 1 if self._pending_page < 0 else min(self._pending_page, self._page_count - 1)
         at_end = self._pending_page < 0
         if self._continuous():
-            self.continuous_view.set_pages(self._pages, self._page_headers, start=page, at_end=at_end)
+            self.continuous_view.set_pages(
+                self._pages, self._page_headers, start=page, at_end=at_end, lookahead_count=self._active_lookahead_count
+            )
         self._set_page(page, report=False, bottom=at_end)
         self._report_progress()
         self._announce_position()
@@ -2228,10 +2242,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self.page_view.set_status("加载中…")
             else:
                 self.page_view.set_image(image, bottom=bottom)
-            # 相邻页后台预取:当前页之后 12 张(下一页排最前),翻到时直接命中;上一页也备着,往回翻同样不等。
-            for offset in (1, -1, *range(2, _PRELOAD_PAGE_COUNT + 1)):
-                if 0 <= index + offset < self._page_count:
-                    self._request_page(index + offset, prefetch=True)
+            self._prefetch_single_pages()
         self._prefetch_ahead()
         self._update_controls()
         if moved:
@@ -2259,13 +2270,11 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._page_retry_attempts.pop(url, None)
             if self._page_retry_url == url:
                 self._cancel_page_retry()
+        self._refresh_prefetch_window()
         if self._continuous():
-            # 连读:整章的页都排在同一列里,任何一页到了都要更新高度和位图。
             self.continuous_view.page_loaded(url, image)
-            if image is None:
-                if self._current_page_url() == url:
-                    self._schedule_page_retry(url)
-                return
+            if image is None and self._current_page_url() == url:
+                self._schedule_page_retry(url)
             return
         if not self._pages or self._pages[self._page_index] != url:
             return  # 预取或已翻走的页;预取到的图已在加载器内存里,翻到时直接命中
@@ -2346,7 +2355,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if self._continuous():
             self.view_stack.setCurrentWidget(self.continuous_view)
             if self._pages:
-                self.continuous_view.set_pages(self._pages, self._page_headers, start=self._page_index)
+                self.continuous_view.set_pages(
+                    self._pages, self._page_headers, start=self._page_index, lookahead_count=self._active_lookahead_count
+                )
         else:
             self.view_stack.setCurrentWidget(self.page_view)
             if self._pages:
@@ -2403,7 +2414,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._schedule_progress()
 
     def _prefetch_ahead(self) -> None:
-        """备好当前页之后 12 张图里落在本章之外的部分:从下一章的开头补齐。
+        """按预取范围备好后续图,本章不够时从下一章开头补齐。
 
         本章之内的那部分由阅读区自己预取(单页: _set_page;连读: MangaContinuousView)。
         只看下一章:它也不够时就预取到它的末页为止,不去解析更后面的章——短章节的源每章都补不满,
@@ -2412,9 +2423,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         session = self.session
         if session is None or not self._pages:
             return
-        wanted = _PRELOAD_PAGE_COUNT - (self._page_count - 1 - self._page_index)
+        wanted = self._active_lookahead_count - (self._page_count - 1 - self._page_index)
         if wanted <= 0:
-            return  # 本章还够 12 张
+            return
         target = self.current_index + 1
         if target >= len(session.playlist):
             return  # 已经是最后一章
@@ -2425,6 +2436,25 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         for url in item.manga_pages[:wanted]:
             self._request_image(url, item.headers, prefetch=True)
+
+    def _prefetch_single_pages(self) -> None:
+        # 下一页优先,同时备好上一页供回翻。
+        for offset in (1, -1, *range(2, self._active_lookahead_count + 1)):
+            target = self._page_index + offset
+            if 0 <= target < self._page_count:
+                self._request_page(target, prefetch=True)
+
+    def _refresh_prefetch_window(self) -> None:
+        count = self._page_loader.lookahead_count
+        if count == self._active_lookahead_count or not self._pages:
+            return
+        dropped = self._page_loader.discard_prefetches() if count < self._active_lookahead_count else []
+        self._active_lookahead_count = count
+        if self._continuous():
+            self.continuous_view.set_lookahead_count(count, dropped)
+        else:
+            self._prefetch_single_pages()
+        self._prefetch_ahead()
 
     def _prefetch_chapter(self, index: int) -> None:
         """后台解析下一章的图片列表,预取它开头的页要用。已在途、本章内解析失败过、或没有加载器时不动。"""
@@ -2472,7 +2502,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             # 本章内不再重试这一章(解析失败,或解析出来没有图片);翻过去时按普通加载重新请求
             self._prefetch_skipped.add(index)
             return
-        # 图片列表到了:接着补齐当前页之后 12 张。读者已经翻走的话,按新的位置重新算。
+        # 图片列表到了:按最新阅读位置和预取范围补齐。
         self._prefetch_ahead()
 
     def _update_controls(self) -> None:
