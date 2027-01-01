@@ -3058,21 +3058,17 @@ def test_mini_progress_follows_hidden_reader_and_can_be_disabled(qtbot) -> None:
     assert bar.isHidden()
 
 
-def test_slider_preview_only_prefetches_after_pause_and_waits_for_release(qtbot) -> None:
+def test_slider_applies_the_landing_page_after_pausing_during_drag(qtbot) -> None:
     window, loader, _ = open_window(qtbot, make_session(resolved=("c1",), pages=40))
     slider = window.page_slider
     slider.setSliderDown(True)
     slider.setValue(19)
-    assert window.preview_caption.text() == "20 / 40 · 50%"
-    assert not window.slider_preview.isHidden()
-    url = pages_of("c1", 40)[19]
-    qtbot.waitUntil(lambda: url in loader.prefetch_requests)
-    loader.deliver(url, make_image(400, 600))
-    assert not window.preview_image.pixmap().isNull()
+    assert window.page_label.text() == "20 / 40"
     assert window._page_index == 0
+    qtbot.waitUntil(lambda: window._page_index == 19, timeout=2000)
+    url = pages_of("c1", 40)[19]
+    assert url not in loader.prefetch_requests
     slider.setSliderDown(False)
-    assert window.slider_preview.isHidden()
-    assert window._page_index == 19
     assert loader.requests.count(url) == 1
 
 

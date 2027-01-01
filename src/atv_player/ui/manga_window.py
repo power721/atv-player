@@ -1636,20 +1636,6 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.prev_page_button.clicked.connect(lambda: self._turn_page(-1))
         self.next_page_button.clicked.connect(lambda: self._turn_page(1))
         self.next_chapter_button.clicked.connect(lambda: self._turn_chapter(1))
-        self.slider_preview = QFrame(self.view_stack)
-        self.slider_preview.setObjectName("mangaSliderPreview")
-        self.slider_preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        preview_layout = QVBoxLayout(self.slider_preview)
-        preview_layout.setContentsMargins(8, 8, 8, 8)
-        self.preview_image = QLabel()
-        self.preview_image.setFixedSize(112, 148)
-        self.preview_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_caption = QLabel()
-        self.preview_caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview_layout.addWidget(self.preview_image, 0, Qt.AlignmentFlag.AlignHCenter)
-        preview_layout.addWidget(self.preview_caption)
-        self.slider_preview.hide()
-        self.page_slider.sliderPressed.connect(self._show_slider_preview)
         self.page_slider.valueChanged.connect(self._on_page_slider_changed)
         self.page_slider.sliderReleased.connect(self._apply_slider_page)
         # 拖动滑块时经过的页不逐页翻:松手(或停顿这么久)后才真正跳到落点。
@@ -1976,10 +1962,6 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 那样画不了半透明子控件):浮层压在漫画内容上,能少遮一点是一点,文字仍不透明。
         toast_background = QColor(player_tokens.player_overlay_bg)
         toast_background.setAlphaF(_TOAST_BACKGROUND_OPACITY)
-        self.slider_preview.setStyleSheet(
-            f"QFrame#mangaSliderPreview {{ background: {player_tokens.player_overlay_bg}; border-radius: 8px; }}"
-            f"QLabel {{ color: {player_tokens.player_text_on_dark}; background: transparent; }}"
-        )
         self.position_toast.setStyleSheet(
             f"QLabel#mangaPositionToast {{ background-color: {toast_background.name(QColor.NameFormat.HexArgb)};"
             f" border: 1px solid {player_tokens.player_button_border}; border-radius: 16px;"
@@ -2048,7 +2030,6 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_index = 0
         self._pending_page = 0
         self._resume_fraction = 0.0
-        self.slider_preview.hide()
         self._slider_apply_timer.stop()
         # 换了会话:旧会话的在途预取结果按令牌丢弃,这里只需清掉登记。
         self._chapter_prefetches.clear()
@@ -2274,7 +2255,6 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         session = self.session
         if session is None or not (0 <= index < len(session.playlist)):
             return
-        self.slider_preview.hide()
         self._slider_apply_timer.stop()
         self._cancel_page_retry()
         self._page_retry_attempts.clear()
@@ -2517,41 +2497,11 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 拖动过程中只更新页码文字;松手或停顿后才真正翻页(_apply_slider_page)。
         # 否则经过的每一页都会请求一遍,落点那一页要排在它们后面才轮得到。
         self.page_label.setText(f"{value + 1} / {self._page_count}")
-        if self.page_slider.isSliderDown():
-            self._show_slider_preview()
         self._slider_apply_timer.start()
-
-    def _show_slider_preview(self) -> None:
-        index = self.page_slider.value()
-        if not self._chrome_visible or not 0 <= index < self._page_count:
-            return
-        url = self._pages[index]
-        image = self._page_loader.cached_image(url)
-        if image is None:
-            self.preview_image.setText("加载失败" if url in self._failed_pages else "加载中…")
-        else:
-            thumb = image.scaled(
-                self.preview_image.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
-            )
-            self.preview_image.setPixmap(QPixmap.fromImage(thumb))
-        self.preview_caption.setText(f"{index + 1} / {self._page_count} · {(index + 1) / self._page_count:.0%}")
-        preview = self.slider_preview
-        preview.adjustSize()
-        x = round(self.page_slider.width() * index / max(1, self._page_count - 1))
-        center = self.view_stack.mapFromGlobal(self.page_slider.mapToGlobal(QPoint(x, 0))).x()
-        left = min(self.view_stack.width() - preview.width(), center - preview.width() // 2)
-        preview.move(max(0, left), max(0, self.view_stack.height() - preview.height() - 8))
-        preview.show()
-        preview.raise_()
 
     def _apply_slider_page(self) -> None:
         self._slider_apply_timer.stop()
         value = self.page_slider.value()
-        if self.page_slider.isSliderDown() and self._pages:
-            # 拖动停顿后只预取缩略图所需的页,松手才改变阅读位置。
-            self._request_page(value, prefetch=True)
-            return
-        self.slider_preview.hide()
         if self._pages and value != self._page_index:
             self._set_page(value)
 
@@ -2611,8 +2561,6 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self._cancel_page_retry()
         if image is not None and self._current_page_url() == url:
             self._schedule_progress()
-        if self.page_slider.isSliderDown() and self._pages and self._pages[self.page_slider.value()] == url:
-            self._show_slider_preview()
         self.page_slider.update()
         self._refresh_prefetch_window()
         if self._continuous():
@@ -3188,7 +3136,6 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _set_chrome_visible(self, visible: bool) -> None:
         self._chrome_visible = visible
-        self.slider_preview.hide()
         self.sidebar.setVisible(visible)
         self._update_mini_progress()
         self.bottom_bar.setVisible(visible)
