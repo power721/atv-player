@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -1563,6 +1564,23 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.volume_combo = QComboBox()
         self.volume_combo.setVisible(False)
         self.volume_combo.currentIndexChanged.connect(self._on_volume_changed)
+        self.chapter_search = QLineEdit()
+        self.chapter_search.setPlaceholderText("搜索章节或序号")
+        self.chapter_search.setClearButtonEnabled(True)
+        self.chapter_search.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.chapter_search.textChanged.connect(self._filter_chapters)
+        self.chapter_search.returnPressed.connect(self._open_search_result)
+        self.chapter_search.installEventFilter(self)
+        self.reverse_chapters = QPushButton("倒序")
+        self.reverse_chapters.setToolTip("切换章节列表顺序")
+        self.reverse_chapters.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reverse_chapters.setCheckable(True)
+        self.reverse_chapters.toggled.connect(self._reverse_chapter_order)
+        self._chapter_items: dict[int, QListWidgetItem] = {}
+        search_row = QHBoxLayout()
+        search_row.setSpacing(4)
+        search_row.addWidget(self.chapter_search, 1)
+        search_row.addWidget(self.reverse_chapters)
         self.chapter_list = QListWidget()
         self.chapter_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.chapter_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1629,6 +1647,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         sidebar_layout.addWidget(self.volume_combo)
         sidebar_layout.addLayout(chapter_progress_row)
         sidebar_layout.addWidget(self.chapter_progress_bar)
+        sidebar_layout.addLayout(search_row)
         sidebar_layout.addWidget(self.chapter_list, 1)
         sidebar_layout.addWidget(self.synopsis_panel)
 
@@ -1692,6 +1711,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # PageUp/Down 换章。
         # 键名写 "PgUp"/"PgDown":"PageUp"/"PageDown" 不是合法键名,会被静默解析成未知键,快捷键永远不触发。
         bindings = (
+            ("Ctrl+F", self._focus_chapter_search),
             ("Left", lambda: self._jump_page(-1)),
             ("PgUp", lambda: self._step_chapter(-1)),
             ("Backspace", lambda: self._turn_page(-1)),
@@ -1981,9 +2001,19 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _render_chapters(self) -> None:
         session = self.session
+        self._chapter_items.clear()
         self.chapter_list.clear()
-        for item in session.playlist if session is not None else []:
-            self.chapter_list.addItem(QListWidgetItem(playlist_item_display_title(item, "original") or "—"))
+        self.chapter_search.clear()
+        chapters = session.playlist if session is not None else []
+        self.chapter_search.setVisible(bool(chapters))
+        self.reverse_chapters.setVisible(bool(chapters))
+        order = range(len(chapters))
+        for index in reversed(order) if self.reverse_chapters.isChecked() else order:
+            title = playlist_item_display_title(chapters[index], "original") or "—"
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            self.chapter_list.addItem(item)
+            self._chapter_items[index] = item
 
         self._refresh_chapter_marks()
 
@@ -2012,7 +2042,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _mark_chapter(self, index: int, reading: bool) -> None:
         # 方向键只移动列表选中行,阅读标记跟着实际打开的章节走。
-        item = self.chapter_list.item(index)
+        item = self._chapter_items.get(index)
         if item is None:
             return
         font = item.font()
@@ -2026,14 +2056,43 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, item.toolTip())
 
     def _locate_current_chapter(self) -> None:
-        item = self.chapter_list.item(self.current_index)
+        self.chapter_search.clear()
+        item = self._chapter_items.get(self.current_index)
         if item is not None:
             self.chapter_list.setCurrentItem(item)
             self.chapter_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
 
+    def _focus_chapter_search(self) -> None:
+        if not self._chrome_visible:
+            self._set_chrome_visible(True)
+        self.chapter_search.setFocus()
+        self.chapter_search.selectAll()
+
+    def _filter_chapters(self) -> None:
+        query = self.chapter_search.text().strip().casefold()
+        for index, item in self._chapter_items.items():
+            item.setHidden(query not in item.text().casefold() and query != str(index + 1))
+        if query:
+            match = next((item for i, item in self._chapter_items.items() if str(i + 1) == query), None)
+            match = match or next((item for item in self._chapter_items.values() if not item.isHidden()), None)
+            self.chapter_list.setCurrentItem(match)
+
+    def _open_search_result(self) -> None:
+        item = self.chapter_list.currentItem()
+        if item is not None and not item.isHidden():
+            self.chapter_list.setFocus()
+            self._on_chapter_clicked(item)
+
+    def _reverse_chapter_order(self, reverse: bool) -> None:
+        self.reverse_chapters.setText("正序" if reverse else "倒序")
+        query = self.chapter_search.text()
+        self._render_chapters()
+        self._locate_current_chapter()
+        self.chapter_search.setText(query)
+
     def _on_chapter_clicked(self, item: QListWidgetItem) -> None:
-        row = self.chapter_list.row(item)
-        if row < 0:
+        row = item.data(Qt.ItemDataRole.UserRole)
+        if row is None or row < 0:
             return
         # 双击的第二下、回车连发:这一章刚请求过、还在解析,不重复请求源站。
         requested = self._chapter_requested
@@ -2174,9 +2233,13 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         count = self.chapter_list.count()
         if count <= 0:
             return
-        row = min(count - 1, max(0, self.chapter_list.currentRow() + direction))
-        self.chapter_list.setCurrentRow(row)
-        self.chapter_list.scrollToItem(self.chapter_list.item(row))
+        row = self.chapter_list.currentRow() + direction
+        while 0 <= row < count:
+            if not self.chapter_list.isRowHidden(row):
+                self.chapter_list.setCurrentRow(row)
+                self.chapter_list.scrollToItem(self.chapter_list.item(row))
+                return
+            row += direction
 
     # ── 自动滚动 ──────────────────────────────────────────────────────────
 
@@ -2881,6 +2944,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt 虚函数命名
         # 隐藏界面、进出全屏时窗口尺寸不变,但阅读区变高变矮:浮层要跟着重新定位。
         # 基类一创建窗口就开始给子控件装这个过滤器,那时阅读区可能还没建出来。
+        if watched is getattr(self, "chapter_search", None) and event.type() == QEvent.Type.ShortcutOverride:
+            if event.key() == Qt.Key.Key_Escape:
+                self.chapter_search.clear()
+                self.chapter_list.setFocus()
+            event.accept()
+            return True
         if watched is getattr(self, "view_stack", None) and event.type() == QEvent.Type.Resize:
             self._position_toast()
         return super().eventFilter(watched, event)

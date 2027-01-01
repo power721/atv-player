@@ -3021,3 +3021,22 @@ def test_read_chapter_marker_requires_reaching_end_and_survives_reopening(qtbot)
     reopened, _, _ = open_window(qtbot, make_session(resolved=("c1", "c2")))
     assert reopened.chapter_list.item(1).toolTip() == "已读"
     assert reopened.chapter_list.item(2).toolTip() == ""
+
+
+def test_chapter_search_and_sort_keep_the_original_reading_order(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"))
+    window, loader, _ = open_window(qtbot, session)
+    window.reverse_chapters.click()
+    assert window.chapter_list.item(0).text() == "第3话"
+    assert window.chapter_list.currentRow() == 2
+    window.chapter_search.setText("不存在")
+    assert window.chapter_list.currentRow() == -1
+    window.chapter_search.setText("2")
+    assert window.chapter_list.isRowHidden(0)
+    window.chapter_search.returnPressed.emit()
+    assert window.current_index == 1
+    assert not window.chapter_search.text()
+    window._turn_chapter(1)
+    assert window.current_index == 2
+    assert window.chapter_list.currentRow() == 0
+    assert not window.chapter_list.item(0).icon().isNull()
