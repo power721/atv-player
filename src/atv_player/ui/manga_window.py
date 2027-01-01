@@ -35,6 +35,7 @@ from PySide6.QtGui import (
     QImage,
     QKeySequence,
     QMouseEvent,
+    QPainter,
     QPixmap,
     QShortcut,
     QWheelEvent,
@@ -1330,6 +1331,40 @@ class _ChapterPrefetch:
         self.error = ""
 
 
+class MangaPageSlider(QSlider):
+    """在滑块下沿标出本章各页的加载状态。"""
+
+    def __init__(self, loader) -> None:
+        super().__init__(Qt.Orientation.Horizontal)
+        self._loader = loader
+        self.pages: list[str] = []
+        self.failures: set[str] = set()
+        self.setMinimumHeight(24)
+        self.setToolTip("拖动预览本章页面 · 绿色已缓存 · 蓝色加载中 · 红色加载失败")
+
+    def page_status(self, url: str) -> str:
+        if self._loader.cached_image(url) is not None:
+            return "cached"
+        if self._loader.is_pending(url):
+            return "loading"
+        return "failed" if url in self.failures else ""
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self.pages:
+            return
+        painter = QPainter(self)
+        colors = {"cached": QColor("#45c590"), "loading": QColor("#56a6ff"), "failed": QColor("#ff6767")}
+        step = self.width() / len(self.pages)
+        for i, url in enumerate(self.pages):
+            color = colors.get(self.page_status(url))
+            if color is not None:
+                left = round(i * step)
+                width = max(1, round((i + 1) * step) - left - int(step > 4))
+                painter.fillRect(left, self.height() - 3, width, 3, color)
+        painter.end()
+
+
 class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     """漫画阅读窗口。与播放窗口同款生命周期:回主界面只是隐藏并保留会话,再次进入直接续读。"""
 
@@ -1477,9 +1512,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.prev_page_button = QPushButton("上一页")
         self.prev_chapter_button.setToolTip("上一章 (Ctrl+← / PageUp)")
         self.prev_page_button.setToolTip("上一页 (Backspace / ↑):长页或连读时先翻一屏,到头才翻页;← 直接跳上一张")
-        self.page_slider = QSlider(Qt.Orientation.Horizontal)
+        self.page_slider = MangaPageSlider(self._page_loader)
         self.page_slider.setPageStep(1)
-        self.page_slider.setToolTip("拖动定位到本章页面")
+        self.page_slider.failures = self._failed_pages
         self.page_label = QLabel("— / —")
         self.next_page_button = QPushButton("下一页")
         self.next_chapter_button = QPushButton("下一章")
@@ -2478,11 +2513,13 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if prefetch and url in self._failed_pages:
             return
         self._page_loader.request(0, url, headers, prefetch=prefetch)
+        self.page_slider.update()
 
     def _handle_page_loaded(self, _token: int, url: str, image: QImage | None) -> None:
         if image is None:
             self._failed_pages.add(url)
         else:
+            self._failed_pages.discard(url)
             self._page_retry_attempts.pop(url, None)
             if self._page_retry_url == url:
                 self._cancel_page_retry()
@@ -2490,6 +2527,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._schedule_progress()
         if self.page_slider.isSliderDown() and self._pages and self._pages[self.page_slider.value()] == url:
             self._show_slider_preview()
+        self.page_slider.update()
         self._refresh_prefetch_window()
         if self._continuous():
             self.continuous_view.page_loaded(url, image)
@@ -2765,6 +2803,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         slider_held = self.page_slider.isSliderDown()
         shown_page = self.page_slider.value() if slider_held else self._page_index
         self.page_label.setText(f"{shown_page + 1} / {self._page_count}" if has_pages else "— / —")
+        self.page_slider.pages = self._pages
+        self.page_slider.update()
         self.page_slider.blockSignals(True)
         try:
             self.page_slider.setRange(0, max(0, self._page_count - 1))

@@ -3073,3 +3073,20 @@ def test_slider_preview_only_prefetches_after_pause_and_waits_for_release(qtbot)
     assert window.slider_preview.isHidden()
     assert window._page_index == 19
     assert loader.requests.count(url) == 1
+
+
+def test_slider_load_status_tracks_requests_failure_and_retry(qtbot) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",), pages=40))
+    first, second, *rest = pages_of("c1", 40)
+    status = window.page_slider.page_status
+    assert status(first) == "loading"
+    assert status(rest[-1]) == ""
+    loader.deliver(second, make_image(30, 40))
+    assert status(second) == "cached"
+    loader.deliver(first, None)
+    assert status(first) == "failed"
+    window._retry_current_page()
+    assert status(first) == "loading"
+    loader.deliver(first, make_image(30, 40))
+    assert status(first) == "cached"
+    assert first not in window._failed_pages
