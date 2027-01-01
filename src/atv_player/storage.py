@@ -494,6 +494,10 @@ def _normalize_manga_brightness(value: object) -> int:
     return level if level in {100, 80, 60, 40, 20} else 100
 
 
+def _normalize_manga_auto_read_mode(value: object) -> str:
+    return "scroll" if str(value).strip().lower() == "scroll" else "screen"
+
+
 def _normalize_manga_auto_scroll_speed(value: object) -> str:
     # 五个档位键要和 ui/manga_window.py 的 _AUTO_SCROLL_SPEEDS 保持一致(有测试交叉核对);
     # 漏掉一个的话,那一档选了也存不下来,重启就退回"中"。
@@ -662,6 +666,7 @@ class SettingsRepository:
                     manga_zoom REAL NOT NULL DEFAULT 1.0,
                     manga_background TEXT NOT NULL DEFAULT 'dark',
                     manga_brightness INTEGER NOT NULL DEFAULT 100,
+                    manga_auto_read_mode TEXT NOT NULL DEFAULT 'screen',
                     manga_auto_scroll_speed TEXT NOT NULL DEFAULT 'medium',
                     tv_mode_last_channel TEXT NOT NULL DEFAULT '',
                     tv_mode_last_channel_name TEXT NOT NULL DEFAULT '',
@@ -1134,6 +1139,10 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN manga_brightness INTEGER NOT NULL DEFAULT 100"
                 )
+            if "manga_auto_read_mode" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_auto_read_mode TEXT NOT NULL DEFAULT 'screen'"
+                )
             if "manga_auto_scroll_speed" not in columns:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN manga_auto_scroll_speed TEXT NOT NULL DEFAULT 'medium'"
@@ -1434,6 +1443,7 @@ class SettingsRepository:
                     manga_zoom,
                     manga_background,
                     manga_brightness,
+                    manga_auto_read_mode,
                     manga_auto_scroll_speed,
                     tv_mode_last_channel,
                     tv_mode_last_channel_name,
@@ -1560,6 +1570,7 @@ class SettingsRepository:
             manga_zoom,
             manga_background,
             manga_brightness,
+            manga_auto_read_mode,
             manga_auto_scroll_speed,
             tv_mode_last_channel,
             tv_mode_last_channel_name,
@@ -1736,6 +1747,7 @@ class SettingsRepository:
             manga_zoom=_normalize_manga_zoom(manga_zoom),
             manga_background=_normalize_manga_background(manga_background),
             manga_brightness=_normalize_manga_brightness(manga_brightness),
+            manga_auto_read_mode=_normalize_manga_auto_read_mode(manga_auto_read_mode),
             manga_auto_scroll_speed=_normalize_manga_auto_scroll_speed(manga_auto_scroll_speed),
             tv_mode_last_channel=str(tv_mode_last_channel or ""),
             tv_mode_last_channel_name=str(tv_mode_last_channel_name or ""),
@@ -1864,6 +1876,7 @@ class SettingsRepository:
                     manga_zoom = ?,
                     manga_background = ?,
                     manga_brightness = ?,
+                    manga_auto_read_mode = ?,
                     manga_auto_scroll_speed = ?,
                     tv_mode_last_channel = ?,
                     tv_mode_last_channel_name = ?,
@@ -2025,6 +2038,7 @@ class SettingsRepository:
                     _normalize_manga_zoom(config.manga_zoom),
                     _normalize_manga_background(config.manga_background),
                     _normalize_manga_brightness(config.manga_brightness),
+                    _normalize_manga_auto_read_mode(config.manga_auto_read_mode),
                     _normalize_manga_auto_scroll_speed(config.manga_auto_scroll_speed),
                     str(config.tv_mode_last_channel or ""),
                     str(config.tv_mode_last_channel_name or ""),

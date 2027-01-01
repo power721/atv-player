@@ -209,7 +209,10 @@ _PREFETCH_JOIN_TIMEOUT_SECONDS = 10.0
 _CHAPTER_REQUEST_DEBOUNCE_SECONDS = 1.0
 # 沉浸阅读(界面隐藏/全屏)时鼠标停住这么久就隐藏指针,一动即恢复;与播放窗口一致。
 _CURSOR_HIDE_DELAY_MS = 2000
-# 自动滚动:每 16ms 滚一帧,每帧位移 = 速度 × 间隔(小数累加,攒够 1 像素才滚)。
+# 定时翻屏时只需定期检查可见图片是否就绪,不必每帧唤醒。
+_AUTO_READ_MODES = {"screen": "定时翻屏", "scroll": "匀速滚动"}
+_AUTO_READ_POLL_MS = 100
+# 匀速滚动:每 16ms 滚一帧,每帧位移 = 速度 × 间隔(小数累加,攒够 1 像素才滚)。
 # 速度按"每秒滚过视口高度的百分之几"定,不按像素:窗口大小、分辨率不同,同一档读起来节奏一样。
 # 最慢一档是 2026-12-27 之前的默认速度在 1080p 下的等效值(用户嫌慢,整体提了速)。
 _AUTO_SCROLL_INTERVAL_MS = 16
@@ -1658,9 +1661,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._undo_position: tuple[int, int, float] | None = None
         self._slider_jump_started = False
         self._read_chapters: set[str] = set()
-        # 阅读区外观与自动滚动速度(右键菜单里选);真实值在 _restore_reading_preferences 里从配置读出来。
+        # 阅读区外观与自动阅读设置(右键菜单里选);真实值在 _restore_reading_preferences 里从配置读出来。
         self._reader_background = _READER_DEFAULT_BACKGROUND
         self._reader_brightness_level = 100
+        self._auto_read_mode = "screen"
         self._auto_scroll_speed_choice = _AUTO_SCROLL_DEFAULT_SPEED
         # 在途/刚完成的"下一章预取",按章节下标:翻进同一章时等它,不重复请求源站。
         self._chapter_prefetches: dict[int, _ChapterPrefetch] = {}
@@ -1693,13 +1697,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_retry_timer.timeout.connect(self._retry_active_page)
         self._build_ui()
         self._restore_reading_preferences()
-        # 自动滚动:定时器把阅读区往下推;挂在应用上的过滤器负责"任何按键/点击即停"。
+        # 自动阅读:定时器负责翻屏或滚动;挂在应用上的过滤器负责"任何按键/点击即停"。
         self._auto_scroll_timer = QTimer(self)
         self._auto_scroll_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._auto_scroll_timer.setInterval(_AUTO_SCROLL_INTERVAL_MS)
         self._auto_scroll_timer.timeout.connect(self._auto_scroll_tick)
         self._auto_scroll_carry = 0.0
-        # 整页可见、没得滚时开始停留的时刻;None = 还在滚。
+        # 当前屏内容就绪后开始计时,加载时间不计入阅读时间。
         self._auto_scroll_dwell_since: float | None = None
         self._auto_scroll_filter = _AutoScrollInterruptFilter(self._stop_auto_scroll)
         self._install_shortcuts()
@@ -1997,7 +2000,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.continuous_view.set_zoom(zoom)
         self.zoom_label.setText(f"{round(zoom * 100)}%")
         self.view_stack.setCurrentWidget(self.continuous_view if self._continuous() else self.page_view)
-        # 背景色、亮度、自动滚动速度没有常驻控件,右键菜单里选;这里读出来备着。
+        # 背景色、亮度、自动阅读设置没有常驻控件,右键菜单里选;这里读出来备着。
         background = str(getattr(self.config, "manga_background", _READER_DEFAULT_BACKGROUND) or "")
         self._reader_background = background if background in _READER_PALETTES else _READER_DEFAULT_BACKGROUND
         try:
@@ -2005,6 +2008,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         except (TypeError, ValueError):
             brightness = 100
         self._reader_brightness_level = brightness if brightness in _READER_BRIGHTNESS_LEVELS else 100
+        mode = getattr(self.config, "manga_auto_read_mode", "screen")
+        self._auto_read_mode = mode if mode in _AUTO_READ_MODES else "screen"
         speed = str(getattr(self.config, "manga_auto_scroll_speed", _AUTO_SCROLL_DEFAULT_SPEED) or "")
         self._auto_scroll_speed_choice = speed if speed in _AUTO_SCROLL_SPEEDS else _AUTO_SCROLL_DEFAULT_SPEED
         self._apply_reader_appearance()
@@ -2563,30 +2568,34 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 return
             row += direction
 
-    # ── 自动滚动 ──────────────────────────────────────────────────────────
+    # ── 自动阅读 ──────────────────────────────────────────────────────────
 
     def _auto_scroll_speed(self) -> int:
         """当前档位换算成每秒像素:视口高度 × 档位百分比。"""
         percent = _AUTO_SCROLL_SPEEDS[self._auto_scroll_speed_choice]
         return max(1, round(self._active_view().viewport_height() * percent / 100))
 
+    @staticmethod
+    def _screen_seconds(key: str) -> float:
+        return 100 / _AUTO_SCROLL_SPEEDS[key]
+
     def _auto_scroll_speed_text(self, key: str) -> str:
         """档位的菜单项 / 提示文字,带上"几秒滚完一屏",比百分比直观。"""
         label = dict((speed_key, text) for text, speed_key in _AUTO_SCROLL_SPEED_LABELS).get(key, "中")
-        seconds = 100 / _AUTO_SCROLL_SPEEDS.get(key, _AUTO_SCROLL_SPEEDS["medium"])
+        seconds = self._screen_seconds(key)
         pace = f"{seconds:.1f}".rstrip("0").rstrip(".")  # 12.5 → 12.5;6.7 → 6.7;5.0 → 5
         return f"{label}(约 {pace} 秒一屏)"
 
     def _step_auto_scroll_speed(self, direction: int) -> None:
-        """[ / ]:自动滚动速度减一档 / 加一档。正在滚动时调即时生效;到头了就停在最高或最低档。"""
+        """[ / ]:自动阅读减一档 / 加一档。阅读时调速即时生效;到头了就停在最高或最低档。"""
         keys = list(_AUTO_SCROLL_SPEEDS)
         index = keys.index(self._auto_scroll_speed_choice)
         target = min(len(keys) - 1, max(0, index + direction))
         self._set_auto_scroll_speed(keys[target])
-        self._show_position_toast(f"自动滚动速度:{self._auto_scroll_speed_text(self._auto_scroll_speed_choice)}")
+        self._show_position_toast(f"自动阅读速度 {self._auto_scroll_speed_text(self._auto_scroll_speed_choice)}")
 
     def toggle_auto_scroll(self) -> None:
-        """开:画面匀速往下走,滚到头接下一张、下一章;关:停。阅读期间的任何按键/点击都会先把它停掉。"""
+        """按选定方式开始或停止自动阅读。"""
         if self._auto_scroll_timer.isActive():
             self._stop_auto_scroll()
             return
@@ -2594,11 +2603,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         self._auto_scroll_carry = 0.0
         self._auto_scroll_dwell_since = None
-        self._auto_scroll_timer.start()
+        interval = _AUTO_READ_POLL_MS if self._auto_read_mode == "screen" else _AUTO_SCROLL_INTERVAL_MS
+        self._auto_scroll_timer.start(interval)
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self._auto_scroll_filter)
-        self._show_position_toast("自动滚动中:按任意键或点击停止")
+        mode = _AUTO_READ_MODES[self._auto_read_mode]
+        pace = self._auto_scroll_speed_text(self._auto_scroll_speed_choice)
+        self._show_position_toast(f"{mode} · {pace} · [ ] 调速 · A 停止")
 
     def _stop_auto_scroll(self) -> None:
         """停下自动滚动(没在滚时什么都不做)。读者自己的操作、换章、回主窗口都走这里。"""
@@ -2627,23 +2639,25 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _auto_scroll_tick(self) -> None:
         if not self._pages or self._waiting_for_visible_pages():
-            # 保留自动滚动开关,等待时间不计入短页的阅读时间。
             self._auto_scroll_dwell_since = None
             self._auto_scroll_carry = 0.0
             return
-        speed = self._auto_scroll_speed()
-        self._auto_scroll_carry += speed * _AUTO_SCROLL_INTERVAL_MS / 1000
-        step = math.floor(self._auto_scroll_carry)
-        self._auto_scroll_carry -= step
         view = self._active_view()
-        if step <= 0 or view.scroll_by(step):
-            return
-        if view.whole_content_in_view():
-            # 整页(整章)本来就看得全、没得滚:停满"滚过一屏"的时间再翻,不能一帧一张。
-            dwell = view.viewport_height() / speed
+        if self._auto_read_mode == "screen" or view.whole_content_in_view():
+            now = monotonic()
             if self._auto_scroll_dwell_since is None:
-                self._auto_scroll_dwell_since = monotonic()
-            if monotonic() - self._auto_scroll_dwell_since < dwell:
+                self._auto_scroll_dwell_since = now
+            if now - self._auto_scroll_dwell_since < self._screen_seconds(self._auto_scroll_speed_choice):
+                return
+            # 与空格翻屏相同,保留一成重叠。页底最后一屏也要读完才换页。
+            if view.scroll_by_screen(1):
+                self._auto_scroll_dwell_since = now
+                return
+        else:
+            self._auto_scroll_carry += self._auto_scroll_speed() * _AUTO_SCROLL_INTERVAL_MS / 1000
+            step = math.floor(self._auto_scroll_carry)
+            self._auto_scroll_carry -= step
+            if step <= 0 or view.scroll_by(step):
                 return
         self._auto_scroll_dwell_since = None
         before = (self.current_index, self._page_index)
@@ -2972,10 +2986,11 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         self.config.manga_background = self._reader_background
         self.config.manga_brightness = self._reader_brightness_level
+        self.config.manga_auto_read_mode = self._auto_read_mode
         self.config.manga_auto_scroll_speed = self._auto_scroll_speed_choice
         self._save_config()
 
-    # ── 阅读区外观与自动滚动设置(右键菜单里选,持久化) ──────────────────────
+    # ── 阅读区外观与自动阅读设置(右键菜单里选,持久化) ──────────────────────
 
     def _apply_reader_appearance(self) -> None:
         palette = _READER_PALETTES[self._reader_background]
@@ -2993,7 +3008,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._apply_reader_appearance()
         self._save_reading_preferences()
 
+    def _set_auto_read_mode(self, mode: str) -> None:
+        self._stop_auto_scroll()
+        self._auto_read_mode = mode
+        self._save_reading_preferences()
+
     def _set_auto_scroll_speed(self, key: str) -> None:
+        if key != self._auto_scroll_speed_choice:
+            self._auto_scroll_dwell_since = None
         self._auto_scroll_speed_choice = key if key in _AUTO_SCROLL_SPEEDS else _AUTO_SCROLL_DEFAULT_SPEED
         self._auto_scroll_carry = 0.0
         self._save_reading_preferences()
@@ -3249,7 +3271,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _build_context_menu(self, page_index: int | None = None) -> QMenu:
         """阅读区右键菜单,写法与播放窗口一致。
 
-        布局与缩放镜像到现有控件;没有常驻控件的选项(阅读背景、亮度、自动滚动)在这里选,选中即生效并持久化。
+        布局与缩放镜像到现有控件;没有常驻控件的选项(阅读背景、亮度、自动阅读)在这里选,选中即生效并持久化。
         ``page_index`` 是右键所在的那一页,"复制图片 / 保存图片"用它;没给就是当前页。
         """
         menu = QMenu(self)
@@ -3289,14 +3311,23 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         menu.addAction("缩小 (-)", self.zoom_out_button.click)
         menu.addAction("恢复缩放 (0)", self._change_zoom(self.page_view.reset_zoom))
         menu.addSeparator()
-        auto_scroll_action = menu.addAction(f"自动滚动 ({_AUTO_SCROLL_TOGGLE_KEY})")
+        auto_scroll_action = menu.addAction(f"自动阅读 ({_AUTO_SCROLL_TOGGLE_KEY})")
         auto_scroll_action.setCheckable(True)
         auto_scroll_action.setChecked(self._auto_scroll_timer.isActive())
         auto_scroll_action.setEnabled(bool(self._pages))
         auto_scroll_action.triggered.connect(self.toggle_auto_scroll)
         menu.addMenu(
             self._build_radio_menu(
-                "自动滚动速度",
+                "自动阅读方式",
+                menu,
+                ((label, key) for key, label in _AUTO_READ_MODES.items()),
+                self._auto_read_mode,
+                self._set_auto_read_mode,
+            )
+        )
+        menu.addMenu(
+            self._build_radio_menu(
+                "自动阅读速度",
                 menu,
                 ((self._auto_scroll_speed_text(key), key) for _label, key in _AUTO_SCROLL_SPEED_LABELS),
                 self._auto_scroll_speed_choice,
@@ -3338,7 +3369,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return submenu
 
     def _build_radio_menu(self, title: str, parent: QMenu, options, current, on_pick) -> QMenu:
-        """一组互斥的选项子菜单(阅读背景、亮度、自动滚动速度):没有对应的下拉框,选中即生效并持久化。"""
+        """一组互斥的选项子菜单(阅读背景、亮度、自动阅读速度):没有对应的下拉框,选中即生效并持久化。"""
         submenu = QMenu(title, parent)
         group = QActionGroup(submenu)
         group.setExclusive(True)

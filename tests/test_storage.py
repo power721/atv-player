@@ -119,12 +119,15 @@ def test_settings_repository_round_trips_manga_reader_appearance(tmp_path: Path)
         "medium",
     )
 
+    assert config.manga_auto_read_mode == "screen"
     config.manga_background = "white"
     config.manga_brightness = 60
+    config.manga_auto_read_mode = "scroll"
     config.manga_auto_scroll_speed = "fast"
     repo.save_config(config)
 
     loaded = repo.load_config()
+    assert loaded.manga_auto_read_mode == "scroll"
     assert (loaded.manga_background, loaded.manga_brightness, loaded.manga_auto_scroll_speed) == (
         "white",
         60,
@@ -137,10 +140,12 @@ def test_settings_repository_normalizes_manga_reader_appearance(tmp_path: Path) 
     config = repo.load_config()
     config.manga_background = "neon"
     config.manga_brightness = 55  # 只认右键菜单里那几档
+    config.manga_auto_read_mode = "unknown"
     config.manga_auto_scroll_speed = "warp"  # "turbo" 已是合法档位(5f299a97 提速), 用真非法值
     repo.save_config(config)
 
     loaded = repo.load_config()
+    assert loaded.manga_auto_read_mode == "screen"
     assert (loaded.manga_background, loaded.manga_brightness, loaded.manga_auto_scroll_speed) == (
         "dark",
         100,
@@ -173,6 +178,7 @@ def test_settings_repository_migrates_missing_manga_reader_appearance_columns(tm
     # 旧库(只有最初三个漫画阅读字段)打开时补列、读到默认值,存一次之后能原样回来
     repo = SettingsRepository(db_path)
     loaded = repo.load_config()
+    assert loaded.manga_auto_read_mode == "screen"
     assert (loaded.manga_background, loaded.manga_brightness, loaded.manga_auto_scroll_speed) == (
         "dark",
         100,
@@ -181,10 +187,12 @@ def test_settings_repository_migrates_missing_manga_reader_appearance_columns(tm
 
     loaded.manga_background = "black"
     loaded.manga_brightness = 40
+    loaded.manga_auto_read_mode = "scroll"
     loaded.manga_auto_scroll_speed = "slow"
     repo.save_config(loaded)
 
     again = repo.load_config()
+    assert again.manga_auto_read_mode == "scroll"
     assert (again.manga_background, again.manga_brightness, again.manga_auto_scroll_speed) == ("black", 40, "slow")
 
 

@@ -91,10 +91,11 @@ class AppConfig:
     manga_reading_layout: str = "continuous"
     manga_scale_mode: str = "auto"
     manga_zoom: float = 1.0
-    # 漫画阅读区外观与自动滚动速度(阅读区右键菜单里选):背景色 dark/black/white/gray,
-    # 亮度档 100/80/60/40/20(百分比),自动滚动速度 slow/medium/fast/faster/turbo。
+    # 漫画阅读区外观与自动阅读设置(阅读区右键菜单里选):背景色 dark/black/white/gray,
+    # 亮度档 100/80/60/40/20(百分比),自动阅读方式 screen/scroll,速度 slow/medium/fast/faster/turbo。
     manga_background: str = "dark"
     manga_brightness: int = 100
+    manga_auto_read_mode: str = "screen"
     manga_auto_scroll_speed: str = "medium"
     last_playback_source: str = "browse"
     last_playback_source_key: str = ""

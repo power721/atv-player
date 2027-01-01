@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
-    QVBoxLayout,
     QWidget,
 )
 from atv_player.dependency_installer import DependencyInstallError, install_dependency
@@ -89,9 +88,9 @@ _MANGA_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("+", "放大"),
     ShortcutEntry("-", "缩小"),
     ShortcutEntry("0", "恢复缩放"),
-    ShortcutEntry("A", "自动滚动开/关,按任意键或点击停止"),
-    ShortcutEntry("[", "自动滚动减速"),
-    ShortcutEntry("]", "自动滚动加速"),
+    ShortcutEntry("A", "自动阅读开/关，默认定时翻屏，点击或滚轮可停止"),
+    ShortcutEntry("[", "自动阅读减速"),
+    ShortcutEntry("]", "自动阅读加速"),
     ShortcutEntry("H", "隐藏或显示界面"),
     ShortcutEntry("F11", "切换全屏"),
     ShortcutEntry("Esc", "关闭菜单/退出全屏/显示界面/返回主窗口"),

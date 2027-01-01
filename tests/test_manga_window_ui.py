@@ -1353,7 +1353,8 @@ def test_manga_window_context_menu_mirrors_the_controls_and_toggles_chrome(qtbot
         "最大阅读宽度",
         "阅读背景",
         "亮度",
-        "自动滚动速度",
+        "自动阅读方式",
+        "自动阅读速度",
     ]
     _find_action(menu, "连读").trigger()
     assert (window.layout_combo.currentData(), window.view_stack.currentWidget()) == (
@@ -2695,8 +2696,94 @@ def test_reader_brightness_overlays_the_page_and_persists(qtbot) -> None:
     assert config.manga_brightness == 100
 
 
+def test_auto_read_mode_is_selected_and_restored_from_the_menu(qtbot) -> None:
+    config = AppConfig(manga_reading_layout=manga_window_module._LAYOUT_SINGLE)
+    window, _ = open_single_window(qtbot, config)
+    menu = window._build_context_menu()
+    qtbot.addWidget(menu)
+    choices = _reader_submenu(menu, "自动阅读方式")
+    assert _find_action(choices, "定时翻屏").isChecked()
+    _find_action(choices, "匀速滚动").trigger()
+    assert config.manga_auto_read_mode == "scroll"
+
+    reopened, _ = open_single_window(qtbot, config)
+    menu = reopened._build_context_menu()
+    qtbot.addWidget(menu)
+    assert _find_action(menu, "匀速滚动").isChecked()
+    _find_action(menu, "定时翻屏").trigger()
+    assert config.manga_auto_read_mode == "screen"
+
+
+def test_auto_read_holds_each_screen_and_the_partial_last_screen(qtbot, monkeypatch) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",)))
+    for url in pages_of("c1"):
+        loader.deliver(url, make_image(400, 2400))
+    view = window.page_view
+    bar = view._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 2 * view.viewport_height())
+    now = 1000.0
+    monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
+    window.toggle_auto_scroll()
+    assert "定时翻屏" in window.position_toast.text()
+    window._auto_scroll_tick()
+    now += 6.6
+    window._auto_scroll_tick()
+    assert bar.value() == 0
+    now += 0.1
+    window._auto_scroll_tick()
+    assert bar.value() == round(view.viewport_height() * 0.9)
+
+    while bar.value() < bar.maximum():
+        before = bar.value()
+        now += 7
+        window._auto_scroll_tick()
+        assert bar.value() == min(before + round(view.viewport_height() * 0.9), bar.maximum())
+    now += 6
+    window._auto_scroll_tick()
+    assert window._page_index == 0
+    now += 1
+    window._auto_scroll_tick()
+    assert window._page_index == 1
+    assert window._auto_scroll_timer.isActive()
+
+
+def test_auto_read_continuous_waits_for_images_and_restarts_on_speed_change(qtbot, monkeypatch) -> None:
+    loader = FakePageLoader()
+    session = make_session(resolved=("c1",), pages=2)
+    window, view = open_continuous_window(qtbot, loader, session)
+    first, second = pages_of("c1")
+    loader.deliver(first, make_image(400, 2400))
+    qtbot.waitUntil(lambda: view._sizes[0] is not None)
+    bar = view._scroll.verticalScrollBar()
+    bar.setValue(view._top(1) - 100)
+    now = 1000.0
+    monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
+    window.toggle_auto_scroll()
+    window._auto_scroll_tick()
+    now += 60
+    window._auto_scroll_tick()
+    assert bar.value() == view._top(1) - 100
+    loader.deliver(second, make_image(400, 2400))
+    qtbot.waitUntil(lambda: view._states[1] == "ready")
+    before = bar.value()
+    window._auto_scroll_tick()
+    now += 6
+    window._step_auto_scroll_speed(1)
+    window._auto_scroll_tick()
+    now += 3.9
+    window._auto_scroll_tick()
+    assert bar.value() == before
+    now += 0.2
+    window._auto_scroll_tick()
+    assert bar.value() == before + round(view.viewport_height() * 0.9)
+    assert window._page_index == 1
+    window.toggle_auto_scroll()
+    assert not window._auto_scroll_timer.isActive()
+
+
 def test_auto_scroll_pushes_the_page_and_stops_on_any_input(qtbot) -> None:
     window, loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
+    window._set_auto_read_mode("scroll")
     for url in pages_of("c1"):
         loader.deliver(url, make_image(400, 2400))
     window.activateWindow()
@@ -2707,7 +2794,7 @@ def test_auto_scroll_pushes_the_page_and_stops_on_any_input(qtbot) -> None:
 
     QTest.keyClick(window, Qt.Key.Key_A)  # 开
     assert timer.isActive() is True
-    assert "自动滚动" in window.position_toast.text()
+    assert "匀速滚动" in window.position_toast.text()
     qtbot.waitUntil(lambda: scrollbar.value() >= 100, timeout=5000)  # 中档 80 像素/秒
 
     QTest.keyClick(window, Qt.Key.Key_Space)  # 读者一操作就停
@@ -2755,6 +2842,7 @@ def test_auto_scroll_detaches_the_app_wide_interrupt_filter_once_stopped(qtbot) 
 def test_auto_scroll_turns_pages_crosses_chapters_and_stops_at_the_end(qtbot) -> None:
     session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1", "c2"))
     window, loader, _controller = open_window(qtbot, session)
+    window._set_auto_read_mode("scroll")
     for url in pages_of("c2"):
         loader.images[url] = make_image(400, 2400)
     for url in pages_of("c1"):
@@ -2787,6 +2875,7 @@ def test_auto_scroll_scrolls_the_continuous_column_and_crosses_the_chapter(qtbot
     loader = FakePageLoader()
     session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1", "c2"), pages=2)
     window, view = open_continuous_window(qtbot, loader, session)  # 连读是默认布局
+    window._set_auto_read_mode("scroll")
     for url in pages_of("c1", 2):
         loader.deliver(url, make_image(400, 2400))
     for url in pages_of("c2", 2):
@@ -2840,7 +2929,7 @@ def test_auto_scroll_speed_choice_is_persisted(qtbot) -> None:
     window, _loader = open_single_window(qtbot, config)
     menu = window._build_context_menu()
     qtbot.addWidget(menu)
-    speed_menu = _reader_submenu(menu, "自动滚动速度")
+    speed_menu = _reader_submenu(menu, "自动阅读速度")
     assert [action.text() for action in speed_menu.actions()] == [
         "慢(约 12.5 秒一屏)",
         "中(约 6.7 秒一屏)",
@@ -2874,7 +2963,7 @@ def test_auto_scroll_speed_keys_adjust_speed_without_stopping(qtbot) -> None:
     QTest.keyClick(window, Qt.Key.Key_BracketRight)  # ] 加一档
 
     assert window._auto_scroll_speed() == round(viewport_height * 25 / 100)
-    assert "自动滚动速度:快" in window.position_toast.text()
+    assert "自动阅读速度 快" in window.position_toast.text()
 
     QTest.keyClick(window, Qt.Key.Key_A)
     assert window._auto_scroll_timer.isActive() is True
@@ -3244,6 +3333,7 @@ def test_seamless_prefetch_async_uses_next_chapter_headers_and_stops_on_switch(q
 
 def test_auto_scroll_waits_for_replacement_instead_of_skipping_a_slow_page(qtbot) -> None:
     window, loader, _ = open_window(qtbot, make_session(resolved=("c1",), pages=3))
+    window._set_auto_read_mode("scroll")
     first, second, _ = pages_of("c1", 3)
     loader.deliver(first, make_image(400, 2400))
     bar = window.page_view._scroll.verticalScrollBar()
@@ -3266,6 +3356,7 @@ def test_auto_scroll_waits_for_visible_continuous_pages_only(qtbot) -> None:
     loader = FakePageLoader()
     session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
     window, view = open_continuous_window(qtbot, loader, session)
+    window._set_auto_read_mode("scroll")
     first, second, _ = pages_of("c1", 3)
     loader.deliver(first, make_image(400, 2400))
     qtbot.wait(150)
