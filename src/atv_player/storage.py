@@ -42,6 +42,7 @@ _VALID_MPV_RENDER_PROFILES = {
 _VALID_MPV_HWDEC_MODES = {"auto-safe", "auto-copy", "no"}
 _VALID_FOLLOWING_EPISODE_DISPLAY_MODES = {"compact", "poster", "full"}
 _VALID_FOLLOWING_EPISODE_GRID_COLUMNS = {1, 2, 3}
+_VALID_HISTORY_VIEW_MODES = {"table", "list", "card"}
 _VALID_HOME_MODES = {"browse", "classic", "simplified", "media", "tv"}
 _GLOBAL_SEARCH_HISTORY_LIMIT = 50
 _APP_IDENTITY_HASH_LENGTH = 16
@@ -449,6 +450,11 @@ def _following_episode_grid_columns_from_legacy_mode(value: object) -> int:
     return 1
 
 
+def _normalize_history_view_mode(value: object) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in _VALID_HISTORY_VIEW_MODES else "card"
+
+
 def _normalize_home_mode(value: object) -> str:
     text = str(value or "").strip().lower()
     return text if text in _VALID_HOME_MODES else "browse"
@@ -658,7 +664,8 @@ class SettingsRepository:
                     manga_brightness INTEGER NOT NULL DEFAULT 100,
                     manga_auto_scroll_speed TEXT NOT NULL DEFAULT 'medium',
                     tv_mode_last_channel TEXT NOT NULL DEFAULT '',
-                    tv_mode_last_channel_name TEXT NOT NULL DEFAULT ''
+                    tv_mode_last_channel_name TEXT NOT NULL DEFAULT '',
+                    history_view_mode TEXT NOT NULL DEFAULT 'card'
                 )
                 """
             )
@@ -1139,6 +1146,10 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN tv_mode_last_channel_name TEXT NOT NULL DEFAULT ''"
                 )
+            if "history_view_mode" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN history_view_mode TEXT NOT NULL DEFAULT 'card'"
+                )
             conn.execute(
                 """
                 INSERT INTO app_config (
@@ -1425,7 +1436,8 @@ class SettingsRepository:
                     manga_brightness,
                     manga_auto_scroll_speed,
                     tv_mode_last_channel,
-                    tv_mode_last_channel_name
+                    tv_mode_last_channel_name,
+                    history_view_mode
                 FROM app_config
                 WHERE id = 1
                 """
@@ -1551,6 +1563,7 @@ class SettingsRepository:
             manga_auto_scroll_speed,
             tv_mode_last_channel,
             tv_mode_last_channel_name,
+            history_view_mode,
         ) = row
         return AppConfig(
             base_url=base_url,
@@ -1726,6 +1739,7 @@ class SettingsRepository:
             manga_auto_scroll_speed=_normalize_manga_auto_scroll_speed(manga_auto_scroll_speed),
             tv_mode_last_channel=str(tv_mode_last_channel or ""),
             tv_mode_last_channel_name=str(tv_mode_last_channel_name or ""),
+            history_view_mode=_normalize_history_view_mode(history_view_mode),
         )
 
     def save_config(self, config: AppConfig) -> None:
@@ -1852,7 +1866,8 @@ class SettingsRepository:
                     manga_brightness = ?,
                     manga_auto_scroll_speed = ?,
                     tv_mode_last_channel = ?,
-                    tv_mode_last_channel_name = ?
+                    tv_mode_last_channel_name = ?,
+                    history_view_mode = ?
                 WHERE id = 1
                 """,
                 (
@@ -2013,6 +2028,7 @@ class SettingsRepository:
                     _normalize_manga_auto_scroll_speed(config.manga_auto_scroll_speed),
                     str(config.tv_mode_last_channel or ""),
                     str(config.tv_mode_last_channel_name or ""),
+                    _normalize_history_view_mode(config.history_view_mode),
                 ),
             )
 

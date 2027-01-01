@@ -1814,8 +1814,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             config=self.config,
             save_config=self._save_config,
         )
-        self.history_page = HistoryPage(history_controller)
-        self.global_history_page = HistoryPage(history_controller)
+        history_view_mode = str(getattr(config, "history_view_mode", "") or "")
+        self.history_page = HistoryPage(history_controller, view_mode=history_view_mode)
+        self.global_history_page = HistoryPage(
+            history_controller,
+            view_mode=history_view_mode,
+        )
         self._global_history_search_adapter = (
             _HistoryGlobalSearchAdapter(history_controller)
             if hasattr(history_controller, "load_page")
@@ -2183,6 +2187,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.global_history_page.global_search_requested.connect(self._handle_favorite_global_search)
         self.history_page.favorite_requested.connect(self._handle_history_context_favorite)
         self.global_history_page.favorite_requested.connect(self._handle_history_context_favorite)
+        for page in (self.history_page, self.global_history_page):
+            page.view_mode_changed.connect(self._handle_history_view_mode_changed)
         if self._following_update_service is not None:
             update_finished = getattr(self._following_update_service, "update_finished", None)
             if update_finished is not None:
@@ -6284,6 +6290,15 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if payload is None:
             return
         self._favorites_controller.add_favorite(payload)
+
+    def _handle_history_view_mode_changed(self, mode: str) -> None:
+        # 播放记录页和全局搜索里的播放记录结果页共用同一个视图偏好
+        if getattr(self.config, "history_view_mode", "") == mode:
+            return
+        self.config.history_view_mode = mode
+        for page in (self.history_page, self.global_history_page):
+            page.set_view_mode(mode)
+        self._save_config()
 
     def _favorite_record_for_identity(self, source_kind: str, source_key: str, vod_id: str) -> FavoriteRecord:
         return FavoriteRecord(

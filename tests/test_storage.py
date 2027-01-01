@@ -241,6 +241,70 @@ def test_settings_repository_migrates_missing_tv_mode_last_channel_columns(tmp_p
     assert repo.load_config().tv_mode_last_channel == "custom-channel:2:CCTV5"
 
 
+@pytest.mark.parametrize("mode", ["table", "list", "card"])
+def test_settings_repository_round_trips_history_view_mode(tmp_path: Path, mode: str) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    assert config.history_view_mode == "card"
+
+    config.history_view_mode = mode
+
+    repo.save_config(config)
+    loaded = repo.load_config()
+
+    assert loaded.history_view_mode == mode
+
+
+def test_settings_repository_normalizes_unknown_history_view_mode(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    # 脏值一律回落到卡片视图, 大小写和空白不敏感
+    for raw, expected in ((" Card ", "card"), (" LIST ", "list"), (" TABLE ", "table"), ("grid", "card"), ("", "card")):
+        config.history_view_mode = raw
+        repo.save_config(config)
+        assert repo.load_config().history_view_mode == expected
+
+
+def test_settings_repository_migrates_missing_history_view_mode_column(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE app_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                base_url TEXT NOT NULL,
+                username TEXT NOT NULL,
+                token TEXT NOT NULL,
+                vod_token TEXT NOT NULL,
+                metadata_enhancement_enabled INTEGER NOT NULL DEFAULT 1,
+                episode_title_enhancement_enabled INTEGER NOT NULL DEFAULT 1,
+                metadata_douban_cookie TEXT NOT NULL DEFAULT '',
+                metadata_tmdb_api_key TEXT NOT NULL DEFAULT '',
+                metadata_bangumi_access_token TEXT NOT NULL DEFAULT '',
+                last_path TEXT NOT NULL,
+                manga_reading_layout TEXT NOT NULL DEFAULT 'continuous',
+                manga_scale_mode TEXT NOT NULL DEFAULT 'auto',
+                manga_zoom REAL NOT NULL DEFAULT 1.0,
+                tv_mode_last_channel TEXT NOT NULL DEFAULT '',
+                tv_mode_last_channel_name TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO app_config (id, base_url, username, token, vod_token, last_path) VALUES (1, 'http://127.0.0.1:4567', '', '', '', '/')"
+        )
+
+    # 旧库里没有这一列: 打开时补上读到默认值(卡片), 存一次之后能原样回来
+    repo = SettingsRepository(db_path)
+    assert repo.load_config().history_view_mode == "card"
+
+    loaded = repo.load_config()
+    loaded.history_view_mode = "list"
+    repo.save_config(loaded)
+
+    assert repo.load_config().history_view_mode == "list"
+
+
 def test_settings_repository_round_trips_source_health_flags(tmp_path: Path) -> None:
     repo = SettingsRepository(tmp_path / "app.db")
     config = repo.load_config()

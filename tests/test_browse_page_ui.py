@@ -1456,7 +1456,7 @@ def test_history_page_disables_prev_and_next_when_unavailable(qtbot) -> None:
 
 
 def test_history_page_disables_delete_without_selection(qtbot) -> None:
-    page = HistoryPage(FakeHistoryController())
+    page = HistoryPage(FakeHistoryController(), view_mode="table")
     qtbot.addWidget(page)
     page.records = [
         HistoryRecord(
@@ -1554,7 +1554,7 @@ def test_history_page_delete_reloads_previous_page_when_last_page_becomes_empty(
             self.records[2] = []
 
     controller = Controller()
-    page = HistoryPage(controller)
+    page = HistoryPage(controller, view_mode="table")
     qtbot.addWidget(page)
     page.current_page = 2
     page.page_size = 50
@@ -1922,7 +1922,7 @@ def test_history_page_uses_latest_async_load_result(qtbot) -> None:
 
 def test_history_page_delete_selected_runs_off_main_thread_and_reloads(qtbot) -> None:
     controller = AsyncHistoryPageController()
-    page = HistoryPage(controller)
+    page = HistoryPage(controller, view_mode="table")
     qtbot.addWidget(page)
     page.records = [
         HistoryRecord(
@@ -1985,7 +1985,7 @@ def test_history_page_delete_selected_passes_records_to_controller(qtbot) -> Non
             self.deleted_records.append(records)
 
     controller = Controller()
-    page = HistoryPage(controller)
+    page = HistoryPage(controller, view_mode="table")
     qtbot.addWidget(page)
     page.records = [
         HistoryRecord(

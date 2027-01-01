@@ -153,6 +153,8 @@ class AppConfig:
     # 电视模式上次看的频道(custom-channel:<直播源 id>:<频道 id>)及其名称: 重启后、返回电视时从它续播
     tv_mode_last_channel: str = ""
     tv_mode_last_channel_name: str = ""
+    # 播放记录页的视图: table=表格, list=信息流列表, card=海报网格卡片(默认)
+    history_view_mode: str = "card"
 
 
 @dataclass(slots=True, frozen=True)
