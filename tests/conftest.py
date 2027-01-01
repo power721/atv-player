@@ -57,3 +57,8 @@ def cleanup_qt_top_level_widgets(request: pytest.FixtureRequest):
             widget._app_quit_requested = True
     for widget in widgets:
         widget.close()
+
+
+@pytest.fixture(autouse=True)
+def isolate_manga_library(monkeypatch, tmp_path):
+    monkeypatch.setattr("atv_player.manga_library.app_data_dir", lambda: tmp_path)

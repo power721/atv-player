@@ -3003,3 +3003,21 @@ def test_manga_resume_fraction_survives_delayed_image_in_both_layouts(qtbot) -> 
         assert controller.last_fraction > 0.4
         assert controller.reports[-1][2] == 1
         window.close()
+
+
+def test_read_chapter_marker_requires_reaching_end_and_survives_reopening(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"))
+    window, loader, _ = open_window(qtbot, session)
+    loader.deliver(pages_of("c1")[1], make_image(400, 2400))
+    window._turn_chapter(1)
+    assert window.chapter_list.item(0).toolTip() == ""
+    window._jump_page(1)
+    loader.deliver(pages_of("c2")[1], make_image(400, 2400))
+    scrollbar = window.page_view._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: scrollbar.maximum() > 0)
+    scrollbar.setValue(scrollbar.maximum())
+    window._turn_chapter(1)
+    assert window.chapter_list.item(1).toolTip() == "已读"
+    reopened, _, _ = open_window(qtbot, make_session(resolved=("c1", "c2")))
+    assert reopened.chapter_list.item(1).toolTip() == "已读"
+    assert reopened.chapter_list.item(2).toolTip() == ""

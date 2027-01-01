@@ -63,6 +63,7 @@ from PySide6.QtWidgets import (
 
 from atv_player.controllers.player_controller import PlayerSession
 from atv_player.episode_titles import playlist_item_display_title
+from atv_player.manga_library import chapter_key, read_chapters
 from atv_player.ui.async_guard import AsyncGuardMixin
 from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
 from atv_player.ui.icon_cache import load_icon, tint_icon
@@ -1364,6 +1365,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._chapter_token = 0
         self._anchor_bottom = False
         self._resume_fraction = 0.0
+        self._read_chapters: set[str] = set()
         # 阅读区外观与自动滚动速度(右键菜单里选);真实值在 _restore_reading_preferences 里从配置读出来。
         self._reader_background = _READER_DEFAULT_BACKGROUND
         self._reader_brightness_level = 100
@@ -1783,7 +1785,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 load_icon(self._icons_dir / "pin-filled.svg"), tokens.accent, size=self.locate_chapter_button.iconSize()
             )
         )
-        self._mark_chapter(self.current_index, True)
+        self._refresh_chapter_marks()
         self._refresh_favorite_button()
         sidebar_combo_qss = build_combobox_qss(tokens)
         sidebar_popup_qss = build_combobox_popup_qss(
@@ -1881,6 +1883,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._flush_progress()
         self._chapter_token += 1
         self.session = session
+        self._read_chapters = read_chapters(session)
         self.current_index = 0
         self._pages = []
         self._page_count = 0
@@ -1982,6 +1985,31 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         for item in session.playlist if session is not None else []:
             self.chapter_list.addItem(QListWidgetItem(playlist_item_display_title(item, "original") or "—"))
 
+        self._refresh_chapter_marks()
+
+    def _refresh_chapter_marks(self) -> None:
+        for index in range(self.chapter_list.count()):
+            self._mark_chapter(index, index == self.current_index)
+
+    def _remember_finished_chapter(self) -> None:
+        session = self.session
+        if not session or not self._pages or self._page_index != self._page_count - 1:
+            return
+        key = chapter_key(session, self.current_index)
+        if key in self._read_chapters:
+            return
+        view = self._active_view()
+        scrollbar = view._scroll.verticalScrollBar()
+        if scrollbar.value() < scrollbar.maximum() or self._resume_fraction:
+            return
+        if self._continuous():
+            if not view._states or view._states[-1] != "ready":
+                return
+        elif view._image is None or not view._notice.isHidden():
+            return
+        self._read_chapters.update(read_chapters(session, finished=key))
+        self._mark_chapter(self.current_index, True)
+
     def _mark_chapter(self, index: int, reading: bool) -> None:
         # 方向键只移动列表选中行,阅读标记跟着实际打开的章节走。
         item = self.chapter_list.item(index)
@@ -1991,7 +2019,11 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         font.setBold(reading)
         item.setFont(font)
         item.setIcon(self.locate_chapter_button.icon() if reading else QIcon())
-        item.setToolTip("当前阅读章节" if reading else "")
+        finished = chapter_key(self.session, index) in self._read_chapters
+        tokens = current_theme_manager().tokens_for(current_resolved_theme())
+        item.setForeground(QColor(tokens.text_secondary if finished and not reading else tokens.text_primary))
+        item.setToolTip("当前阅读章节" if reading else "已读" if finished else "")
+        item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, item.toolTip())
 
     def _locate_current_chapter(self) -> None:
         item = self.chapter_list.item(self.current_index)
@@ -2021,6 +2053,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         if not (0 <= index < len(session.playlists)):
             return
+        self._flush_progress()
+        self._pages = []
         session.playlist_index = index
         session.playlist = session.playlists[index]
         # 同步分组坐标,续读才能回到同一卷(与播放窗口切线路的坐标口径一致)。
@@ -2332,6 +2366,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._page_retry_attempts.pop(url, None)
             if self._page_retry_url == url:
                 self._cancel_page_retry()
+        if image is not None and self._current_page_url() == url:
+            self._schedule_progress()
         self._refresh_prefetch_window()
         if self._continuous():
             self.continuous_view.page_loaded(url, image)
@@ -2949,6 +2985,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if session is None or not self._pages or not (0 <= self.current_index < len(session.playlist)):
             return
         try:
+            self._remember_finished_chapter()
             fraction = self._resume_fraction or self._active_view().page_fraction()
             self.controller.report_manga_progress(session, self.current_index, self._page_index, self._page_count, fraction)
         except Exception:  # noqa: BLE001 - 记录续读位置失败不该影响阅读
