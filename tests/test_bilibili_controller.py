@@ -289,6 +289,7 @@ def test_load_playback_item_loads_direct_bilibili_danmaku_xml_from_payload() -> 
     assert item.danmaku_xml == '<?xml version="1.0" encoding="UTF-8"?><i><d p="1,1,25,16777215">测试弹幕</d></i>'
     assert item.selected_danmaku_provider == "bilibili"
     assert item.selected_danmaku_url == "https://comment.bilibili.com/38086313137.xml"
+    assert item.bilibili_cid == "38086313137"
     assert item.selected_danmaku_title == "孤独摇滚"
     assert seen == [
         (
@@ -845,6 +846,94 @@ class RecordingViewApi:
 _BVID = "BV134411f7c1"
 _WEB_URL = f"https://www.bilibili.com/video/{_BVID}"
 _VIEW_API = "https://api.bilibili.com/x/web-interface/view"
+
+
+def test_sponsor_query_filters_hash_collisions_parts_and_invalid_segments() -> None:
+    bvid = "BV1bY4y1v7Mb"
+    ad = {"cid": "42", "actionType": "skip", "category": "sponsor"}
+    segments = [
+        {**ad, "segment": [30, 35]},
+        {**ad, "segment": [18.913, 32.876]},
+        {**ad, "segment": [61.609, 75.363], "cid": 42},
+        {**ad, "segment": [0, 90], "cid": "43"},
+        {**ad, "segment": [0, 90], "category": "filler"},
+        {**ad, "segment": [0, 90], "actionType": "mute"},
+        {**ad, "segment": [0, 90], "actionType": "full"},
+        None,
+        *[
+            {**ad, "segment": parts}
+            for parts in ([-1, 9], [5, 2], [1], [True, 10], ["a", 9], [0, float("inf")])
+        ],
+    ]
+    response = [
+        {"videoID": "BV1xx411c7mD", "segments": [{**ad, "segment": [0, 90]}]},
+        {"videoID": bvid, "segments": segments},
+    ]
+    api = RecordingViewApi(json.dumps(response))
+    controller = BilibiliController(FakeApiClient(), http_get=api)
+
+    assert controller.load_sponsor_segments(bvid, "42") == [(19, 35), (62, 76)]
+    assert api.urls == [
+        "https://bsb.prts.cc/api/skipSegments/7520?category=sponsor&actionType=skip"
+    ]
+
+
+def test_sponsor_query_uses_explicit_cid_and_resolves_missing_ids_only() -> None:
+    view = json.dumps({"code": 0, "data": {"bvid": _BVID, "cid": 111}})
+    ad = {"cid": "222", "actionType": "skip", "category": "sponsor", "segment": [1, 9]}
+    response = json.dumps([{"videoID": _BVID, "segments": [ad]}])
+    api = RecordingViewApi(response, view, response, view, response)
+    controller = BilibiliController(FakeApiClient(), http_get=api)
+
+    assert controller.load_sponsor_segments(f"{_BVID}-222", "") == [(1, 9)]
+    assert controller.load_sponsor_segments("64142497-222", "") == [(1, 9)]
+    assert controller.load_sponsor_segments(_BVID, "") == []
+    assert api.urls[1] == f"{_VIEW_API}?aid=64142497"
+    assert api.urls[3] == f"{_VIEW_API}?bvid={_BVID}"
+
+
+def test_sponsor_reopen_reuses_only_successful_ranges_for_same_server_and_part() -> None:
+    ad = {"cid": "42", "actionType": "skip", "category": "sponsor", "segment": [1, 9]}
+    response = json.dumps([{"videoID": _BVID, "segments": [ad]}])
+    api = RecordingViewApi("[]", response, "[]", "[]")
+    controller = BilibiliController(FakeApiClient(), http_get=api)
+    assert controller.load_sponsor_segments(_BVID, "42") == []
+    first = controller.load_sponsor_segments(_BVID, "42")
+    assert first == [(1, 9)]
+    first.clear()
+    assert controller.load_sponsor_segments(_BVID, "42") == [(1, 9)]
+    assert controller.load_sponsor_segments(_BVID, "43") == []
+    assert controller.load_sponsor_segments(_BVID, "42", "https://other.example") == []
+    assert len(api.urls) == 4
+
+
+def test_sponsor_query_recovers_from_transient_timeout() -> None:
+    ad = {"cid": "42", "actionType": "skip", "category": "sponsor", "segment": [1, 9]}
+    response = json.dumps([{"videoID": _BVID, "segments": [ad]}])
+    api = RecordingViewApi(TimeoutError(), response)
+    controller = BilibiliController(FakeApiClient(), http_get=api)
+    assert controller.load_sponsor_segments(_BVID, "42") == [(1, 9)]
+    assert len(api.urls) == 2 and api.urls[0] == api.urls[1]
+
+
+def test_sponsor_query_ignores_unrelated_ids_and_unavailable_service() -> None:
+    api = RecordingViewApi(TimeoutError(), "invalid", "{}")
+    controller = BilibiliController(FakeApiClient(), http_get=api)
+    assert controller.load_sponsor_segments("season$123", "") == []
+    assert not api.urls
+    for _ in range(3):
+        assert controller.load_sponsor_segments(_BVID, "123") == []
+
+
+def test_sponsor_query_only_contacts_selected_server() -> None:
+    api = RecordingViewApi(TimeoutError(), TimeoutError())
+    controller = BilibiliController(FakeApiClient(), http_get=api)
+    assert controller.load_sponsor_segments(
+        "BV1bY4y1v7Mb", "123", "https://example.org/bsb/"
+    ) == []
+    assert api.urls == [
+        "https://example.org/bsb/api/skipSegments/7520?category=sponsor&actionType=skip"
+    ] * 2
 
 
 def _view_payload(bvid: str, is_stein_gate: int = 1, videos: int = 68) -> str:

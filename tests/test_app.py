@@ -5507,6 +5507,90 @@ def test_advanced_settings_dialog_test_button_requires_url(qtbot) -> None:
     assert dialog._dandan_test_running is False
 
 
+def test_advanced_settings_dialog_bilibili_sponsor_skip(qtbot) -> None:
+    from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
+
+    config = AppConfig(bilibili_sponsor_skip_enabled=False)
+    saved = []
+    dialog = AdvancedSettingsDialog(
+        config, save_config=lambda: saved.append(config.bilibili_sponsor_skip_enabled)
+    )
+    qtbot.addWidget(dialog)
+    assert not dialog.bilibili_sponsor_skip_enabled_checkbox.isChecked()
+    dialog.bilibili_sponsor_skip_enabled_checkbox.setChecked(True)
+    dialog._save()
+    assert saved == [True]
+
+
+def test_sponsor_server_list_refresh_selection_and_failure(qtbot, monkeypatch) -> None:
+    from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
+
+    calls = []
+    server = "https://test.example"
+    entry = {"role": "mirror", "region": "TW", "ipStack": "IPv6", "url": server}
+
+    def get(url, **kwargs):
+        calls.append(url)
+        if len(calls) > 1:
+            raise httpx.ReadTimeout("offline")
+        return httpx.Response(
+            200,
+            request=httpx.Request("GET", url),
+            json={
+                "schemaVersion": 4,
+                "servers": [
+                    entry, entry, None,
+                    {**entry, "url": "file:///tmp/server"},
+                    {**entry, "url": "https://user:pass@test.example"},
+                    {**entry, "url": "https://test.example:bad"},
+                ],
+            },
+        )
+
+    monkeypatch.setattr(httpx, "get", get)
+    config = AppConfig(bilibili_sponsor_server="https://saved.example")
+    dialog = AdvancedSettingsDialog(config, save_config=lambda: None)
+    qtbot.addWidget(dialog)
+    assert not calls
+    dialog.settings_tabs.setCurrentWidget(dialog.playback_tab)
+    qtbot.waitUntil(dialog.sponsor_refresh_button.isEnabled)
+    assert calls == ["https://nkbe.top/bilisponsorblock/servers.v4.json"]
+    combo = dialog.sponsor_server_combo
+    assert combo.count() == 4  # 默认主站、清单镜像、已保存、自定义
+    assert combo.currentData() == "https://saved.example"
+    combo.setCurrentIndex(combo.findData(server))
+    assert "TW" in combo.currentText() and "IPv6" in combo.currentText()
+    dialog.sponsor_refresh_button.click()
+    qtbot.waitUntil(dialog.sponsor_refresh_button.isEnabled)
+    assert "重试" in dialog.sponsor_refresh_button.text()
+    assert combo.currentData() == server
+    dialog._save()
+    assert config.bilibili_sponsor_server == server
+
+
+def test_sponsor_custom_server_validation_and_save(qtbot, monkeypatch) -> None:
+    from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
+
+    warnings = []
+    monkeypatch.setattr(
+        "PySide6.QtWidgets.QMessageBox.warning",
+        lambda *args: warnings.append(args[1]),
+    )
+    config = AppConfig()
+    dialog = AdvancedSettingsDialog(config, save_config=lambda: None)
+    qtbot.addWidget(dialog)
+    combo = dialog.sponsor_server_combo
+    combo.setCurrentIndex(combo.findData(""))
+    assert not dialog.sponsor_server_edit.isHidden()
+    dialog.sponsor_server_edit.setText("not a url")
+    dialog._save()
+    assert warnings == ["空降助手服务端无效"]
+    assert config.bilibili_sponsor_server == "https://bsb.prts.cc"
+    dialog.sponsor_server_edit.setText("https://custom.example/bsb/")
+    dialog._save()
+    assert config.bilibili_sponsor_server == "https://custom.example/bsb"
+
+
 def test_advanced_settings_dialog_saves_bilibili_grouped_playlist_tree_enabled(qtbot) -> None:
     from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
 

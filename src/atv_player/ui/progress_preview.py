@@ -84,7 +84,7 @@ class _ProgressPreviewPopup(QWidget):
 
     def _apply_theme(self) -> None:
         tokens = current_theme_manager().player_tokens_for(current_resolved_theme())
-        # 底色必须不透明(同 skipConfirmBanner, 5214b540 教训)。
+        # 预览浮窗保持不透明。
         self.setStyleSheet(
             f"""
             QWidget#progressPreviewPopup {{

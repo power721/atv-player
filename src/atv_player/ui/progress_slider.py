@@ -92,6 +92,7 @@ class ProgressSlider(QSlider):
                 painter.fillRect(QRectF(0, top, center, height), QColor(tokens.accent))
             colors = {
                 "cached": QColor(tokens.player_buffer),
+                "sponsor": QColor("#35d58b"),
                 "loading": QColor("#56a6ff"),
                 "failed": QColor("#ff6767"),
             }
@@ -106,7 +107,10 @@ class ProgressSlider(QSlider):
                     if end >= maximum
                     else round(diameter / 2 + (end - minimum) * scale)
                 )
-                if status == "cached":
+                if status == "sponsor":
+                    # 长视频中的短广告也至少显示一个像素。
+                    rect = QRectF(left, top, max(1, right - left), height)
+                elif status == "cached":
                     rect = QRectF(left, top, right - left, height)
                 else:
                     # 加载中或失败只占轨道底部两像素。

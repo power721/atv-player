@@ -5,6 +5,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from atv_player.bilibili_sponsor import DEFAULT_SPONSOR_SERVER
+
 if TYPE_CHECKING:
     from atv_player.danmaku.models import DanmakuSourceGroup
 
@@ -64,6 +66,8 @@ class AppConfig:
     # 源健康度:自动换源候选按健康分排序(展示顺序不受影响)。默认开。
     source_health_sort_enabled: bool = True
     bilibili_grouped_playlist_tree_enabled: bool = False
+    bilibili_sponsor_skip_enabled: bool = True
+    bilibili_sponsor_server: str = DEFAULT_SPONSOR_SERVER
     m3u_proxy_segment_prefetch_size: int = 2
     m3u8_ad_filter_mode: str = "smart"
     next_episode_preload_enabled: bool = True
@@ -341,6 +345,8 @@ class PlayItem:
     # 进度条悬停画面预览:爬虫在 playerContent 里下发的平台雪碧图声明
     # (红果 big_thumbs 等),None=本条目没有,悬停回退纯文字提示。
     preview_thumbs: PreviewThumbs | None = None
+    # B站播放源对应的分 P，独立于用户后来选择的弹幕源。
+    bilibili_cid: str = ""
 
 
 @dataclass(slots=True)

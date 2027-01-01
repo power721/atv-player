@@ -8,7 +8,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import httpx
+from cachetools import TTLCache
 
+from atv_player.bilibili_sponsor import (
+    DEFAULT_SPONSOR_SERVER,
+    normalize_server,
+    sponsor_query_url,
+    sponsor_ranges,
+)
 from atv_player.controllers.browse_controller import _map_vod_item
 from atv_player.controllers.douban_controller import _map_categories, _map_item
 from atv_player.controllers.pagination import page_count_from_payload
@@ -30,7 +37,7 @@ from atv_player.models import (
 from atv_player.request_headers import BROWSER_USER_AGENT
 
 _JAVA_MAP_HEADER_ENTRY_RE = re.compile(r"(?:^|,\s*)([A-Za-z0-9-]+)=(.*?)(?=,\s*[A-Za-z0-9-]+=|$)")
-_BILIBILI_DANMAKU_URL_RE = re.compile(r"^https?://comment\.bilibili\.com/\d+\.xml(?:\?.*)?$", re.IGNORECASE)
+_BILIBILI_DANMAKU_URL_RE = re.compile(r"^https?://comment\.bilibili\.com/(\d+)\.xml(?:\?.*)?$", re.IGNORECASE)
 _BILIBILI_BVID_RE = re.compile(r"^BV[0-9A-Za-z]+$")
 _BILIBILI_SS_ID_RE = re.compile(r"^ss(\d+)$", re.IGNORECASE)
 _BILIBILI_SEASON_ID_RE = re.compile(r"^season\$(\d+)$", re.IGNORECASE)
@@ -306,13 +313,14 @@ class BilibiliController:
         self._playback_history_loader = playback_history_loader
         self._playback_history_saver = playback_history_saver
         self._http_get = http_get
+        self._sponsor_cache = TTLCache(maxsize=128, ttl=600)
+        self._sponsor_cache_lock = threading.Lock()
         # 互动视频探测要直连 B站 view 接口:单测默认关(免真实网络),生产在 app 接线处开启
         self._probe_interactive_video = probe_interactive_video
 
-    def _is_bilibili_danmaku_url(self, value: object) -> bool:
-        return isinstance(value, str) and _BILIBILI_DANMAKU_URL_RE.match(value.strip()) is not None
-
-    def _extract_bilibili_danmaku_url(self, payload: dict[str, object]) -> str:
+    def _extract_bilibili_danmaku(
+        self, payload: dict[str, object]
+    ) -> tuple[str, str]:
         """弹幕字段值域:旧纯 URL 字符串 / [{"name":..., "url":...}] 列表
         (alist-tvbox 58027b47 起对齐 TVBox 弹幕约定)。"""
         raw = payload.get("danmaku")
@@ -320,9 +328,9 @@ class BilibiliController:
         for entry in candidates:
             value = entry.get("url") if isinstance(entry, dict) else entry
             url = str(value or "").strip()
-            if self._is_bilibili_danmaku_url(url):
-                return url
-        return ""
+            if match := _BILIBILI_DANMAKU_URL_RE.match(url):
+                return url, match[1]
+        return "", str(payload.get("cid") or "")
 
     def _build_danmaku_headers(self, headers: dict[str, str]) -> dict[str, str]:
         if not headers:
@@ -331,7 +339,7 @@ class BilibiliController:
         return {key: value for key, value in headers.items() if key.lower() in allowed and value}
 
     def _load_bilibili_danmaku(self, item: PlayItem, payload: dict[str, object]) -> None:
-        danmaku_url = self._extract_bilibili_danmaku_url(payload)
+        danmaku_url, item.bilibili_cid = self._extract_bilibili_danmaku(payload)
         if not danmaku_url:
             return
         headers = self._build_danmaku_headers(item.headers)
@@ -483,11 +491,8 @@ class BilibiliController:
         page_count = page_count_from_payload(payload, fallback_total=len(items), page_size=self._PAGE_SIZE)
         return items, page_count
 
-    def _fetch_interactive_video(self, vod_id: str) -> BilibiliInteractiveVideo | None:
-        """匿名查 view 接口判断是否互动视频(rights.is_stein_gate)。
-
-        纯提示用途,失败/超时/非互动一律返回 None,不影响详情与播放。
-        """
+    def _fetch_video_info(self, vod_id: str) -> dict | None:
+        """匿名查 view 接口，供互动视频提示和社区广告查询使用。"""
         try:
             response = self._http_get(
                 f"{_BILIBILI_VIEW_API}?{_bilibili_view_query(vod_id)}",
@@ -501,13 +506,65 @@ class BilibiliController:
             payload = json.loads(str(getattr(response, "text", "") or ""))
         except Exception as exc:
             logger.debug(
-                "Bilibili interactive probe failed vod_id=%s error=%s", vod_id, exc
+                "Bilibili view request failed vod_id=%s error=%s", vod_id, exc
             )
             return None
         if not isinstance(payload, dict) or payload.get("code") != 0:
             return None
         data = payload.get("data")
-        if not isinstance(data, dict):
+        return data if isinstance(data, dict) else None
+
+    def load_sponsor_segments(
+        self, vod_id: str, cid: str, server: str = DEFAULT_SPONSOR_SERVER
+    ) -> list[tuple[int, int]]:
+        """只用正在播放的条目定位分 P，不能沿用合集或上一个视频的 ID。"""
+        match = re.fullmatch(r"(BV[0-9A-Za-z]{10}|[1-9]\d*)(?:-([1-9]\d*))?", vod_id)
+        server = normalize_server(server)
+        if not match or not server:
+            return []
+        video_id, part = match.groups()
+        cid = part or cid
+        # 续播会重新创建 PlayItem。只复用同一服务、视频和分 P 的完整标注。
+        key = (server, video_id, cid)
+        with self._sponsor_cache_lock:
+            cached = self._sponsor_cache.get(key)
+        if cached:
+            return list(cached)
+        bvid = video_id if video_id.startswith("BV") else ""
+        if not bvid or not cid:
+            data = self._fetch_video_info(video_id)
+            if not data or (bvid and data.get("bvid") != bvid):
+                return []
+            bvid = str(data.get("bvid") or "")
+            cid = cid or str(data.get("cid") or "")
+        if not re.fullmatch(r"BV[0-9A-Za-z]{10}", bvid) or not re.fullmatch(r"[1-9]\d*", cid):
+            return []
+        url = sponsor_query_url(bvid, server)
+        for attempt in range(2):
+            try:
+                response = self._http_get(url, timeout=4.0)
+                status = getattr(response, "status_code", 200)
+                if status in (502, 503, 504) and attempt == 0:
+                    continue
+                if status != 200:
+                    return []
+                payload = json.loads(str(getattr(response, "text", "")))
+            except (httpx.TransportError, OSError) as exc:
+                logger.debug("Bilibili sponsor transport failed: %s", exc)
+                continue
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.debug("Bilibili sponsor query failed: %s", exc)
+                return []
+            ranges = sponsor_ranges(payload, bvid, cid)
+            if ranges:
+                with self._sponsor_cache_lock:
+                    self._sponsor_cache[key] = tuple(ranges)
+            return ranges
+        return []
+
+    def _fetch_interactive_video(self, vod_id: str) -> BilibiliInteractiveVideo | None:
+        data = self._fetch_video_info(vod_id)
+        if data is None:
             return None
         rights = data.get("rights")
         bvid = str(data.get("bvid") or "").strip()

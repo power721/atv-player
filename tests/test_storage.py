@@ -328,6 +328,19 @@ def test_settings_repository_round_trips_source_health_flags(tmp_path: Path) -> 
     assert loaded.source_health_sort_enabled is False
 
 
+def test_settings_repository_round_trips_bilibili_sponsor_skip(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    assert config.bilibili_sponsor_skip_enabled is True
+    assert config.bilibili_sponsor_server == "https://bsb.prts.cc"
+    config.bilibili_sponsor_skip_enabled = False
+    config.bilibili_sponsor_server = "https://example.org/bsb/"
+    repo.save_config(config)
+    loaded = repo.load_config()
+    assert loaded.bilibili_sponsor_skip_enabled is False
+    assert loaded.bilibili_sponsor_server == "https://example.org/bsb"
+
+
 def test_settings_repository_round_trips_chapter_auto_skip(tmp_path: Path) -> None:
     repo = SettingsRepository(tmp_path / "app.db")
     config = repo.load_config()
@@ -3164,6 +3177,8 @@ def test_settings_repository_defaults_missing_bilibili_grouped_playlist_tree_ena
     loaded = SettingsRepository(db_path).load_config()
 
     assert loaded.bilibili_grouped_playlist_tree_enabled is False
+    assert loaded.bilibili_sponsor_skip_enabled is True
+    assert loaded.bilibili_sponsor_server == "https://bsb.prts.cc"
 
 
 def test_app_config_defaults_ai_settings_disabled() -> None:

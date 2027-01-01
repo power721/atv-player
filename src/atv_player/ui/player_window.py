@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QGridLayout,
     QLabel,
@@ -75,6 +76,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from atv_player.bilibili_sponsor import DEFAULT_SPONSOR_SERVER
 from atv_player.chapter_skip import (
     SkipChapter,
     intro_skip_target,
@@ -401,10 +403,26 @@ class ClickableSlider(ProgressSlider):
         self._hover_preview_handler: ProgressPreviewManager | None = None
         self._buffer_value: int = 0
         self._chapter_positions: list[float] = []
+        self._sponsor_ranges: tuple[tuple[int, int], ...] = ()
+
+    def set_sponsor_ranges(self, ranges: Iterable[tuple[int, int]]) -> None:
+        markers = tuple(ranges)
+        if markers != self._sponsor_ranges:
+            self._sponsor_ranges = markers
+            self.update()
+
+    def sponsor_ranges(self) -> Iterable[tuple[int, int]]:
+        # 返回标注时可能还没拿到时长。整秒取整允许片尾相差一秒。
+        duration = self.maximum()
+        for start, end in self._sponsor_ranges:
+            if start < duration and end <= duration + 1:
+                yield start, min(end, duration)
 
     def _track_spans(self) -> Iterable[tuple[float, float, str]]:
         if self._buffer_value > self.value():
             yield self.value(), self._buffer_value, "cached"
+        for start, end in self.sponsor_ranges():
+            yield start, end, "sponsor"
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1015,6 +1033,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     global_search_requested = Signal(str)
     # 起播了一个条目(会话, 当前下标): 宿主据此知道"现在在看哪个", 电视模式拿它把正在看的频道落盘。
     item_started = Signal(object, int)
+    _sponsor_segments_loaded = Signal(int, object, object)
+    _RESTORE_LABELS = {"intro": "片头", "outro": "片尾", "sponsor": "赞助广告"}
     # 当前章节解析出的是漫画图片页(插件没声明、只在 playerContent 返回 pics://):
     # 播放器接不了,请宿主把本会话移交给漫画阅读窗口。
     manga_handoff_requested = Signal()
@@ -1101,9 +1121,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     _NEXT_EPISODE_PRELOAD_DELAY_MS = 10_000
     _NEXT_EPISODE_PRELOAD_REMAINING_SECONDS = 150
     _NEXT_EPISODE_PRELOAD_TTL_SECONDS = 300.0
-    # 跳过片段确认横幅:片尾跳过前倒计时确认;片头直跳后可返回原进度。
+    # 切集前保留取消时间，跳过后的返回提示只短暂显示。
     _SKIP_COUNTDOWN_SECONDS = 5.0
-    _INTRO_RESTORE_BANNER_SECONDS = 8.0
+    _RESTORE_BANNER_SECONDS = 3.0
     # 互动视频提示条停留时长:起始片段常只有几十秒,停留过短等于没提示
     _INTERACTIVE_NOTICE_SECONDS = 15.0
     _SKIP_BANNER_TICK_MS = 200
@@ -1140,6 +1160,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         drive_link_loader=None,
         source_health_store=None,
         metadata_comments_provider=None,
+        bilibili_sponsor_loader: Callable[[str, str, str], list[tuple[int, int]]] | None = None,
     ) -> None:
         super().__init__(
             title="alist-tvbox 播放器",
@@ -1167,6 +1188,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._heat_controller = heat_controller
         self._source_health_store = source_health_store
         self._metadata_comments_provider = metadata_comments_provider
+        self._bilibili_sponsor_loader = bilibili_sponsor_loader
+        self._sponsor_request_id = 0
+        self._sponsor_item: PlayItem | None = None
+        self._pending_sponsor_ranges: list[tuple[int, int]] = []
+        self._sponsor_segments_loaded.connect(self._handle_sponsor_segments)
         self._pending_play_health_key: str | None = None
         self._drive_link_loader = drive_link_loader
         self._heat_summary_request_id = 0
@@ -1950,16 +1976,34 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.video_stack_layout.addWidget(self.video_widget)
         self.video_stack_layout.addWidget(self.video_poster_overlay)
         video_layout.addWidget(self.video_stack)
-        # 跳过片段确认横幅:悬浮在视频区底部中央(片尾倒计时 / 片头返回原进度)。
-        self.skip_banner = QWidget(self.video_stack)
-        self.skip_banner.setObjectName("skipConfirmBanner")
-        self.skip_banner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        skip_banner_layout = QHBoxLayout(self.skip_banner)
-        skip_banner_layout.setContentsMargins(18, 10, 12, 10)
+        # 由系统合成半透明背景。直接在原生 mpv 子窗口上绘制会透出冻结的海报。
+        self.skip_banner = QWidget(
+            self,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self.skip_banner.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.skip_banner.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        banner_panel = QWidget()
+        banner_panel.setObjectName("skipConfirmBanner")
+        outer_layout = QVBoxLayout(self.skip_banner)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.addWidget(banner_panel)
+        skip_banner_layout = QHBoxLayout(banner_panel)
+        skip_banner_layout.setContentsMargins(14, 5, 6, 5)
         skip_banner_layout.setSpacing(12)
         self.skip_banner_label = QLabel("")
         self.skip_banner_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # 浅色画面下用文字阴影保持可读性，避免加深整个提示条。
+        text_shadow = QGraphicsDropShadowEffect(self.skip_banner_label)
+        text_shadow.setColor(QColor(0, 0, 0, 220))
+        text_shadow.setOffset(0, 1)
+        text_shadow.setBlurRadius(3)
+        self.skip_banner_label.setGraphicsEffect(text_shadow)
         self.skip_banner_button = QPushButton("")
+        self.skip_banner_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.skip_banner_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.skip_banner_button.clicked.connect(self._handle_skip_banner_button)
         skip_banner_layout.addWidget(self.skip_banner_label)
@@ -2037,7 +2081,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.telemetry_label.setObjectName("telemetryBadge")
         self.telemetry_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.telemetry_label.hide()
-        # B站发送弹幕输入条:快捷键 B 唤出,悬浮在视频区底部中央(skip banner 同款挂法),
+        # B站发送弹幕输入条:快捷键 B 唤出,悬浮在视频区底部中央,
         # 不进底部控制栏(全屏时控制栏整体隐藏,发弹幕恰恰多发生在全屏观影时)。
         self.danmaku_input_bar = QWidget(self.video_stack)
         self.danmaku_input_bar.setObjectName("danmakuInputBar")
@@ -2111,6 +2155,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             mini_bar_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mini_progress = ClickableSlider(Qt.Orientation.Horizontal)
         self.mini_progress.setFixedHeight(14)
+        self.mini_progress.set_hover_tooltip_formatter(self._format_progress_tooltip)
         self.mini_time_label = QLabel("00:00 / 00:00")
         self.mini_channel_label = QLabel("")
         self.mini_restore_button = QPushButton("")
@@ -2427,12 +2472,15 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             )
         self.opening_spin.setStyleSheet(skip_spinbox_qss)
         self.ending_spin.setStyleSheet(skip_spinbox_qss)
-        # 跳过横幅与互动视频提示条同一套外观;样式表只级联到各自子控件,两处都要设。
         overlay_banner_qss = f"""
             QWidget#skipConfirmBanner, QWidget#interactiveVideoNotice {{
                 background-color: {player_tokens.player_overlay_bg};
                 border: 1px solid {player_tokens.player_button_border};
                 border-radius: 16px;
+            }}
+            QWidget#skipConfirmBanner {{
+                background-color: rgba(0, 0, 0, 106);
+                border-color: rgba(255, 255, 255, 60);
             }}
             QWidget#skipConfirmBanner QLabel, QWidget#interactiveVideoNotice QLabel {{
                 background-color: transparent;
@@ -2442,8 +2490,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             """
         self.skip_banner.setStyleSheet(overlay_banner_qss)
         self.interactive_notice.setStyleSheet(overlay_banner_qss)
-        # 小窗悬浮控制栏: 面板同跳过横幅, 按钮用播放器控制按钮样式
-        # (图标按钮不加内边距, 文字按钮补水平内边距, 同 banner_button_qss 的后置规则)。
+        # 小窗悬浮控制栏使用播放器控制按钮样式
+        # (图标按钮不加内边距, 文字按钮补水平内边距)。
         self.mini_control_bar.setStyleSheet(
             f"""
             QWidget#miniPlayerControlBar {{
@@ -2475,20 +2523,29 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             mini_bar_button.setStyleSheet(mini_bar_icon_button_qss)
         for mini_bar_button in (self.mini_close_button,):
             mini_bar_button.setStyleSheet(mini_bar_text_button_qss)
-        skip_banner_button_qss = build_player_control_button_qss(
-            player_tokens,
-            border_radius=12,
-        )
-        # 构建 QSS 的 padding:0 会让文字贴边,这里补水平内边距(后置规则覆盖)。
-        banner_button_qss = (
-            skip_banner_button_qss
+        self.skip_banner_button.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(0, 0, 0, 40);
+                color: white;
+                border: 1px solid rgba(255, 255, 255, 120);
+                border-radius: 12px;
+                padding: 0 16px;
+            }
+            QPushButton:hover {
+                background-color: rgba(0, 0, 0, 70);
+                border-color: white;
+            }
+            QPushButton:pressed {
+                background-color: rgba(0, 0, 0, 90);
+            }
+        """)
+        self.interactive_notice_button.setStyleSheet(
+            build_player_control_button_qss(player_tokens, border_radius=12)
             + "\nQPushButton { padding-left: 16px; padding-right: 16px; }"
         )
-        self.skip_banner_button.setStyleSheet(banner_button_qss)
-        self.interactive_notice_button.setStyleSheet(banner_button_qss)
         self.skip_banner_button.setFixedHeight(30)
         self.interactive_notice_button.setFixedHeight(30)
-        # 播完相关推荐浮层:底色必须不透明(同 skipConfirmBanner,5214b540 教训)。
+        # 原生视频区内的浮层保持不透明，避免海报残影（5214b540）。
         self.related_overlay.setStyleSheet(
             f"""
             QWidget#relatedRecommendationOverlay {{
@@ -2543,7 +2600,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             }}
             """
         )
-        # 背景必须不透明(同 skipConfirmBanner,5214b540 教训):这台环境的原生
+        # 背景必须不透明(5214b540):这台环境的原生
         # mpv 窗口上,半透明/纯透明 QSS 与 WA_TranslucentBackground 都试过,
         # 前者混出底色残影、后者整个文本不可见,只有不透明底可靠。
         self.telemetry_label.setStyleSheet(
@@ -2558,7 +2615,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             }}
             """
         )
-        # 发弹幕输入条:底色必须不透明(同 skipConfirmBanner,5214b540 教训)
+        # 发弹幕输入条也直接叠在原生视频上。
         self.danmaku_input_bar.setStyleSheet(
             f"""
             QWidget#danmakuInputBar {{
@@ -6343,6 +6400,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._auto_advance_locked = False
         self._hide_skip_banner()
         self._hide_related_overlay()
+        # mpv 的 file_loaded 不带条目标识，续播时上一个文件的通知可能迟到。
+        # 以当前条目实际开始加载为准，避免空 CID 的查询占掉本次播放的机会。
+        self._load_sponsor_segments()
         self._configure_video_surface_widgets()
         self._sync_interactive_video_notice()
         if defer_post_load_configuration:
@@ -7342,6 +7402,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return self._can_deliver_async_result()
 
     def _invalidate_play_item_resolution(self) -> None:
+        self._sponsor_request_id += 1
+        self._sponsor_item = None
+        self._set_sponsor_ranges([])
+        if self._skip_banner_kind == "sponsor":
+            self._hide_skip_banner()
         self._play_item_request_id += 1
         self._pending_play_item_load = None
         self._playback_loader_request_id += 1
@@ -7994,6 +8059,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._append_log("详情解析完成", dedupe=True)
         if pending_loader.hydrate_only:
             current_item = self.session.playlist[self.current_index]
+            self._load_sponsor_segments()
             self._maybe_restore_cached_danmaku_for_current_item(allow_with_playback_loader=True)
             self._refresh_subtitle_state()
             self._schedule_followup_subtitle_refresh_if_needed(current_item)
@@ -8063,6 +8129,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if pending_loader is None:
             return
         if pending_loader.hydrate_only:
+            # 详情补全失败时仍可通过 BV 号或播放 ID 解析分 P。
+            self._load_sponsor_segments()
             self._append_log(f"详情加载失败: {message}")
             return
         if self._try_auto_switch_source_after_failure():
@@ -14431,8 +14499,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _begin_ending_skip_countdown(self) -> None:
         self._skip_banner_kind = "ending"
-        self._skip_banner_remaining_seconds = float(self._SKIP_COUNTDOWN_SECONDS)
-        self._skip_banner_last_tick = time.monotonic()
+        self._skip_banner_remaining_seconds = self._SKIP_COUNTDOWN_SECONDS
         self._intro_restore_position = None
         self.skip_banner_button.setText("取消")
         self._render_skip_banner_label()
@@ -14468,10 +14535,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _show_restore_banner(
         self, kind: str, original_position: int, skipped_seconds: int
     ) -> None:
-        """跳片头/片尾后的"返回原进度"横幅(kind: intro / outro)。"""
+        """自动跳过后提供“返回原进度”操作。"""
         self._skip_banner_kind = kind
-        self._skip_banner_remaining_seconds = float(self._INTRO_RESTORE_BANNER_SECONDS)
-        self._skip_banner_last_tick = time.monotonic()
+        self._skip_banner_remaining_seconds = self._RESTORE_BANNER_SECONDS
         self._intro_restore_position = original_position
         self._intro_skip_skipped_seconds = skipped_seconds
         self.skip_banner_button.setText("返回原进度")
@@ -14482,24 +14548,29 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if self._skip_banner_kind == "ending":
             remaining = max(0, int(self._skip_banner_remaining_seconds + 0.999))
             self.skip_banner_label.setText(f"{remaining} 秒后跳过片尾，进入下一集")
-        elif self._skip_banner_kind in ("intro", "outro"):
-            label = "片头" if self._skip_banner_kind == "intro" else "片尾"
+        elif self._skip_banner_kind in self._RESTORE_LABELS:
+            label = self._RESTORE_LABELS[self._skip_banner_kind]
             self.skip_banner_label.setText(
                 f"已跳过{label} {self._format_time(self._intro_skip_skipped_seconds)}"
             )
 
     def _show_skip_banner(self) -> None:
         self._skip_banner_last_tick = time.monotonic()
-        if self._is_mini_player:
-            # 小窗放不下横幅: 不显示, 但倒计时照走, 到点仍自动切集/返回原进度
-            if not self._skip_banner_timer.isActive():
-                self._skip_banner_timer.start()
+        if not self._skip_banner_timer.isActive():
+            self._skip_banner_timer.start()
+        self._sync_skip_banner()
+
+    def _sync_skip_banner(self) -> None:
+        if self._skip_banner_kind is None:
+            return
+        if self._is_mini_player or not self.isVisible() or self.isMinimized():
+            # 小窗或播放器不可见时只保留倒计时。
+            self.skip_banner.hide()
             return
         self._position_skip_banner()
         self.skip_banner.show()
         self.skip_banner.raise_()
-        if not self._skip_banner_timer.isActive():
-            self._skip_banner_timer.start()
+        self._position_danmaku_input()
 
     def _hide_skip_banner(self) -> None:
         self._skip_banner_timer.stop()
@@ -14507,16 +14578,17 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._skip_banner_remaining_seconds = 0.0
         self._intro_restore_position = None
         self.skip_banner.hide()
+        self._position_danmaku_input()
 
     def _position_skip_banner(self) -> None:
         banner_size = self.skip_banner.sizeHint()
-        parent_rect = self.video_stack.rect()
-        if parent_rect.width() <= 0 or parent_rect.height() <= 0:
-            return
-        margin = max(12, parent_rect.height() // 15)
-        x = max(0, (parent_rect.width() - banner_size.width()) // 2)
-        y = max(0, parent_rect.height() - banner_size.height() - margin)
-        self.skip_banner.setGeometry(x, y, banner_size.width(), banner_size.height())
+        x = max(0, (self.width() - banner_size.width()) // 2)
+        if self.bottom_area.isVisible():
+            bottom = self.bottom_area.mapTo(self, QPoint()).y() - 4
+        else:
+            bottom = self.height() - 8
+        y = max(0, bottom - banner_size.height())
+        self.skip_banner.setGeometry(QRect(self.mapToGlobal(QPoint(x, y)), banner_size))
 
     def _position_telemetry_badge(self) -> None:
         badge_size = self.telemetry_label.sizeHint()
@@ -14659,8 +14731,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         height = self.danmaku_input_bar.sizeHint().height()
         x = max(0, (parent_rect.width() - width) // 2)
         y = parent_rect.height() - height - max(12, parent_rect.height() // 15)
-        if not self.skip_banner.isHidden():
-            y = max(0, y - self.skip_banner.height() - 8)
+        if self.skip_banner.isVisible():
+            banner_top = self.video_stack.mapFromGlobal(self.skip_banner.pos()).y()
+            y = max(0, min(y, banner_top - height - 8))
         self.danmaku_input_bar.setGeometry(x, y, width, height)
 
     def _submit_danmaku_input(self) -> None:
@@ -14939,12 +15012,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._hide_skip_banner()
             self._append_log("已取消跳过片尾，将继续播放本集")
             return
-        if kind in ("intro", "outro"):
+        if kind in self._RESTORE_LABELS:
             restore_position = self._intro_restore_position
             self._hide_skip_banner()
             if restore_position is None:
                 return
-            label = "片头" if kind == "intro" else "片尾"
+            label = self._RESTORE_LABELS[kind]
             self._append_log(
                 f"已返回{label}原进度: {self._format_time(restore_position)}"
             )
@@ -14982,17 +15055,17 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if self._slider_dragging:
             return
         duration = self.video.duration_seconds() if hasattr(self.video, "duration_seconds") else 0
-        if hasattr(self.video, "position_seconds"):
-            try:
-                position = self.video.position_seconds() or 0
-            except Exception:
-                position = 0
-        else:
-            position = 0
+        try:
+            observed_position = self.video.position_seconds()
+        except Exception:
+            observed_position = None
+        position = observed_position or 0
         effective_duration = self._update_playback_observation(
             position=int(position),
             duration=int(duration),
         )
+        if observed_position is not None and self._maybe_skip_sponsor(int(position), effective_duration):
+            return
         if self._maybe_begin_chapter_outro_skip(int(position), effective_duration):
             return
         if (
@@ -15065,6 +15138,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         tree_mode = self._grouped_playlist_tree_enabled()
         self._update_log_section_host_layout()
         self.refresh_bottom_area_visibility()
+        self._sync_skip_banner()
         self.sidebar_actions_widget.setHidden(chrome_hidden)
         self.sidebar_container.setHidden(sidebar_hidden)
         if playlist_panel_visible:
@@ -15795,6 +15869,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _format_progress_tooltip(self, seconds: int) -> str:
         text = self._format_time(seconds)
+        for start, end in self.progress.sponsor_ranges():
+            if start <= seconds < end:
+                text += f" · 赞助广告 {self._format_time(start)}–{self._format_time(end)}"
+                break
         chapter = self._chapter_at(seconds)
         if chapter is None:
             return text
@@ -15865,6 +15943,79 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         )
         item = self._current_play_item()
         self._progress_preview.attach(item.preview_thumbs if item is not None else None)
+
+    def _load_sponsor_segments(self) -> None:
+        item = self._current_play_item()
+        loader = self._bilibili_sponsor_loader
+        if (
+            loader is None
+            or item is None
+            or item is self._sponsor_item
+            or item.is_live
+            or self._is_live_session()
+            or not self._is_bilibili_metadata_session()
+            or not getattr(self.config, "bilibili_sponsor_skip_enabled", True)
+        ):
+            return
+        # 已有可播地址时可以先起播，等后台加载器补齐分 P 后再发起查询。
+        pending = self._pending_playback_loader
+        if pending is not None and pending.hydrate_only and not item.bilibili_cid:
+            return
+        self._sponsor_item = item
+        request_id = self._sponsor_request_id
+        vod_id, cid = item.vod_id, item.bilibili_cid
+        server = getattr(self.config, "bilibili_sponsor_server", DEFAULT_SPONSOR_SERVER)
+
+        def run() -> None:
+            try:
+                ranges = loader(vod_id, cid, server)
+                if self._is_window_alive():
+                    self._sponsor_segments_loaded.emit(request_id, item, ranges)
+            except Exception:
+                logger.debug("Bilibili sponsor lookup failed", exc_info=True)
+
+        threading.Thread(target=run, daemon=True, name="bilibili-sponsor").start()
+
+    def _handle_sponsor_segments(
+        self, request_id: int, item: PlayItem, ranges: list[tuple[int, int]]
+    ) -> None:
+        if request_id != self._sponsor_request_id or item is not self._current_play_item():
+            return
+        self._set_sponsor_ranges(ranges)
+        if ranges:
+            self._append_log(f"B站社区标注了 {len(ranges)} 段赞助广告")
+
+    def _set_sponsor_ranges(self, ranges: list[tuple[int, int]]) -> None:
+        # 跳过或撤销后仍保留完整标记，只有待跳过列表会消耗。
+        self.progress.set_sponsor_ranges(ranges)
+        self.mini_progress.set_sponsor_ranges(ranges)
+        self._pending_sponsor_ranges = ranges.copy()
+
+    def _maybe_skip_sponsor(self, position: int, duration: int) -> bool:
+        if (
+            not self._pending_sponsor_ranges
+            or not self.is_playing
+            or duration <= 0
+            or self._skip_banner_kind == "ending"
+            or self._sponsor_item is not self._current_play_item()
+            or not getattr(self.config, "bilibili_sponsor_skip_enabled", True)
+        ):
+            return False
+        for index, (start, end) in enumerate(self._pending_sponsor_ranges):
+            if start <= position < end <= duration + 1:
+                # 每段只跳一次，撤销或回拖都能正常看完。保留最后一秒走自然 EOF。
+                self._pending_sponsor_ranges.pop(index)
+                target = min(end, duration - 1)
+                if target <= position:
+                    return False
+                try:
+                    self.controls.seek(target)
+                except Exception:
+                    logger.debug("Bilibili sponsor seek failed", exc_info=True)
+                    return False
+                self._show_restore_banner("sponsor", position, target - position)
+                return True
+        return False
 
     def _chapter_auto_skip_enabled(self) -> bool:
         # config 缺省(测试注入)时跟随 AppConfig 默认值:开启。
@@ -16627,6 +16778,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        self._sync_skip_banner()
         if self._restore_pseudo_maximized_on_show:
             self._restore_pseudo_maximized_on_show = False
             normal_geometry = self._restored_pseudo_normal_geometry
@@ -16708,9 +16860,20 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._apply_visibility_state()
             self._schedule_always_on_top_reapply()
 
+    def hideEvent(self, event) -> None:
+        self.skip_banner.hide()
+        super().hideEvent(event)
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if self.skip_banner.isVisible():
+            self._position_skip_banner()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._refresh_width_adaptive_control_visibility()
+        if self.skip_banner.isVisible():
+            self._position_skip_banner()
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if not hasattr(self, "video_widget"):
@@ -16729,9 +16892,15 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         details = getattr(self, "details", None)
         if watched is details and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
             self._update_log_section_max_height()
+        if (
+            watched is getattr(self, "bottom_area", None)
+            and event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide)
+            and self.skip_banner.isVisible()
+        ):
+            self._position_skip_banner()
+            self._position_danmaku_input()
         video_stack = getattr(self, "video_stack", None)
         if watched is video_stack and event.type() == QEvent.Type.Resize:
-            self._position_skip_banner()
             self._position_telemetry_badge()
             self._position_danmaku_input()
             if not self.interactive_notice.isHidden():

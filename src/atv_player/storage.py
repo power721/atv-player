@@ -8,6 +8,7 @@ import time
 from typing import Any, cast
 import uuid
 
+from atv_player.bilibili_sponsor import DEFAULT_SPONSOR_SERVER, normalize_server
 from atv_player.metadata.tmdb_pool import canonicalize_mirror_value
 from atv_player.models import AppConfig, AppIdentity
 from atv_player.source_preferences import (
@@ -604,6 +605,8 @@ class SettingsRepository:
                     source_health_learning_enabled INTEGER NOT NULL DEFAULT 1,
                     source_health_sort_enabled INTEGER NOT NULL DEFAULT 1,
                     bilibili_grouped_playlist_tree_enabled INTEGER NOT NULL DEFAULT 0,
+                    bilibili_sponsor_skip_enabled INTEGER NOT NULL DEFAULT 1,
+                    bilibili_sponsor_server TEXT NOT NULL DEFAULT '',
                     m3u_proxy_segment_prefetch_size INTEGER NOT NULL DEFAULT 2,
                     m3u8_ad_filter_mode TEXT NOT NULL DEFAULT 'smart',
                     next_episode_preload_enabled INTEGER NOT NULL DEFAULT 1,
@@ -888,6 +891,16 @@ class SettingsRepository:
             if "bilibili_grouped_playlist_tree_enabled" not in columns:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN bilibili_grouped_playlist_tree_enabled INTEGER NOT NULL DEFAULT 0"
+                )
+            if "bilibili_sponsor_skip_enabled" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN bilibili_sponsor_skip_enabled "
+                    "INTEGER NOT NULL DEFAULT 1"
+                )
+            if "bilibili_sponsor_server" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN bilibili_sponsor_server "
+                    "TEXT NOT NULL DEFAULT ''"
                 )
             if "m3u_proxy_segment_prefetch_size" not in columns:
                 conn.execute(
@@ -1374,6 +1387,8 @@ class SettingsRepository:
                     source_health_learning_enabled,
                     source_health_sort_enabled,
                     bilibili_grouped_playlist_tree_enabled,
+                    bilibili_sponsor_skip_enabled,
+                    bilibili_sponsor_server,
                     m3u_proxy_segment_prefetch_size,
                     m3u8_ad_filter_mode,
                     next_episode_preload_enabled,
@@ -1501,6 +1516,8 @@ class SettingsRepository:
             source_health_learning_enabled,
             source_health_sort_enabled,
             bilibili_grouped_playlist_tree_enabled,
+            bilibili_sponsor_skip_enabled,
+            bilibili_sponsor_server,
             m3u_proxy_segment_prefetch_size,
             m3u8_ad_filter_mode,
             next_episode_preload_enabled,
@@ -1653,6 +1670,9 @@ class SettingsRepository:
             bilibili_grouped_playlist_tree_enabled=_normalize_bilibili_grouped_playlist_tree_enabled(
                 bilibili_grouped_playlist_tree_enabled
             ),
+            bilibili_sponsor_skip_enabled=bool(bilibili_sponsor_skip_enabled),
+            bilibili_sponsor_server=normalize_server(bilibili_sponsor_server)
+            or DEFAULT_SPONSOR_SERVER,
             m3u_proxy_segment_prefetch_size=_normalize_m3u_proxy_segment_prefetch_size(
                 m3u_proxy_segment_prefetch_size
             ),
@@ -1807,6 +1827,8 @@ class SettingsRepository:
                     source_health_learning_enabled = ?,
                     source_health_sort_enabled = ?,
                     bilibili_grouped_playlist_tree_enabled = ?,
+                    bilibili_sponsor_skip_enabled = ?,
+                    bilibili_sponsor_server = ?,
                     m3u_proxy_segment_prefetch_size = ?,
                     m3u8_ad_filter_mode = ?,
                     next_episode_preload_enabled = ?,
@@ -1957,6 +1979,8 @@ class SettingsRepository:
                     int(getattr(config, "source_health_learning_enabled", True)),
                     int(getattr(config, "source_health_sort_enabled", True)),
                     int(config.bilibili_grouped_playlist_tree_enabled),
+                    int(config.bilibili_sponsor_skip_enabled),
+                    normalize_server(config.bilibili_sponsor_server),
                     _normalize_m3u_proxy_segment_prefetch_size(config.m3u_proxy_segment_prefetch_size),
                     _normalize_m3u8_ad_filter_mode(config.m3u8_ad_filter_mode),
                     int(config.next_episode_preload_enabled),

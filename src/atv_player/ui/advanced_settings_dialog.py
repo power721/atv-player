@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -32,6 +33,12 @@ from PySide6.QtWidgets import (
 
 from atv_player import cache_management
 from atv_player.ai import AIProviderConfig, OpenAICompatibleClient
+from atv_player.bilibili_sponsor import (
+    DEFAULT_SPONSOR_SERVER,
+    SPONSOR_SERVER_LIST,
+    normalize_server,
+    sponsor_servers,
+)
 from atv_player.controllers.youtube_category_config import (
     load_youtube_category_config,
     parse_youtube_category_config,
@@ -92,6 +99,7 @@ class _InitialContentSignals(QObject):
     logs_failed = Signal(str)
     tmdb_speed_test_finished = Signal(object)
     dandan_test_finished = Signal(object)
+    sponsor_servers_loaded = Signal(object)
 
 
 def _emit_initial_content_signal(signal, *args) -> None:
@@ -120,6 +128,16 @@ def _load_initial_content_in_background(signals: _InitialContentSignals, app_log
         _emit_initial_content_signal(signals.logs_failed, f"日志读取失败: {exc}")
         return
     _emit_initial_content_signal(signals.logs_loaded, records)
+
+
+def _load_sponsor_servers(signals: _InitialContentSignals) -> None:
+    try:
+        response = httpx.get(SPONSOR_SERVER_LIST, timeout=6.0, follow_redirects=True)
+        response.raise_for_status()
+        servers = sponsor_servers(response.json())
+    except (httpx.HTTPError, ValueError, OSError):
+        servers = {}
+    _emit_initial_content_signal(signals.sponsor_servers_loaded, servers)
 
 
 def _test_dandan_server_in_background(signals: _InitialContentSignals, base_url: str) -> None:
@@ -377,6 +395,25 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             "自动换源候选按源健康度排序"
         )
         self.bilibili_grouped_playlist_tree_enabled_checkbox = QCheckBox("B站播放列表显示为分组树")
+        self.bilibili_sponsor_skip_enabled_checkbox = QCheckBox(
+            "B站自动跳过社区标注的赞助广告（空降助手）"
+        )
+        self.bilibili_sponsor_skip_enabled_checkbox.setToolTip(
+            "向所选服务端发送 BV 号的哈希前缀。跳过后可点击“返回原进度”。"
+        )
+        self.sponsor_server_combo = FlatComboBox()
+        self.sponsor_server_combo.setSizeAdjustPolicy(
+            FlatComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.sponsor_server_edit = QLineEdit()
+        self.sponsor_server_edit.setPlaceholderText("服务端根地址，例如 https://bsb.prts.cc")
+        if config.bilibili_sponsor_server != DEFAULT_SPONSOR_SERVER:
+            self.sponsor_server_edit.setText(config.bilibili_sponsor_server)
+        self.sponsor_refresh_button = QPushButton("刷新列表")
+        self.sponsor_refresh_button.setToolTip(SPONSOR_SERVER_LIST)
+        self._sponsor_list_requested = False
+        self._sponsor_list_loading = False
+        self._populate_sponsor_servers({}, config.bilibili_sponsor_server)
         self.next_episode_preload_enabled_checkbox = QCheckBox(
             "预加载下一集（提前解析播放地址并预热网盘直链）"
         )
@@ -490,6 +527,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self._initial_content_signals.logs_failed.connect(self.log_console.set_status_message)
         self._initial_content_signals.tmdb_speed_test_finished.connect(self._apply_tmdb_speed_results)
         self._initial_content_signals.dandan_test_finished.connect(self._apply_dandan_test_result)
+        self._initial_content_signals.sponsor_servers_loaded.connect(self._apply_sponsor_servers)
         self.logging_enabled_checkbox = self.log_console.logging_enabled_checkbox
         self.cache_group = QGroupBox("缓存管理")
         self.cache_root_label = QLabel("")
@@ -622,6 +660,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         )
         self.bilibili_grouped_playlist_tree_enabled_checkbox.setChecked(
             config.bilibili_grouped_playlist_tree_enabled
+        )
+        self.bilibili_sponsor_skip_enabled_checkbox.setChecked(
+            config.bilibili_sponsor_skip_enabled
         )
         self.next_episode_preload_enabled_checkbox.setChecked(
             config.next_episode_preload_enabled
@@ -772,6 +813,12 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         playback_layout.addRow(self.source_health_learning_enabled_checkbox)
         playback_layout.addRow(self.source_health_sort_enabled_checkbox)
         playback_layout.addRow(self.bilibili_grouped_playlist_tree_enabled_checkbox)
+        playback_layout.addRow(self.bilibili_sponsor_skip_enabled_checkbox)
+        sponsor_row = QHBoxLayout()
+        sponsor_row.addWidget(self.sponsor_server_combo, 1)
+        sponsor_row.addWidget(self.sponsor_refresh_button)
+        playback_layout.addRow("空降助手服务端", sponsor_row)
+        playback_layout.addRow(self.sponsor_server_edit)
         playback_layout.addRow(self.next_episode_preload_enabled_checkbox)
         playback_layout.addRow(self.chapter_auto_skip_enabled_checkbox)
         playback_layout.addRow(self.media_disk_cache_enabled_checkbox)
@@ -791,10 +838,16 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         following_backend_layout.addRow(self.following_backend_auto_subscribe_checkbox)
         following_backend_layout.addRow(self.following_backend_hint_label)
         self.following_backend_group.setLayout(following_backend_layout)
-        playback_tab_layout = QVBoxLayout(self.playback_tab)
+        playback_content = QWidget()
+        playback_tab_layout = QVBoxLayout(playback_content)
         playback_tab_layout.addWidget(self.playback_group)
         playback_tab_layout.addWidget(self.following_backend_group)
         playback_tab_layout.addStretch(1)
+        playback_scroll = QScrollArea()
+        playback_scroll.setWidgetResizable(True)
+        playback_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        playback_scroll.setWidget(playback_content)
+        QVBoxLayout(self.playback_tab).addWidget(playback_scroll)
 
         youtube_layout = QFormLayout()
         youtube_layout.addRow("Cookie", self.youtube_cookie_browser_combo)
@@ -869,6 +922,11 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.tmdb_endpoint_combo.currentIndexChanged.connect(self._sync_tmdb_endpoint_inputs)
         self.tmdb_speed_test_button.clicked.connect(self._test_tmdb_endpoints)
         self.dandan_test_button.clicked.connect(self._test_dandan_server)
+        self.sponsor_refresh_button.clicked.connect(self._refresh_sponsor_servers)
+        self.sponsor_server_combo.currentIndexChanged.connect(self._sync_sponsor_inputs)
+        self.settings_tabs.currentChanged.connect(self._sync_sponsor_inputs)
+        self.bilibili_sponsor_skip_enabled_checkbox.toggled.connect(self._sync_sponsor_inputs)
+        self._sync_sponsor_inputs()
         self.network_proxy_mode_combo.currentIndexChanged.connect(self._sync_network_proxy_inputs)
         self.youtube_category_source_combo.currentIndexChanged.connect(self._sync_youtube_category_source_inputs)
         self.youtube_category_browse_button.clicked.connect(self._browse_youtube_category_file)
@@ -935,6 +993,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             self.youtube_region_combo,
             self.youtube_category_source_combo,
             self.mpv_hwdec_mode_combo,
+            self.sponsor_server_combo,
             self.ai_chat_model_combo,
         ):
             combo.setStyleSheet(combo_qss)
@@ -955,6 +1014,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             self.mpv_default_readahead_edit,
             self.m3u_proxy_segment_prefetch_size_edit,
             self.dandan_base_url_edit,
+            self.sponsor_server_edit,
         ):
             edit.setStyleSheet(line_edit_qss)
             edit.setFixedHeight(42)
@@ -1166,6 +1226,47 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         api_key = self.tmdb_api_key_edit.text().strip()
         self._start_background_thread(_test_tmdb_endpoints_in_background, api_key)
 
+    def _sync_sponsor_inputs(self) -> None:
+        enabled = self.bilibili_sponsor_skip_enabled_checkbox.isChecked()
+        self.sponsor_server_combo.setEnabled(enabled)
+        self.sponsor_refresh_button.setEnabled(enabled and not self._sponsor_list_loading)
+        self.sponsor_server_edit.setVisible(
+            enabled and not self.sponsor_server_combo.currentData()
+        )
+        if (
+            enabled
+            and not self._sponsor_list_requested
+            and self.settings_tabs.currentWidget() is self.playback_tab
+        ):
+            self._refresh_sponsor_servers()
+
+    def _refresh_sponsor_servers(self) -> None:
+        self._sponsor_list_requested = True
+        self._sponsor_list_loading = True
+        self.sponsor_refresh_button.setText("加载中…")
+        self.sponsor_refresh_button.setEnabled(False)
+        self._start_background_thread(_load_sponsor_servers)
+
+    def _populate_sponsor_servers(self, servers: dict[str, str], selected: str) -> None:
+        options = {DEFAULT_SPONSOR_SERVER: "主站", **servers}
+        if selected:
+            options.setdefault(selected, "已保存")
+        combo = self.sponsor_server_combo
+        combo.blockSignals(True)
+        combo.clear()
+        for url, label in options.items():
+            combo.addItem(f"{label}  {url}", url)
+        combo.addItem("自定义服务端…", "")
+        combo.setCurrentIndex(combo.findData(selected))
+        combo.blockSignals(False)
+
+    def _apply_sponsor_servers(self, servers: dict[str, str]) -> None:
+        self._sponsor_list_loading = False
+        self.sponsor_refresh_button.setText("刷新列表" if servers else "加载失败，重试")
+        if servers:
+            self._populate_sponsor_servers(servers, self.sponsor_server_combo.currentData())
+        self._sync_sponsor_inputs()
+
     def _test_dandan_server(self) -> None:
         if self._dandan_test_running:
             return
@@ -1367,7 +1468,10 @@ class AdvancedSettingsDialog(ThemedDialogBase):
 
     def _validated_playback_values(
         self,
-    ) -> tuple[bool, bool, bool, bool, int, str, int, int, int, str, str, bool, bool] | None:
+    ) -> tuple[
+        bool, bool, bool, bool, bool, bool, bool, int, bool,
+        int, str, int, int, int, str, str, bool, bool,
+    ] | None:
         def parse_int(text: str, *, label: str, minimum: int, maximum: int) -> int | None:
             try:
                 value = int(text.strip())
@@ -1450,6 +1554,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             self.playback_auto_switch_source_on_failure_checkbox.isChecked(),
             self.loudness_normalization_checkbox.isChecked(),
             self.bilibili_grouped_playlist_tree_enabled_checkbox.isChecked(),
+            self.bilibili_sponsor_skip_enabled_checkbox.isChecked(),
             self.next_episode_preload_enabled_checkbox.isChecked(),
             self.chapter_auto_skip_enabled_checkbox.isChecked(),
             self.media_disk_cache_enabled_checkbox.isChecked(),
@@ -1580,6 +1685,12 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         playback_values = self._validated_playback_values()
         if playback_values is None:
             return
+        sponsor_server = normalize_server(
+            self.sponsor_server_combo.currentData() or self.sponsor_server_edit.text()
+        )
+        if self.bilibili_sponsor_skip_enabled_checkbox.isChecked() and not sponsor_server:
+            QMessageBox.warning(self, "空降助手服务端无效", "请填写有效的 HTTP 或 HTTPS 服务端根地址。")
+            return
         ai_values = self._validated_ai_values()
         if ai_values is None:
             return
@@ -1599,6 +1710,8 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             if not checkbox.isChecked()
         ]
         self._config.dandan_base_url = self.dandan_base_url_edit.text().strip()
+        if sponsor_server:
+            self._config.bilibili_sponsor_server = sponsor_server
         self._config.disabled_subtitle_provider_ids = [
             provider_id
             for provider_id, checkbox in self.subtitle_source_checkboxes.items()
@@ -1659,6 +1772,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             self._config.playback_auto_switch_source_on_failure,
             self._config.loudness_normalization_enabled,
             self._config.bilibili_grouped_playlist_tree_enabled,
+            self._config.bilibili_sponsor_skip_enabled,
             self._config.next_episode_preload_enabled,
             self._config.chapter_auto_skip_enabled,
             self._config.media_disk_cache_enabled,

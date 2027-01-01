@@ -7690,6 +7690,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             "heat_controller": self._heat_controller,
             "source_health_store": self._source_health_store,
             "metadata_comments_provider": self._metadata_comments_provider,
+            "bilibili_sponsor_loader": getattr(
+                self.bilibili_controller, "load_sponsor_segments", None
+            ),
         }
         try:
             parameters = inspect.signature(PlayerWindow).parameters

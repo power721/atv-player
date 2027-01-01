@@ -13302,6 +13302,7 @@ def _window_with_ending_countdown(qtbot) -> tuple[PlayerWindow, _EndingThreshold
     window = PlayerWindow(RecordingPlayerController())
     qtbot.addWidget(window)
     window.video = video
+    window.show()
     window.open_session(make_player_session(start_index=0))
     video.load_calls.clear()
     window.ending_spin.setValue(30)
@@ -13372,6 +13373,66 @@ def test_player_window_ending_skip_countdown_suspends_while_paused_and_cancels_o
     assert window._skip_banner_remaining_seconds == 5.0
 
 
+def test_skip_banner_is_translucent_and_follows_top_of_controls(qtbot) -> None:
+    window = _open_mini_player_test_window(qtbot)
+    window._show_restore_banner("sponsor", 19, 14)
+    banner = window.skip_banner
+
+    def check_position():
+        QApplication.processEvents()
+        assert banner.isVisible()
+        top_left = window.mapFromGlobal(banner.pos())
+        assert abs(2 * top_left.x() + banner.width() - window.width()) <= 1
+        bottom = top_left.y() + banner.height()
+        if window.bottom_area.isVisible():
+            assert bottom == window.bottom_area.mapTo(window, QPoint()).y() - 4
+        else:
+            assert bottom == window.height() - 8
+
+    assert window.bottom_area.isVisible()
+    check_position()
+    assert window._skip_banner_remaining_seconds == 3.0
+    image = banner.grab().toImage()
+    scale = image.devicePixelRatio()
+    button = window.skip_banner_button
+    button_padding = button.mapTo(banner, QPoint(8, button.height() // 2))
+    # 背景至少透出一半画面，按钮叠加后也不能成为实色块。
+    assert 0 < image.pixelColor(round(10 * scale), image.height() // 2).alpha() <= 127
+    assert 0 < image.pixelColor(button_padding * scale).alpha() <= 170
+    assert image.pixelColor(0, 0).alpha() == 0
+    window.move(80, 60)
+    window.resize(window.width() + 80, window.height() + 60)
+    check_position()
+    window.is_playing = True
+    window._set_hide_controls_during_playback(True)
+    assert window.bottom_area.isHidden()
+    check_position()
+    window.is_playing = False
+    assert window.bottom_area.isVisible()
+    check_position()
+    window.is_playing = True
+    check_position()
+    window._set_hide_controls_during_playback(False)
+    check_position()
+    window.hide()
+    assert not banner.isVisible()
+    window.show()
+    check_position()
+    window.toggle_fullscreen()
+    assert window.bottom_area.isHidden()
+    check_position()
+    window.toggle_fullscreen()
+    check_position()
+    window.enter_mini_player()
+    assert not banner.isVisible()
+    window.exit_mini_player()
+    check_position()
+    window._skip_banner_remaining_seconds = 0
+    window._tick_skip_banner()
+    assert not banner.isVisible()
+    assert not window._skip_banner_timer.isActive()
+
+
 def test_player_window_intro_skip_banner_restores_original_position(qtbot) -> None:
     class SeekableVideo(RecordingVideo):
         def __init__(self) -> None:
@@ -13385,6 +13446,7 @@ def test_player_window_intro_skip_banner_restores_original_position(qtbot) -> No
     window = PlayerWindow(RecordingPlayerController())
     qtbot.addWidget(window)
     window.video = video
+    window.show()
     window.open_session(make_player_session(start_index=0))
     video.load_calls.clear()
     window.opening_spin.setValue(90)
@@ -13476,12 +13538,212 @@ def _chapter_session(**item_kwargs) -> PlayerSession:
     )
 
 
+def test_bilibili_sponsor_skip_restores_once_and_handles_later_segments(qtbot) -> None:
+    calls = []
+
+    def load(vod_id, cid, server):
+        calls.append((vod_id, cid, server))
+        return [(19, 33), (62, 76), (90, 200)]
+
+    video = ChapterSeekVideo(position=22, duration=120)
+    window = PlayerWindow(
+        RecordingPlayerController(),
+        AppConfig(chapter_auto_skip_enabled=False, bilibili_sponsor_server="https://example.org"),
+        bilibili_sponsor_loader=load,
+    )
+    qtbot.addWidget(window)
+    window.video = video
+    window.show()
+    session = _chapter_session(vod_id="BV1bY4y1v7Mb", bilibili_cid="564881041")
+    session.source_kind = "bilibili"
+    with qtbot.waitSignal(window._sponsor_segments_loaded):
+        window.open_session(session, start_paused=True)
+    window.video_widget.file_loaded.emit()
+    assert calls == [("BV1bY4y1v7Mb", "564881041", "https://example.org")]
+    window._sync_progress_slider()
+    assert video.seek_calls == []
+    window.mini_progress.setMaximum(video.duration)
+    for slider in (window.progress, window.mini_progress):
+        assert list(slider.sponsor_ranges()) == [(19, 33), (62, 76)]
+    assert window._format_progress_tooltip(19) == "00:19 · 赞助广告 00:19–00:33"
+    assert window._format_progress_tooltip(33) == "00:33"
+
+    window.is_playing = True
+    window._sync_progress_slider()
+    assert video.seek_calls == [33]
+    assert window.skip_banner_label.text() == "已跳过赞助广告 00:11"
+    qtbot.mouseClick(window.skip_banner_button, Qt.MouseButton.LeftButton)
+    window._sync_progress_slider()
+    assert video.seek_calls == [33, 22]
+    window._current_chapters = [Chapter(index=0, title="正片", start_seconds=0, label="正片")]
+    assert window._format_progress_tooltip(22) == "00:22 · 赞助广告 00:19–00:33 · 正片"
+    video.position = 62
+    window._sync_progress_slider()
+    assert video.seek_calls == [33, 22, 76]
+    video.position = 95
+    window._sync_progress_slider()
+    assert video.seek_calls == [33, 22, 76]
+    assert "赞助广告" not in window._format_progress_tooltip(95)
+    window.play_next()
+    for slider in (window.progress, window.mini_progress):
+        assert not list(slider.sponsor_ranges())
+
+
+@pytest.mark.parametrize(
+    ("cached_url", "early_event"),
+    [("", False), ("", True), ("http://m/resume.m3u8", True), ("http://m/resume.m3u8", False)],
+)
+def test_bilibili_sponsor_history_resume_uses_resolved_part(qtbot, cached_url, early_event) -> None:
+    bvid = "BV1bY4y1v7Mb"
+    history = HistoryRecord(
+        id=1, key=bvid, vod_name="视频", vod_pic="", vod_remarks="", episode=0,
+        episode_url="", position=45000, opening=0, ending=0, speed=1.0,
+        create_time=1, source_kind="bilibili",
+    )
+    release = threading.Event()
+
+    def resolve(item):
+        release.wait(3)
+        item.url = "http://m/resume.m3u8"
+        item.bilibili_cid = "564881041"
+
+    session = PlayerController(None).create_session(
+        VodItem(vod_id=bvid, vod_name="视频"),
+        [PlayItem(title="视频", url=cached_url, vod_id=bvid)],
+        clicked_index=0, source_kind="bilibili", playback_history_loader=lambda: history,
+        playback_loader=resolve, async_playback_loader=True,
+    )
+    calls = []
+
+    def load(vod_id, cid, server):
+        calls.append((vod_id, cid))
+        return [(62, 76)] if cid == "564881041" else []
+
+    window = PlayerWindow(RecordingPlayerController(), bilibili_sponsor_loader=load)
+    qtbot.addWidget(window)
+    video = ChapterSeekVideo(position=45, duration=120)
+    window.video = video
+    window.open_session(session)
+    if early_event:
+        window.video_widget.file_loaded.emit()
+    release.set()
+    qtbot.waitUntil(lambda: bool(video.load_calls) and window._pending_playback_loader is None)
+    assert video.load_calls == [("http://m/resume.m3u8", 45)]
+    if not cached_url:
+        window.video_widget.file_loaded.emit()
+    window._sync_progress_slider()
+    qtbot.waitUntil(lambda: list(window.progress.sponsor_ranges()) == [(62, 76)])
+    assert calls == [(bvid, "564881041")]
+    video.position = 63
+    window._sync_progress_slider()
+    assert video.seek_calls == [76]
+
+
+def test_bilibili_sponsor_history_resume_falls_back_if_metadata_fails(qtbot) -> None:
+    def fail(_item):
+        raise TimeoutError()
+
+    calls = []
+
+    def load(vod_id, cid, server):
+        calls.append((vod_id, cid))
+        return [(62, 76)]
+
+    window = PlayerWindow(RecordingPlayerController(), bilibili_sponsor_loader=load)
+    qtbot.addWidget(window)
+    window.video = ChapterSeekVideo(position=45, duration=120)
+    session = _chapter_session(vod_id="BV1bY4y1v7Mb-564881041")
+    session.source_kind = "bilibili"
+    session.start_position_seconds = 45
+    session.async_playback_loader = True
+    session.playback_loader = fail
+    with qtbot.waitSignal(window._sponsor_segments_loaded):
+        window.open_session(session)
+    window._sync_progress_slider()
+    assert calls == [("BV1bY4y1v7Mb-564881041", "")]
+    assert list(window.progress.sponsor_ranges()) == [(62, 76)]
+
+
+def test_bilibili_sponsor_waits_for_position_before_skipping_at_zero(qtbot, monkeypatch) -> None:
+    video = ChapterSeekVideo(duration=120)
+    window = PlayerWindow(
+        RecordingPlayerController(), bilibili_sponsor_loader=lambda *_: [(0, 15)]
+    )
+    qtbot.addWidget(window)
+    window.video = video
+    session = _chapter_session(vod_id="BV1bY4y1v7Mb")
+    session.source_kind = "bilibili"
+    with monkeypatch.context() as patch:
+        patch.setattr(video, "position_seconds", lambda: None)
+        with qtbot.waitSignal(window._sponsor_segments_loaded):
+            window.open_session(session)
+        window._sync_progress_slider()
+        assert video.seek_calls == []
+    window._sync_progress_slider()
+    assert video.seek_calls == [15]
+
+
+def test_bilibili_sponsor_skip_discards_late_results_after_switch(qtbot) -> None:
+    release = threading.Event()
+    started = threading.Event()
+
+    def load(vod_id, cid, server):
+        if vod_id == "first":
+            started.set()
+            release.wait(3)
+            return [(10, 30)]
+        return [(40, 55)]
+
+    video = ChapterSeekVideo(position=11, duration=120)
+    window = PlayerWindow(RecordingPlayerController(), bilibili_sponsor_loader=load)
+    qtbot.addWidget(window)
+    window.video = video
+    session = _chapter_session(vod_id="first")
+    session.source_kind = "bilibili"
+    session.playlist[1].vod_id = "second"
+    window.open_session(session)
+    window.video_widget.file_loaded.emit()
+    qtbot.waitUntil(started.is_set)
+    with qtbot.waitSignal(window._sponsor_segments_loaded):
+        window.play_next()
+    with qtbot.waitSignal(window._sponsor_segments_loaded):
+        release.set()
+    window._sync_progress_slider()
+    assert video.seek_calls == []
+    assert list(window.progress.sponsor_ranges()) == [(40, 55)]
+    video.position = 41
+    window._sync_progress_slider()
+    assert video.seek_calls == [55]
+
+
+@pytest.mark.parametrize(
+    "source,enabled,live", [("bilibili", False, False), ("local", True, False), ("bilibili", True, True)]
+)
+def test_bilibili_sponsor_skip_does_not_query_when_inapplicable(
+    qtbot, source, enabled, live
+) -> None:
+    calls = []
+    window = PlayerWindow(
+        RecordingPlayerController(),
+        AppConfig(bilibili_sponsor_skip_enabled=enabled),
+        bilibili_sponsor_loader=lambda *args: calls.append(args) or [],
+    )
+    qtbot.addWidget(window)
+    window.video = ChapterSeekVideo(duration=120)
+    session = _chapter_session(vod_id="BV1bY4y1v7Mb", is_live=live)
+    session.source_kind = source
+    window.open_session(session)
+    window.video_widget.file_loaded.emit()
+    assert calls == []
+
+
 def test_player_window_chapter_intro_skip_at_start_with_ad_plus_intro(qtbot) -> None:
     """十几秒"正片"(实为广告)+ 几十秒片头:起播直跳到片头章节末尾。"""
     video = ChapterSeekVideo()
     window = PlayerWindow(RecordingPlayerController())
     qtbot.addWidget(window)
     window.video = video
+    window.show()
     window.open_session(
         _chapter_session(
             chapters=[
@@ -13562,6 +13824,7 @@ def test_player_window_chapter_intro_skip_after_load_for_mpv_chapters(qtbot) -> 
     window = PlayerWindow(RecordingPlayerController())
     qtbot.addWidget(window)
     window.video = video
+    window.show()
     window.open_session(make_player_session(start_index=0))
     video.load_calls.clear()
 
@@ -13584,6 +13847,7 @@ def test_player_window_chapter_outro_last_chapter_triggers_ending_countdown(
     window = PlayerWindow(RecordingPlayerController())
     qtbot.addWidget(window)
     window.video = video
+    window.show()
     window.open_session(
         _chapter_session(
             chapters=[
@@ -13620,6 +13884,7 @@ def test_player_window_chapter_outro_skips_to_next_chapter_with_restore_banner(
     window = PlayerWindow(RecordingPlayerController())
     qtbot.addWidget(window)
     window.video = video
+    window.show()
     window.open_session(
         _chapter_session(
             chapters=[
@@ -28553,6 +28818,30 @@ def test_clickable_slider_merges_chapter_boundaries_that_are_too_close(qtbot) ->
     slider.set_chapter_positions([600.0, 601.0, 602.0])
 
     assert len(slider._chapter_segments(12, 188)) == 2
+
+
+def test_clickable_slider_marks_sponsor_over_played_and_buffered_track(qtbot) -> None:
+    slider = ClickableSlider(Qt.Orientation.Horizontal)
+    qtbot.addWidget(slider)
+    slider.resize(212, 24)
+    slider.setRange(0, 0)
+    slider.set_sponsor_ranges([(10, 30), (60, 70)])
+    assert not list(slider.sponsor_ranges())
+    slider.setRange(0, 100)
+    slider.setValue(50)
+    slider.set_buffer_value(90)
+    slider.set_chapter_positions([20])
+    image = slider.grab().toImage()
+    # 轨道每秒 2 像素，左右各留 6 像素给滑块。
+    for x in (36, 56, 136):
+        assert image.pixelColor(x, 12).name() == "#35d58b"
+    for x in (16, 45, 76, 156):
+        assert image.pixelColor(x, 12).name() != "#35d58b"
+    slider.set_sponsor_ranges([])
+    restored = slider.grab().toImage()
+    assert restored.pixelColor(36, 12) == image.pixelColor(16, 12)
+    assert restored.pixelColor(136, 12) == image.pixelColor(156, 12)
+    assert restored.pixelColor(45, 12) == image.pixelColor(45, 12)
 
 
 def test_clickable_slider_paints_without_error_with_chapters(qtbot) -> None:
