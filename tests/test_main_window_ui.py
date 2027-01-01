@@ -8456,6 +8456,28 @@ def test_advanced_settings_dialog_saves_source_enablement(qtbot) -> None:
     assert len(saved) == 1
 
 
+def test_advanced_settings_dialog_saves_default_danmaku_line_count(qtbot) -> None:
+    from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
+
+    config = AppConfig(preferred_danmaku_enabled=False)
+    saved = []
+    dialog = AdvancedSettingsDialog(config, save_config=lambda: saved.append(config.preferred_danmaku_line_count))
+    qtbot.addWidget(dialog)
+
+    spinbox = dialog.danmaku_line_count_spinbox
+    assert dialog.danmaku_tab.isAncestorOf(spinbox)
+    assert (spinbox.minimum(), spinbox.maximum(), spinbox.value()) == (1, 10, 1)
+    spinbox.setValue(6)
+    assert config.preferred_danmaku_line_count == 1
+    dialog.save_button.click()
+
+    assert saved == [6]
+    assert config.preferred_danmaku_enabled is False
+    reopened = AdvancedSettingsDialog(config, save_config=lambda: None)
+    qtbot.addWidget(reopened)
+    assert reopened.danmaku_line_count_spinbox.value() == 6
+
+
 def test_advanced_settings_dialog_populates_danmaku_cleaning(qtbot) -> None:
     from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
 

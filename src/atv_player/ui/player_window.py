@@ -9391,8 +9391,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         return 0 if line_count == 1 else line_count + 1
 
     def _danmaku_line_count_from_combo_index(self, index: int) -> int:
-        if index in (0, 1, 2):
-            return 1
+        if index in (0, 1):
+            return self._preferred_danmaku_line_count()
         return max(1, min(index - 1, 10))
 
     def _refresh_danmaku_combo_from_preferences(self) -> None:

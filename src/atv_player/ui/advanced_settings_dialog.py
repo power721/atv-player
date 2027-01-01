@@ -277,7 +277,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.metadata_source_group = QGroupBox("刮削源")
         self.danmaku_source_group = QGroupBox("弹幕源")
         self.dandan_server_group = QGroupBox("弹弹Play 服务器")
-        self.danmaku_cleaning_group = QGroupBox("弹幕清洗")
+        self.danmaku_cleaning_group = QGroupBox("弹幕显示与清洗")
         self.metadata_enabled_checkbox = QCheckBox("启用元数据增强")
         self.episode_title_enhancement_checkbox = QCheckBox("启用剧集标题增强")
         self.metadata_source_checkboxes: dict[str, QCheckBox] = {}
@@ -313,6 +313,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.dandan_test_status_label = QLabel("")
         self.dandan_test_status_label.setWordWrap(True)
         self._dandan_test_running = False
+        self.danmaku_line_count_spinbox = QSpinBox()
+        self.danmaku_line_count_spinbox.setRange(1, 10)
+        self.danmaku_line_count_spinbox.setSuffix(" 行")
         self.danmaku_blocked_words_edit = QPlainTextEdit()
         self.danmaku_duplicate_window_spinbox = QSpinBox()
         self.danmaku_duplicate_window_spinbox.setRange(0, 60)
@@ -585,6 +588,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.subtitle_opensubtitles_api_key_edit.setText(
             config.subtitle_opensubtitles_api_key
         )
+        self.danmaku_line_count_spinbox.setValue(config.preferred_danmaku_line_count)
         self.danmaku_blocked_words_edit.setPlainText("\n".join(config.danmaku_blocked_words))
         self.danmaku_duplicate_window_spinbox.setValue(config.danmaku_duplicate_window_minutes)
         self.danmaku_convert_top_bottom_checkbox.setChecked(config.danmaku_convert_top_bottom_to_scroll)
@@ -734,6 +738,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         dandan_server_layout.addRow("状态", self.dandan_test_status_label)
         self.dandan_server_group.setLayout(dandan_server_layout)
         danmaku_cleaning_layout = QFormLayout()
+        danmaku_cleaning_layout.addRow("弹幕默认行数", self.danmaku_line_count_spinbox)
         danmaku_cleaning_layout.addRow("屏蔽词（每行一个，支持 /正则/i 写法）", self.danmaku_blocked_words_edit)
         danmaku_cleaning_layout.addRow("重复内容窗口", self.danmaku_duplicate_window_spinbox)
         danmaku_cleaning_layout.addRow(self.danmaku_convert_top_bottom_checkbox)
@@ -1018,10 +1023,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         ):
             edit.setStyleSheet(line_edit_qss)
             edit.setFixedHeight(42)
-        self.danmaku_duplicate_window_spinbox.setStyleSheet(
-            build_player_spinbox_qss(tokens, min_height=40)
-        )
-        self.danmaku_duplicate_window_spinbox.setFixedHeight(42)
+        for spinbox in (self.danmaku_line_count_spinbox, self.danmaku_duplicate_window_spinbox):
+            spinbox.setStyleSheet(build_player_spinbox_qss(tokens, min_height=40))
+            spinbox.setFixedHeight(42)
         if self.ai_chat_model_combo.lineEdit() is not None:
             self.ai_chat_model_combo.lineEdit().setStyleSheet(line_edit_qss)
         self.log_console.apply_theme()
@@ -1733,6 +1737,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             for provider_id, checkbox in self.metadata_source_checkboxes.items()
             if not checkbox.isChecked()
         ]
+        self._config.preferred_danmaku_line_count = self.danmaku_line_count_spinbox.value()
         words = [line.strip() for line in self.danmaku_blocked_words_edit.toPlainText().splitlines()]
         self._config.danmaku_blocked_words = list(dict.fromkeys(word for word in words if word))
         self._config.danmaku_duplicate_window_minutes = self.danmaku_duplicate_window_spinbox.value()

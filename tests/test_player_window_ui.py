@@ -3879,6 +3879,22 @@ def test_player_window_saves_and_resets_danmaku_readability_settings(qtbot) -> N
     assert saved["called"] >= 2
 
 
+def test_player_window_danmaku_toggle_preserves_default_line_count(qtbot, monkeypatch) -> None:
+    config = AppConfig(preferred_danmaku_line_count=4)
+    window = PlayerWindow(FakePlayerController(), config=config)
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "_current_play_item_danmaku_xml", lambda: "<i/>")
+    enabled_counts = []
+    monkeypatch.setattr(window, "_enable_danmaku", enabled_counts.append)
+
+    window.danmaku_combo.setCurrentText("关闭")
+    assert config.preferred_danmaku_enabled is False
+    assert config.preferred_danmaku_line_count == 4
+    window.danmaku_combo.setCurrentText("弹幕")
+    assert config.preferred_danmaku_enabled is True
+    assert enabled_counts == [4]
+
+
 def test_player_window_keypad_zero_disables_active_danmaku(qtbot, monkeypatch) -> None:
     saved = {"called": 0}
     config = AppConfig(preferred_danmaku_enabled=True, preferred_danmaku_line_count=4)
