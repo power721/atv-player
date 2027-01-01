@@ -1586,7 +1586,7 @@ def test_continuous_view_renders_when_reopening_previous_chapter_at_end(qtbot) -
 def test_reading_layout_and_image_scale_are_independent(qtbot) -> None:
     window, _loader, _controller = open_window(qtbot, make_session(resolved=("c1",)))
 
-    assert [window.layout_combo.itemText(i) for i in range(window.layout_combo.count())] == ["单页", "连读"]
+    assert [window.layout_combo.itemText(i) for i in range(window.layout_combo.count())] == ["单页", "连读", "跨章连读"]
     assert [window.scale_combo.itemText(i) for i in range(window.scale_combo.count())] == [
         "自动缩放",
         "适应窗口",
@@ -3114,3 +3114,58 @@ def test_manga_preferences_follow_work_and_source_without_overwriting_defaults(q
     assert reopened.scale_combo.currentIndex() == 2
     assert reopened.page_view.zoom == zoom
     assert not reopened._mini_progress_enabled
+
+
+def test_seamless_scroll_reuses_tiles_and_advances_chapter_local_progress(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"))
+    window, loader, controller = open_window(qtbot, session)
+    for chapter in ("c1", "c2", "c3"):
+        for url in pages_of(chapter):
+            loader.images[url] = make_image(400, 1400)
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData("seamless"))
+    view = window.continuous_view
+    bar = view._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > view._top(2))
+    # 等窗口管理器完成最大化,再等缩放定时器落位。宽度变化本身会使旧位图失效。
+    qtbot.wait(200)
+    qtbot.waitUntil(lambda: view._width == view._viewport.width() and not view._relayout_timer.isActive())
+    assert view._urls == pages_of("c1") + pages_of("c2")
+    assert view._slot_layouts[2].itemAt(0).widget().text() == "第2话"
+    bar.setValue(view._top(2) - 80)
+    qtbot.waitUntil(lambda: 2 in view._tiled)
+    first_tile = view._tiled[2][0]
+    assert window.current_index == 0
+    bar.setValue(view._top(2) + manga_window_module._CHAPTER_SEPARATOR_HEIGHT + 120)
+    qtbot.waitUntil(lambda: window.current_index == 1)
+    qtbot.wait(100)
+    assert view._tiled[0][0] is first_tile
+    assert bar.value() == 120
+    assert view._urls == pages_of("c2") + pages_of("c3")
+    assert window.chapter_list.item(0).toolTip() == "已读"
+    assert window.page_label.text() == "1 / 2"
+    assert controller.reports[-1] == ("m1", 1, 0, 2)
+    bar.setValue(view._top(2) + 100)
+    qtbot.waitUntil(lambda: window.current_index == 2)
+    assert view._urls == pages_of("c3")
+    assert window.chapter_list.currentRow() == 2
+
+
+def test_seamless_prefetch_async_uses_next_chapter_headers_and_stops_on_switch(qtbot) -> None:
+    class HeaderLoader(FakePageLoader):
+        def request(self, token, image_url, headers=None, **kwargs):
+            if image_url in pages_of("c2"):
+                assert headers == {"Referer": "chapter2"}
+            super().request(token, image_url, headers, **kwargs)
+
+    gated = GatedPlaybackLoader()
+    session = make_session(resolved=("c1",), playback_loader=gated)
+    session.playlist[1].headers = {"Referer": "chapter2"}
+    loader = HeaderLoader()
+    window, view = open_continuous_window(qtbot, loader, session)
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData("seamless"))
+    gated.gate("c2").set()
+    qtbot.waitUntil(lambda: len(view._urls) == 4)
+    assert loader.requests.count(pages_of("c2")[0]) == 1
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData("continuous"))
+    assert view._urls == pages_of("c1")
+    assert window.current_index == 0

@@ -220,6 +220,8 @@ _MODE_FIT_WINDOW = "fit_window"
 _MODE_FIT_WIDTH = "fit_width"
 _LAYOUT_SINGLE = "single_page"
 _MODE_CONTINUOUS = "continuous"
+_MODE_SEAMLESS = "seamless"
+_CHAPTER_SEPARATOR_HEIGHT = 40
 # 连读:视口上下各一屏以内提前渲染位图,远于两屏的释放位图、只留高度。
 _CONTINUOUS_RENDER_MARGIN = 1.0
 _CONTINUOUS_RELEASE_MARGIN = 2.0
@@ -803,6 +805,8 @@ class MangaContinuousView(_ReaderSurface):
         # 否则 Qt 会把短于滚动区 minimumSize 的整列整体居中,顶部产生大块黑屏。
         self._content_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._loader = page_loader
+        self._next_start: int | None = None
+        self._next_headers: dict[str, str] = {}
         self._urls: list[str] = []
         self._headers: dict[str, str] = {}
         # 图片地址 → 这一列里用它的页(一章里同一张图可能出现多次,送达时要一起落位)。
@@ -866,17 +870,20 @@ class MangaContinuousView(_ReaderSurface):
         """排一章。``start`` 是落点页;``at_end`` 落在该页末尾(往回跨章时接着上一章结尾读)。"""
         self.clear()
         self._lookahead_count = lookahead_count
-        self._urls = list(urls)
         self._headers = dict(headers or {})
-        count = len(self._urls)
-        self._indices_of = {}
-        for index, url in enumerate(self._urls):
-            self._indices_of.setdefault(url, []).append(index)
-        self._sizes = [None] * count
-        self._states = ["idle"] * count
-        self._heights = [0] * count
-        self._current = max(0, min(int(start), max(0, count - 1)))
-        for _url in self._urls:
+        self._append_slots(urls)
+        self._current = max(0, min(int(start), max(0, len(self._urls) - 1)))
+        self._landing = (self._current, at_end)
+        self.relayout()
+        self.scroll_to_page(self._current, bottom=at_end)
+
+    def _append_slots(self, urls) -> None:
+        for url in urls:
+            self._indices_of.setdefault(url, []).append(len(self._urls))
+            self._urls.append(url)
+            self._sizes.append(None)
+            self._states.append("idle")
+            self._heights.append(0)
             slot = QWidget()
             slot.setObjectName("mangaContinuousSlot")
             layout = QVBoxLayout(slot)
@@ -886,11 +893,72 @@ class MangaContinuousView(_ReaderSurface):
             self._content_layout.addWidget(slot)
             self._slots.append(slot)
             self._slot_layouts.append(layout)
-        self._landing = (self._current, at_end)
-        self.relayout()
-        self.scroll_to_page(self._current, bottom=at_end)
+
+    def append_chapter(self, urls, headers, title: str) -> None:
+        """只拼接下一章。跨章后释放前一章,不让槽位随阅读时长增长。"""
+        if self._next_start is not None or not self._urls or not urls:
+            return
+        self._next_start = len(self._urls)
+        self._next_headers = dict(headers or {})
+        self._append_slots(urls)
+        divider = QLabel(title)
+        divider.setTextFormat(Qt.TextFormat.PlainText)
+        divider.setFixedHeight(_CHAPTER_SEPARATOR_HEIGHT)
+        divider.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        divider.setStyleSheet(f"color: {self._palette.text}; font-weight: bold")
+        self._slot_layouts[self._next_start].addWidget(divider)
+        # 只排新增的页,避免全列重排把读者拉回上一个落点。
+        if self._width <= 0:
+            return
+        self._relayouting = True
+        try:
+            self._absorb_cached()
+            for index in range(self._next_start, len(self._urls)):
+                self._set_slot_height(index, self._height_for(index))
+        finally:
+            self._relayouting = False
+        self._render_pass()
+
+    def enter_next_chapter(self) -> bool:
+        """保留已排好的下一章和视口相对位置,只移除上章和分隔标题。"""
+        start = self._next_start
+        if start is None or self._current < start:
+            return False
+        offset = max(0, self._scroll.verticalScrollBar().value() - self._top(start) - _CHAPTER_SEPARATOR_HEIGHT)
+        self._relayouting = True
+        try:
+            for slot in self._slots[:start]:
+                self._content_layout.removeWidget(slot)
+                slot.hide()
+                slot.deleteLater()
+            for items in (self._slots, self._slot_layouts, self._sizes, self._states, self._heights, self._urls):
+                del items[:start]
+            divider = self._slot_layouts[0].takeAt(0).widget()
+            divider.hide()
+            divider.deleteLater()
+            self._heights[0] -= _CHAPTER_SEPARATOR_HEIGHT
+            self._slots[0].setFixedHeight(self._heights[0])
+            self._headers, self._next_headers = self._next_headers, {}
+            self._next_start = None
+            self._indices_of.clear()
+            for index, url in enumerate(self._urls):
+                self._indices_of.setdefault(url, []).append(index)
+            self._tiled = {i - start: tiles for i, tiles in self._tiled.items() if i >= start}
+            self._current -= start
+            self._landing = (self._current, False)
+            self._pending_shift = 0
+            self._pin = None
+            self._content.setMinimumSize(self._width, sum(self._heights))
+            self._set_scroll_value(offset)
+        finally:
+            self._relayouting = False
+        self._render_pass()
+        self._sync_notice()
+        return True
 
     def clear(self) -> None:
+        self._next_start = None
+        self._next_headers = {}
         self._render_timer.stop()
         for index in list(self._tiled):
             self._release(index)
@@ -987,8 +1055,10 @@ class MangaContinuousView(_ReaderSurface):
         """落点的滚动位置:落在页首,或落在页尾(比视口高的页露出最后一屏,矮的页整页露出)。"""
         index, bottom = self._landing
         top = self._top(index)
+        if index == self._next_start:
+            top += _CHAPTER_SEPARATOR_HEIGHT
         if bottom:
-            return max(top, top + self._heights[index] - self._viewport.height())
+            return max(top, self._top(index) + self._heights[index] - self._viewport.height())
         return top
 
     def page_fraction(self) -> float:
@@ -1098,6 +1168,8 @@ class MangaContinuousView(_ReaderSurface):
         return target
 
     def _set_slot_height(self, index: int, height: int) -> None:
+        if index == self._next_start:
+            height += _CHAPTER_SEPARATOR_HEIGHT
         old = self._heights[index]
         if old == height:
             return
@@ -1108,7 +1180,7 @@ class MangaContinuousView(_ReaderSurface):
         # 异步图片解码可能让占位高度大幅缩小;滚动区的内容下界必须同步更新,
         # 否则 Qt 仍保留旧的超长滚动范围,用户会滚进图片列以外的黑色空白。
         self._content.setMinimumSize(self._width, sum(self._heights))
-        if at_bottom and self._landing[1]:
+        if at_bottom and self._landing[1] and self._next_start is None:
             # 正停在章末:内容再变也贴着末尾(往回跨章时落在上一章结尾,后面的页陆续解码)。
             self._pin = self._heights[-1] + self._top(len(self._heights) - 1)
         elif self._top(index) < scrollbar.value() and scrollbar.maximum() > 0:
@@ -1177,7 +1249,9 @@ class MangaContinuousView(_ReaderSurface):
             self._states[index] = "loading"
             if self._loader.is_pending(url):
                 continue  # 单页阅读区已经为这张图排了请求(刚切到连读):结果送达时一起落位
-            self._loader.request(0, url, self._headers, prefetch=index not in visible)
+            following = self._next_start is not None and index >= self._next_start
+            headers = self._next_headers if following else self._headers
+            self._loader.request(0, url, headers, prefetch=index not in visible)
 
     def _on_scrolled(self) -> None:
         if self._relayouting:
@@ -1275,6 +1349,8 @@ class MangaContinuousView(_ReaderSurface):
             current = len(self._urls) - 1
         else:
             current = self._page_at(scrollbar.value())
+            if current == self._next_start and scrollbar.value() < self._top(current) + _CHAPTER_SEPARATOR_HEIGHT:
+                current -= 1
         if current != self._current:
             self._current = current
             self.current_page_changed.emit(current)
@@ -1521,12 +1597,13 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.next_page_button.setToolTip("下一页 (Space / ↓):长页或连读时先翻一屏,到头才翻页;→ 直接跳下一张")
         self.next_chapter_button.setToolTip("下一章 (Ctrl+→ / PageDown)")
         self.layout_combo = QComboBox()
-        self.layout_combo.setToolTip("阅读布局:单页翻页或整章连读")
-        self.layout_combo.setMaximumWidth(86)
+        self.layout_combo.setToolTip("阅读布局:单页翻页、整章连读或跨章连读")
+        self.layout_combo.setMaximumWidth(108)
         self.layout_combo.addItem("单页", _LAYOUT_SINGLE)
         self.layout_combo.addItem("连读", _MODE_CONTINUOUS)
+        self.layout_combo.addItem("跨章连读", _MODE_SEAMLESS)
         self.layout_label = QLabel("布局")
-        self.layout_label.setToolTip("选择单页翻页或整章连读")
+        self.layout_label.setToolTip("选择单页翻页、整章连读或跨章连读")
         self.scale_combo = QComboBox()
         self.scale_combo.setToolTip("图片缩放:自动、适应窗口或适应宽度")
         self.scale_combo.setMaximumWidth(116)
@@ -1724,7 +1801,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         prefs = reading_preferences(self.session)
         self._mini_progress_enabled = bool(prefs.get("mini_progress", True))
         layout = str(prefs.get("layout", getattr(self.config, "manga_reading_layout", _MODE_CONTINUOUS)))
-        if layout not in {_LAYOUT_SINGLE, _MODE_CONTINUOUS}:
+        if layout not in {_LAYOUT_SINGLE, _MODE_CONTINUOUS, _MODE_SEAMLESS}:
             layout = _MODE_CONTINUOUS
         scale_mode = str(prefs.get("scale", getattr(self.config, "manga_scale_mode", _MODE_AUTO)))
         if scale_mode not in {_MODE_AUTO, _MODE_FIT_WINDOW, _MODE_FIT_WIDTH}:
@@ -1748,7 +1825,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.page_view.set_zoom(zoom)
         self.continuous_view.set_zoom(zoom)
         self.zoom_label.setText(f"{round(zoom * 100)}%")
-        self.view_stack.setCurrentWidget(self.continuous_view if layout == _MODE_CONTINUOUS else self.page_view)
+        self.view_stack.setCurrentWidget(self.continuous_view if self._continuous() else self.page_view)
         # 背景色、亮度、自动滚动速度没有常驻控件,右键菜单里选;这里读出来备着。
         background = str(getattr(self.config, "manga_background", _READER_DEFAULT_BACKGROUND) or "")
         self._reader_background = background if background in _READER_PALETTES else _READER_DEFAULT_BACKGROUND
@@ -1970,6 +2047,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_count = 0
         self._page_index = 0
         self._pending_page = 0
+        self._resume_fraction = 0.0
+        self.slider_preview.hide()
+        self._slider_apply_timer.stop()
         # 换了会话:旧会话的在途预取结果按令牌丢弃,这里只需清掉登记。
         self._chapter_prefetches.clear()
         self._prefetch_skipped.clear()
@@ -2094,12 +2174,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         view = self._active_view()
         scrollbar = view._scroll.verticalScrollBar()
-        if scrollbar.value() < scrollbar.maximum() or self._resume_fraction:
+        if self._resume_fraction:
             return
         if self._continuous():
-            if not view._states or view._states[-1] != "ready":
+            if len(view._states) < self._page_count or view._states[self._page_count - 1] != "ready":
                 return
-        elif view._image is None or not view._notice.isHidden():
+            if scrollbar.value() + view.viewport_height() < view._top(self._page_count):
+                return
+        elif scrollbar.value() < scrollbar.maximum() or view._image is None or not view._notice.isHidden():
             return
         self._read_chapters.update(read_chapters(session, finished=key))
         self._mark_chapter(self.current_index, True)
@@ -2609,7 +2691,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if not self._pages:
             # 章节本身没加载出来(解析失败/没有图片):点一下重新加载这一章,仍落到原来要读的页。
             if self.session is not None and 0 <= self.current_index < len(self.session.playlist):
-                self._load_chapter(self.current_index, self._pending_page)
+                self._load_chapter(self.current_index, self._pending_page, self._resume_fraction)
             return
         if self._continuous():
             self.continuous_view.retry_failed()
@@ -2617,7 +2699,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._set_page(self._page_index, report=False)
 
     def _continuous(self) -> bool:
-        return str(self.layout_combo.currentData()) == _MODE_CONTINUOUS
+        return self.layout_combo.currentData() in {_MODE_CONTINUOUS, _MODE_SEAMLESS}
 
     def _active_view(self):
         """当前显示的阅读区:章节状态、错误提示都写到它上面。"""
@@ -2636,6 +2718,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self.continuous_view.set_pages(
                     self._pages, self._page_headers, start=self._page_index, lookahead_count=self._active_lookahead_count
                 )
+                self._prefetch_ahead()
         else:
             self.view_stack.setCurrentWidget(self.page_view)
             if self._pages:
@@ -2692,7 +2775,47 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._auto_scroll_carry = 0.0
         self._save_reading_preferences()
 
+    def _enter_next_chapter(self) -> None:
+        session = self.session
+        view = self.continuous_view
+        target = self.current_index + 1
+        if not session or self.layout_combo.currentData() != _MODE_SEAMLESS or target >= len(session.playlist):
+            return
+        if view.current_page < self._page_count or not self._pages or view._next_start != self._page_count:
+            return
+        self._page_index = self._page_count - 1
+        self._remember_finished_chapter()
+        if not view.enter_next_chapter():
+            return
+        self._cancel_page_retry()
+        self._page_retry_attempts.clear()
+        self._resume_fraction = 0.0
+        self._chapter_token += 1
+        self._prefetch_skipped.clear()
+        self._mark_chapter(self.current_index, False)
+        self.current_index = target
+        item = session.playlist[target]
+        self._pages = list(item.manga_pages)
+        self._page_headers = dict(item.headers or {})
+        self._page_count = len(self._pages)
+        self._page_index = view.current_page
+        self._failed_pages.intersection_update(self._pages)
+        self._mark_chapter(target, True)
+        self._locate_current_chapter()
+        self._update_controls()
+        self._report_progress()
+        self._announce_position()
+        if view._states[self._page_index] == "failed":
+            self._schedule_page_retry(self._pages[self._page_index])
+        self._prefetch_ahead()
+
     def _handle_continuous_page_changed(self, index: int) -> None:
+        if not self._continuous() or not self._pages:
+            return
+        if index >= self._page_count:
+            # 等本次滚动完成再移除旧槽位,避免在滚动条回调中重排内容。
+            QTimer.singleShot(0, self, self._enter_next_chapter)
+            return
         # 连读靠滚动阅读:视口顶到了哪一页,那一页就是当前页(进度、滑块、跨章预取都跟着它走)。
         if index != self._page_index:
             self._resume_fraction = 0.0
@@ -2722,6 +2845,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if not item.manga_pages:
             # 图片列表到了再补;下一章解析不了(失败过、没有加载器)也就到此为止。
             self._prefetch_chapter(target)
+            return
+        if self.layout_combo.currentData() == _MODE_SEAMLESS:
+            title = playlist_item_display_title(item, "original") or f"第 {target + 1} 章"
+            self.continuous_view.append_chapter(item.manga_pages, item.headers, title)
             return
         for url in item.manga_pages[:wanted]:
             self._request_image(url, item.headers, prefetch=True)
@@ -2975,7 +3102,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if not self._pages:
             return 0
         wanted = self._page_index if index is None else index
-        return min(max(0, int(wanted)), self._page_count - 1)
+        count = len(self.continuous_view._urls) if self._continuous() else self._page_count
+        return min(max(0, int(wanted)), max(0, count - 1))
 
     def _page_image_for_export(self, index: int) -> QImage | None:
         """要复制/保存的那一页的原图位图。
@@ -2985,7 +3113,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         """
         if not self._pages:
             return None
-        url = self._pages[index]
+        url = self.continuous_view._urls[index] if self._continuous() else self._pages[index]
         image = self._page_loader.cached_image(url)
         if image is None or image.isNull():
             read_cached_bytes = getattr(self._page_loader, "cached_bytes", None)
@@ -3000,8 +3128,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         session = self.session
         title = str(getattr(getattr(session, "vod", None), "vod_name", "") or "").strip() or "漫画"
         chapter = ""
-        if session is not None and 0 <= self.current_index < len(session.playlist):
-            chapter = playlist_item_display_title(session.playlist[self.current_index], "original") or ""
+        index = self.current_index
+        if self._continuous() and page >= self._page_count:
+            index += 1
+            page -= self._page_count
+        if session is not None and 0 <= index < len(session.playlist):
+            chapter = playlist_item_display_title(session.playlist[index], "original") or ""
         return _safe_file_stem(" - ".join(part for part in (title, chapter, f"P{page + 1:03d}") if part))
 
     def _copy_page_image(self, index: int | None = None) -> None:

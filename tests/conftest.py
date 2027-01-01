@@ -60,5 +60,14 @@ def cleanup_qt_top_level_widgets(request: pytest.FixtureRequest):
 
 
 @pytest.fixture(autouse=True)
-def isolate_manga_library(monkeypatch, tmp_path):
-    monkeypatch.setattr("atv_player.manga_library.app_data_dir", lambda: tmp_path)
+def isolate_manga_library(request, monkeypatch, tmp_path_factory):
+    if "qtbot" in request.fixturenames:
+        directory = None
+
+        def data_directory():
+            nonlocal directory
+            if directory is None:
+                directory = tmp_path_factory.mktemp("manga-library")
+            return directory
+
+        monkeypatch.setattr("atv_player.manga_library.app_data_dir", data_directory)
