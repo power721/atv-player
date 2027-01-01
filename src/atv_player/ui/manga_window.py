@@ -1418,7 +1418,7 @@ class MangaPageSlider(QSlider):
         self._loader = loader
         self.pages: list[str] = []
         self.failures: set[str] = set()
-        self.setToolTip("拖动定位到本章页面 · 绿色已缓存 · 蓝色加载中 · 红色加载失败")
+        self.setToolTip("拖动定位到本章页面 · 蓝色加载中 · 红色加载失败")
 
     def page_status(self, url: str) -> str:
         if self._loader.cached_image(url) is not None:
@@ -1439,7 +1439,7 @@ class MangaPageSlider(QSlider):
         painter = QPainter(self)
         # 在滑轨内侧画两像素的状态线,不增加控件高度,也不覆盖把手。
         painter.setClipRegion(QRegion(groove).subtracted(QRegion(handle)))
-        colors = {"cached": QColor("#45c590"), "loading": QColor("#56a6ff"), "failed": QColor("#ff6767")}
+        colors = {"loading": QColor("#56a6ff"), "failed": QColor("#ff6767")}
         step = groove.width() / len(self.pages)
         for i, url in enumerate(self.pages):
             color = colors.get(self.page_status(url))

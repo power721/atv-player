@@ -3096,6 +3096,16 @@ def test_slider_matches_original_height_and_keeps_status_inside_groove(qtbot) ->
     assert max(blue) < round((groove.bottom() + 1) * ratio)
 
 
+def test_slider_cached_pages_look_like_the_original_track(qtbot) -> None:
+    window, loader, _ = open_window(qtbot, make_session(chapters=(("c1", "第1话"),), resolved=("c1",)))
+    slider = window.page_slider
+    for url in pages_of("c1"):
+        loader.deliver(url, make_image(30, 40))
+    cached = slider.grab().toImage()
+    slider.pages = []
+    assert cached == slider.grab().toImage()
+
+
 def test_slider_load_status_tracks_requests_failure_and_retry(qtbot) -> None:
     window, loader, _ = open_window(qtbot, make_session(resolved=("c1",), pages=40))
     first, second, *rest = pages_of("c1", 40)
