@@ -8795,6 +8795,34 @@ def test_advanced_settings_dialog_saves_default_danmaku_line_count(qtbot) -> Non
     assert config.preferred_danmaku_line_count == 2
 
 
+def test_advanced_settings_dialog_saves_manga_prefetch_fixed_count(qtbot) -> None:
+    from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
+
+    saved: list[AppConfig] = []
+    config = AppConfig()
+    dialog = AdvancedSettingsDialog(config, save_config=lambda: saved.append(config))
+    qtbot.addWidget(dialog)
+
+    spinbox = dialog.manga_prefetch_count_spinbox
+    assert dialog.manga_group.isAncestorOf(spinbox)
+    assert dialog.appearance_tab.isAncestorOf(dialog.manga_group)
+    assert dialog.manga_prefetch_fixed_checkbox.isChecked() is False
+    assert (spinbox.minimum(), spinbox.maximum(), spinbox.value()) == (1, 24, 12)
+
+    dialog.manga_prefetch_fixed_checkbox.setChecked(True)
+    spinbox.setValue(16)
+    dialog.save_button.click()
+
+    assert saved == [config]
+    assert config.manga_prefetch_fixed is True
+    assert config.manga_prefetch_count == 16
+
+    reopened = AdvancedSettingsDialog(config, save_config=lambda: None)
+    qtbot.addWidget(reopened)
+    assert reopened.manga_prefetch_fixed_checkbox.isChecked() is True
+    assert reopened.manga_prefetch_count_spinbox.value() == 16
+
+
 def test_advanced_settings_dialog_populates_danmaku_cleaning(qtbot) -> None:
     from atv_player.ui.advanced_settings_dialog import AdvancedSettingsDialog
 

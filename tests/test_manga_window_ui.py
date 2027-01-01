@@ -833,6 +833,35 @@ def test_manga_window_page_slider_applies_only_the_landing_page(qtbot) -> None:
 # ── 向前预取 12 张(本章不够从下一章补齐) ──────────────────────────────────
 
 
+def test_manga_window_prefetches_the_configured_fixed_count(qtbot) -> None:
+    # 高级设置勾了「关闭自适应、固定预取张数」:窗口按配置的张数开预取窗口,不再用 12。
+    session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1",), pages=20)
+    controller = RecordingController()
+    loader = FakePageLoader()
+    loader.lookahead_count = 5  # 真实加载器收到固定张数后报出来的窗口
+    window = MangaWindow(
+        controller,
+        AppConfig(
+            manga_reading_layout=manga_window_module._LAYOUT_SINGLE,
+            manga_prefetch_fixed=True,
+            manga_prefetch_count=5,
+        ),
+        None,
+        page_loader=loader,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.open_session(session)
+
+    assert loader.requests == pages_of("c1", 6)  # 当前页前台请求,之后 5 张作为预取
+    assert loader.prefetch_requests == pages_of("c1", 6)[1:]
+
+    window._turn_page_to(7)  # 跳着翻:窗口滑到 7 之后的 5 张,跳过的页不补,翻到的当前页走前台
+    assert set(loader.requests) == set(pages_of("c1", 13))
+    assert pages_of("c1", 20)[7] not in loader.prefetch_requests  # 当前页是前台请求
+    assert pages_of("c1", 20)[12] in loader.prefetch_requests  # 窗口后沿(第 13 页)仍是预取
+
+
 def test_manga_window_prefetches_twelve_pages_ahead_within_the_chapter(qtbot) -> None:
     gated = GatedPlaybackLoader()
     session = make_session(chapters=(("c1", "第1话"), ("c2", "第2话")), resolved=("c1",), pages=20, playback_loader=gated)
@@ -2391,6 +2420,56 @@ def test_page_loader_limits_prefetch_by_network_time_and_decoded_size(qtbot, tmp
     assert loader.lookahead_count == 4
     loader.load(first)
     assert loader.lookahead_count == 4
+
+
+def test_page_loader_fixed_lookahead_count_ignores_network_and_size(qtbot, tmp_path, monkeypatch) -> None:
+    first, second = pages_of("c1")
+    get = FakeGet({first: _png_bytes(40, 60), second: _png_bytes(400, 600)})
+    loader = MangaPageLoader(
+        cache_dir=tmp_path,
+        get=get,
+        memory_limit_bytes=8 * 1024 * 1024,
+        fixed_lookahead_count=5,
+    )
+    times = iter([0, 1.5, 2, 3.5])
+    monkeypatch.setattr(page_loader_module, "monotonic", lambda: next(times))
+
+    assert loader.lookahead_count == 5
+    loader.load(first)  # 同样的慢下载+大页:自适应模式下窗口会缩到 6/4
+    assert loader.lookahead_count == 5
+    loader.load(second)
+    assert loader.lookahead_count == 5
+
+
+def test_manga_window_passes_configured_fixed_prefetch_count_to_page_loader(qtbot, monkeypatch) -> None:
+    created: list[int | None] = []
+
+    class SpyLoader(FakePageLoader):
+        def __init__(self, *, fixed_lookahead_count=None) -> None:
+            super().__init__()
+            created.append(fixed_lookahead_count)
+            # 真实语义:固定模式报固定张数,自适应模式起步报 12。
+            self.lookahead_count = fixed_lookahead_count if fixed_lookahead_count is not None else 12
+
+    monkeypatch.setattr(manga_window_module, "MangaPageLoader", SpyLoader)
+    fixed = MangaWindow(
+        RecordingController(),
+        AppConfig(
+            manga_reading_layout=manga_window_module._LAYOUT_SINGLE,
+            manga_prefetch_fixed=True,
+            manga_prefetch_count=5,
+        ),
+        None,
+    )
+    qtbot.addWidget(fixed)
+    adaptive = MangaWindow(
+        RecordingController(),
+        AppConfig(manga_reading_layout=manga_window_module._LAYOUT_SINGLE),
+        None,
+    )
+    qtbot.addWidget(adaptive)
+
+    assert created == [5, None]  # 勾了开关传固定张数;默认不传,加载器自适应
 
 
 def test_single_page_reading_limits_next_chapter_lookahead_after_slow_download(qtbot) -> None:

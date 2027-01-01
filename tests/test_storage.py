@@ -540,6 +540,49 @@ def test_settings_repository_normalizes_invalid_home_mode(tmp_path: Path) -> Non
     assert loaded.home_mode == "browse"
 
 
+def test_settings_repository_round_trips_manga_prefetch(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    assert config.manga_prefetch_fixed is False
+    assert config.manga_prefetch_count == 12
+
+    config.manga_prefetch_fixed = True
+    config.manga_prefetch_count = 5
+    repo.save_config(config)
+    loaded = repo.load_config()
+
+    assert loaded.manga_prefetch_fixed is True
+    assert loaded.manga_prefetch_count == 5
+
+
+def test_settings_repository_normalizes_invalid_manga_prefetch_count(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.db"
+    repo = SettingsRepository(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE app_config SET manga_prefetch_fixed = ?, manga_prefetch_count = ? WHERE id = 1",
+            (5, 999),
+        )
+
+    loaded = repo.load_config()
+
+    assert loaded.manga_prefetch_fixed is True
+    assert loaded.manga_prefetch_count == 24  # 超范围夹回上限
+
+
+def test_settings_repository_migrates_old_db_without_manga_prefetch_columns(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.db"
+    SettingsRepository(db_path)  # 先按当前结构建好库
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("ALTER TABLE app_config DROP COLUMN manga_prefetch_fixed")
+        conn.execute("ALTER TABLE app_config DROP COLUMN manga_prefetch_count")
+
+    loaded = SettingsRepository(db_path).load_config()
+
+    assert loaded.manga_prefetch_fixed is False
+    assert loaded.manga_prefetch_count == 12
+
+
 def test_settings_repository_round_trips_dandan_base_url(tmp_path: Path) -> None:
     repo = SettingsRepository(tmp_path / "app.db")
     config = repo.load_config()

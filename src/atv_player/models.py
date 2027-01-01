@@ -112,6 +112,9 @@ class AppConfig:
     manga_brightness: int = 100
     manga_auto_read_mode: str = "screen"
     manga_auto_scroll_speed: str = "medium"
+    # 漫画图片预取:fixed=True 时不按网速/内存自适应收缩,固定向前预取 count 张(跨章仍只到下一章)。
+    manga_prefetch_fixed: bool = False
+    manga_prefetch_count: int = 12
     last_playback_source: str = "browse"
     last_playback_source_key: str = ""
     last_playback_mode: str = ""

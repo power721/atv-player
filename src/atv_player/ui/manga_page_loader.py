@@ -172,6 +172,7 @@ class MangaPageLoader(QObject):
         max_workers: int = MANGA_PAGE_CONCURRENCY,
         memory_limit_bytes: int = MANGA_PAGE_MEMORY_LIMIT_BYTES,
         disk_limit_bytes: int = MANGA_PAGE_DISK_LIMIT_BYTES,
+        fixed_lookahead_count: int | None = None,
     ) -> None:
         super().__init__()
         self._cache_dir = cache_dir
@@ -187,6 +188,8 @@ class MangaPageLoader(QObject):
         self._memory_bytes = 0
         self._memory_limit_bytes = memory_limit_bytes
         self._prefetch_budget = _prefetch_budget(memory_limit_bytes)
+        # 用户在高级设置里固定了预取张数(关闭自适应):不再按网速/页大小收缩。
+        self._fixed_lookahead_count = fixed_lookahead_count
         self._download_seconds: float | None = None
         self._page_bytes = 0
         # 排队中或在途的任务数,按图片地址计:同一页不重复下载。
@@ -207,7 +210,9 @@ class MangaPageLoader(QObject):
 
     @property
     def lookahead_count(self) -> int:
-        """按近期下载耗时和解码后的页大小估算预取量,至少备两页。"""
+        """按近期下载耗时和解码后的页大小估算预取量,至少备两页;固定张数模式原样返回。"""
+        if self._fixed_lookahead_count is not None:
+            return max(1, self._fixed_lookahead_count)
         with self._lock:
             seconds = self._download_seconds or 0
             page_bytes = self._page_bytes

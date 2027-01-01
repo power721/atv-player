@@ -1794,7 +1794,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._signals = _MangaWindowSignals()
         self._connect_async_signal(self._signals.chapter_loaded, self._handle_chapter_loaded)
         self._connect_async_signal(self._signals.chapter_prefetched, self._handle_chapter_prefetched)
-        self._page_loader = page_loader or MangaPageLoader()
+        self._page_loader = page_loader or MangaPageLoader(
+            fixed_lookahead_count=self._fixed_prefetch_count()
+        )
         self._active_lookahead_count = self._page_loader.lookahead_count
         self._connect_async_signal(self._page_loader.loaded, self._handle_page_loaded)
         self._progress_timer = QTimer(self)
@@ -2083,6 +2085,16 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         layout.setSpacing(0)
         layout.addWidget(self.splitter, 1)
         self._apply_theme()
+
+    def _fixed_prefetch_count(self) -> int | None:
+        """勾了「固定预取张数」时返回张数;None=按网速/内存自适应。"""
+        config = self.config
+        if config is None or not getattr(config, "manga_prefetch_fixed", False):
+            return None
+        try:
+            return int(getattr(config, "manga_prefetch_count", 12))
+        except (TypeError, ValueError):
+            return 12
 
     def _restore_reading_preferences(self) -> None:
         prefs = reading_preferences(self.session)

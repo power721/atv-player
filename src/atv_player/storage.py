@@ -513,6 +513,15 @@ def _normalize_manga_auto_scroll_speed(value: object) -> str:
     return text if text in {"slow", "medium", "fast", "faster", "turbo"} else "medium"
 
 
+def _normalize_manga_prefetch_count(value: object) -> int:
+    # 固定预取张数(开关关着也存,翻开就用):范围 1-24,脏值回到 12(原始规格)。
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return 12
+    return min(24, max(1, count))
+
+
 class SettingsRepository:
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
@@ -681,6 +690,8 @@ class SettingsRepository:
                     manga_brightness INTEGER NOT NULL DEFAULT 100,
                     manga_auto_read_mode TEXT NOT NULL DEFAULT 'screen',
                     manga_auto_scroll_speed TEXT NOT NULL DEFAULT 'medium',
+                    manga_prefetch_fixed INTEGER NOT NULL DEFAULT 0,
+                    manga_prefetch_count INTEGER NOT NULL DEFAULT 12,
                     tv_mode_last_channel TEXT NOT NULL DEFAULT '',
                     tv_mode_last_channel_name TEXT NOT NULL DEFAULT '',
                     history_view_mode TEXT NOT NULL DEFAULT 'card'
@@ -1183,6 +1194,14 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN manga_auto_scroll_speed TEXT NOT NULL DEFAULT 'medium'"
                 )
+            if "manga_prefetch_fixed" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_prefetch_fixed INTEGER NOT NULL DEFAULT 0"
+                )
+            if "manga_prefetch_count" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN manga_prefetch_count INTEGER NOT NULL DEFAULT 12"
+                )
             if "tv_mode_last_channel" not in columns:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN tv_mode_last_channel TEXT NOT NULL DEFAULT ''"
@@ -1489,6 +1508,8 @@ class SettingsRepository:
                     manga_brightness,
                     manga_auto_read_mode,
                     manga_auto_scroll_speed,
+                    manga_prefetch_fixed,
+                    manga_prefetch_count,
                     tv_mode_last_channel,
                     tv_mode_last_channel_name,
                     history_view_mode
@@ -1621,6 +1642,8 @@ class SettingsRepository:
             manga_brightness,
             manga_auto_read_mode,
             manga_auto_scroll_speed,
+            manga_prefetch_fixed,
+            manga_prefetch_count,
             tv_mode_last_channel,
             tv_mode_last_channel_name,
             history_view_mode,
@@ -1804,6 +1827,8 @@ class SettingsRepository:
             manga_brightness=_normalize_manga_brightness(manga_brightness),
             manga_auto_read_mode=_normalize_manga_auto_read_mode(manga_auto_read_mode),
             manga_auto_scroll_speed=_normalize_manga_auto_scroll_speed(manga_auto_scroll_speed),
+            manga_prefetch_fixed=bool(manga_prefetch_fixed),
+            manga_prefetch_count=_normalize_manga_prefetch_count(manga_prefetch_count),
             tv_mode_last_channel=str(tv_mode_last_channel or ""),
             tv_mode_last_channel_name=str(tv_mode_last_channel_name or ""),
             history_view_mode=_normalize_history_view_mode(history_view_mode),
@@ -1938,6 +1963,8 @@ class SettingsRepository:
                     manga_brightness = ?,
                     manga_auto_read_mode = ?,
                     manga_auto_scroll_speed = ?,
+                    manga_prefetch_fixed = ?,
+                    manga_prefetch_count = ?,
                     tv_mode_last_channel = ?,
                     tv_mode_last_channel_name = ?,
                     history_view_mode = ?
@@ -2105,6 +2132,8 @@ class SettingsRepository:
                     _normalize_manga_brightness(config.manga_brightness),
                     _normalize_manga_auto_read_mode(config.manga_auto_read_mode),
                     _normalize_manga_auto_scroll_speed(config.manga_auto_scroll_speed),
+                    int(bool(getattr(config, "manga_prefetch_fixed", False))),
+                    _normalize_manga_prefetch_count(getattr(config, "manga_prefetch_count", 12)),
                     str(config.tv_mode_last_channel or ""),
                     str(config.tv_mode_last_channel_name or ""),
                     _normalize_history_view_mode(config.history_view_mode),

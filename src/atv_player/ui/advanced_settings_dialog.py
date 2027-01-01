@@ -297,6 +297,11 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         if self._vod_token_options:
             current_index = self.vod_token_combo.findData(config.vod_token)
             self.vod_token_combo.setCurrentIndex(max(0, current_index))
+        self.manga_group = QGroupBox("漫画阅读")
+        self.manga_prefetch_fixed_checkbox = QCheckBox("关闭自适应，固定预取张数")
+        self.manga_prefetch_count_spinbox = QSpinBox()
+        self.manga_prefetch_count_spinbox.setRange(1, 24)
+        self.manga_prefetch_count_spinbox.setSuffix(" 张")
         self.metadata_group = QGroupBox("元数据增强配置")
         self.metadata_source_group = QGroupBox("刮削源")
         self.danmaku_source_group = QGroupBox("弹幕源")
@@ -633,6 +638,10 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.dandan_base_url_edit.setText(config.dandan_base_url)
         self.theme_mode_combo.setCurrentIndex(max(0, self.theme_mode_combo.findData(config.theme_mode)))
         self.home_mode_combo.setCurrentIndex(max(0, self.home_mode_combo.findData(config.home_mode)))
+        self.manga_prefetch_fixed_checkbox.setChecked(
+            bool(getattr(config, "manga_prefetch_fixed", False))
+        )
+        self.manga_prefetch_count_spinbox.setValue(int(getattr(config, "manga_prefetch_count", 12)))
         self.douban_cookie_edit.setPlainText(config.metadata_douban_cookie)
         self.tmdb_api_key_edit.setText(config.metadata_tmdb_api_key)
         self._select_tmdb_endpoint(config.metadata_tmdb_proxy_base_url)
@@ -741,12 +750,17 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         homepage_layout = QFormLayout()
         homepage_layout.addRow("模式", self.home_mode_combo)
         self.homepage_group.setLayout(homepage_layout)
+        manga_layout = QFormLayout()
+        manga_layout.addRow(self.manga_prefetch_fixed_checkbox)
+        manga_layout.addRow("预取张数", self.manga_prefetch_count_spinbox)
+        self.manga_group.setLayout(manga_layout)
         vod_token_layout = QFormLayout()
         vod_token_layout.addRow("当前 Token", self.vod_token_combo)
         self.vod_token_group.setLayout(vod_token_layout)
         appearance_tab_layout = QVBoxLayout(self.appearance_tab)
         appearance_tab_layout.addWidget(self.appearance_group)
         appearance_tab_layout.addWidget(self.homepage_group)
+        appearance_tab_layout.addWidget(self.manga_group)
         if self._can_select_vod_token:
             appearance_tab_layout.addWidget(self.vod_token_group)
         appearance_tab_layout.addStretch(1)
@@ -1070,7 +1084,11 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         ):
             edit.setStyleSheet(line_edit_qss)
             edit.setFixedHeight(42)
-        for spinbox in (self.danmaku_line_count_spinbox, self.danmaku_duplicate_window_spinbox):
+        for spinbox in (
+            self.danmaku_line_count_spinbox,
+            self.danmaku_duplicate_window_spinbox,
+            self.manga_prefetch_count_spinbox,
+        ):
             spinbox.setStyleSheet(build_player_spinbox_qss(tokens, min_height=40))
             spinbox.setFixedHeight(42)
         if self.ai_chat_model_combo.lineEdit() is not None:
@@ -1773,6 +1791,8 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             if vod_token:
                 self._config.vod_token = vod_token
         self._config.home_mode = str(self.home_mode_combo.currentData() or "browse")
+        self._config.manga_prefetch_fixed = self.manga_prefetch_fixed_checkbox.isChecked()
+        self._config.manga_prefetch_count = self.manga_prefetch_count_spinbox.value()
         self._config.logging_enabled = self.logging_enabled_checkbox.isChecked()
         self._config.metadata_enhancement_enabled = self.metadata_enabled_checkbox.isChecked()
         self._config.episode_title_enhancement_enabled = self.episode_title_enhancement_checkbox.isChecked()
