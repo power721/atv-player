@@ -3535,3 +3535,30 @@ def test_auto_read_holds_on_long_press_and_deactivation(qtbot, monkeypatch) -> N
     _mouse_event(view, QEvent.Type.MouseButtonRelease, QPoint(30, 30))
     assert not window._auto_scroll_timer.isActive()
     assert view._tap_timer.isActive()
+
+
+def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",)))
+    loader.deliver(pages_of("c1")[0], make_image(400, 2400))
+    view = window.page_view
+    bar = view._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 200)
+    bar.setValue(bar.maximum() - 100)
+    now = 100.0
+    monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
+    window.toggle_auto_scroll()
+    window._auto_scroll_tick()
+    assert window.turn_countdown.value() == 1000
+    now += window._screen_seconds(window._auto_scroll_speed_choice) / 2
+    window._auto_scroll_tick()
+    assert window.turn_countdown.value() == 500
+    now += 5
+    window._auto_scroll_tick()
+    assert not view.screen_boundary.isHidden()
+    assert view.screen_boundary.y() == view.viewport_height() - 101
+    window._auto_scroll_tick()
+    window.toggle_auto_scroll()
+    assert window.turn_countdown.isHidden()
+    view.scroll_by_screen(-1)
+    assert view.screen_boundary.y() == round(view.viewport_height() * 0.9) - 1
+    qtbot.waitUntil(view.screen_boundary.isHidden, timeout=2000)

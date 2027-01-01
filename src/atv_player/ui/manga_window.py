@@ -427,6 +427,13 @@ class _ReaderSurface(QWidget):
         self._content_layout.addWidget(self._status_label)
         self._scroll.setWidget(self._content)
         self._viewport = self._scroll.viewport()
+        self.screen_boundary = QWidget(self._viewport)
+        self.screen_boundary.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.screen_boundary.setStyleSheet("background: rgba(255, 183, 46, 190)")
+        self.screen_boundary.hide()
+        self._boundary_timer = QTimer(self, singleShot=True)
+        self._boundary_timer.timeout.connect(self.screen_boundary.hide)
+        self._scroll.verticalScrollBar().valueChanged.connect(self.screen_boundary.hide)
         self._viewport.installEventFilter(self)
         # 亮度遮罩:压在内容上的半透明黑,对鼠标透明,不随内容滚动。不透明度为 0 时隐藏。
         self._dim_overlay = QWidget(self._viewport)
@@ -663,6 +670,14 @@ class _ReaderSurface(QWidget):
         if vertical.maximum() > 0:
             vertical.setValue(max(0, vertical.value() - delta.y()))
 
+    def _show_screen_boundary(self, delta: int) -> None:
+        # 向下翻时标记上一屏的底边，向上翻时标记顶边。末屏可能只滚动很短距离。
+        y = self.viewport_height() - delta if delta > 0 else -delta
+        self.screen_boundary.setGeometry(0, y - 1, self._viewport.width(), 2)
+        self.screen_boundary.show()
+        self.screen_boundary.raise_()
+        self._boundary_timer.start(850)
+
     def screen_scroll_target(self, direction: int) -> int | None:
         """在这一页/这一列里再滚一屏要到的位置。整页可见、或已经到了这一头时返回 None,由宿主翻页。"""
         scrollbar = self._scroll.verticalScrollBar()
@@ -830,7 +845,10 @@ class MangaPageView(_ReaderSurface):
         if target is None:
             return False
         self._edge_state = None
-        self._scroll.verticalScrollBar().setValue(target)
+        bar = self._scroll.verticalScrollBar()
+        delta = target - bar.value()
+        bar.setValue(target)
+        self._show_screen_boundary(delta)
         return True
 
     def relayout(self) -> None:
@@ -1260,9 +1278,11 @@ class MangaContinuousView(_ReaderSurface):
         self._landing = (self._current, False)
         self._pin = None
         self._pending_shift = 0
+        delta = target - self._scroll.verticalScrollBar().value()
         self._set_scroll_value(target)
         self._render_pass()
         self._sync_notice()
+        self._show_screen_boundary(delta)
         return True
 
     # ── 排版 ──────────────────────────────────────────────────────────────
@@ -1806,6 +1826,16 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mini_progress.setAccessibleName("本章阅读进度")
         self.mini_progress.setTextVisible(False)
         self.mini_progress.hide()
+        self.turn_countdown = QProgressBar(self.view_stack)
+        self.turn_countdown.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.turn_countdown.setAccessibleName("距下次翻屏剩余时间")
+        self.turn_countdown.setRange(0, 1000)
+        self.turn_countdown.setTextVisible(False)
+        self.turn_countdown.setStyleSheet(
+            "QProgressBar { border: none; background: rgba(0,0,0,90); }"
+            "QProgressBar::chunk { background: #ffb72e; }"
+        )
+        self.turn_countdown.hide()
         self.position_toast = QLabel("", self.view_stack)
         self.position_toast.setObjectName("mangaPositionToast")
         self.position_toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -2665,6 +2695,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         """停下自动滚动(没在滚时什么都不做)。读者自己的操作、换章、回主窗口都走这里。"""
         if not self._auto_scroll_timer.isActive() and self._auto_scroll_filter.paused_at is None:
             return
+        self.turn_countdown.hide()
         self._auto_scroll_filter.reset()
         self._auto_scroll_timer.stop()
         # 过滤器可能正是在自己的回调里把滚动停下的:摘除推迟到下一轮事件循环,不在 Qt 遍历过滤器时改它的列表。
@@ -2689,6 +2720,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _auto_scroll_tick(self) -> None:
         if not self._pages or self._waiting_for_visible_pages():
+            self.turn_countdown.hide()
             self._auto_scroll_dwell_since = None
             self._auto_scroll_carry = 0.0
             return
@@ -2697,13 +2729,21 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             now = monotonic()
             if self._auto_scroll_dwell_since is None:
                 self._auto_scroll_dwell_since = now
-            if now - self._auto_scroll_dwell_since < self._screen_seconds(self._auto_scroll_speed_choice):
+            duration = self._screen_seconds(self._auto_scroll_speed_choice)
+            elapsed = now - self._auto_scroll_dwell_since
+            if elapsed < duration:
+                self.turn_countdown.setGeometry(0, 0, self.view_stack.width(), 3)
+                self.turn_countdown.setValue(round(1000 * (1 - elapsed / duration)))
+                self.turn_countdown.show()
+                self.turn_countdown.raise_()
                 return
+            self.turn_countdown.hide()
             # 与空格翻屏相同,保留一成重叠。页底最后一屏也要读完才换页。
             if view.scroll_by_screen(1):
                 self._auto_scroll_dwell_since = now
                 return
         else:
+            self.turn_countdown.hide()
             self._auto_scroll_carry += self._auto_scroll_speed() * _AUTO_SCROLL_INTERVAL_MS / 1000
             step = math.floor(self._auto_scroll_carry)
             self._auto_scroll_carry -= step
@@ -3560,6 +3600,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return True
         if watched is getattr(self, "view_stack", None) and event.type() == QEvent.Type.Resize:
             self._position_toast()
+            self.turn_countdown.resize(self.view_stack.width(), 3)
             self._update_mini_progress()
         return super().eventFilter(watched, event)
 
