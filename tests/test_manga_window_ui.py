@@ -2984,7 +2984,7 @@ def test_reader_export_file_names_drop_unsafe_characters() -> None:
 
 
 def test_manga_resume_fraction_survives_delayed_image_in_both_layouts(qtbot) -> None:
-    for layout in ("single", "continuous"):
+    for layout in (manga_window_module._LAYOUT_SINGLE, manga_window_module._MODE_CONTINUOUS):
         session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), start_position=1)
         session.manga_page_fraction = 0.4
         loader = FakePageLoader()
@@ -2993,6 +2993,7 @@ def test_manga_resume_fraction_survives_delayed_image_in_both_layouts(qtbot) -> 
         qtbot.addWidget(window)
         window.show()
         window.open_session(session)
+        assert window.layout_combo.currentData() == layout
         assert controller.last_fraction == 0.4
         view = window._active_view()
         qtbot.wait(80)
@@ -3090,3 +3091,26 @@ def test_slider_load_status_tracks_requests_failure_and_retry(qtbot) -> None:
     loader.deliver(first, make_image(30, 40))
     assert status(first) == "cached"
     assert first not in window._failed_pages
+
+
+def test_manga_preferences_follow_work_and_source_without_overwriting_defaults(qtbot) -> None:
+    session = make_session(resolved=("c1",))
+    window, _, _ = open_window(qtbot, session)
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData("continuous"))
+    window.scale_combo.setCurrentIndex(2)
+    window.zoom_in_button.click()
+    zoom = window.page_view.zoom
+    window._set_mini_progress(False)
+    assert window.config.manga_reading_layout == manga_window_module._LAYOUT_SINGLE
+    assert zoom > 1
+    other = make_session(resolved=("c1",))
+    other.source_key = "another"
+    window.open_session(other)
+    assert window.view_stack.currentWidget() is window.page_view
+    assert window.page_view.zoom == 1
+    assert window._mini_progress_enabled
+    reopened, _, _ = open_window(qtbot, session)
+    assert reopened.view_stack.currentWidget() is reopened.continuous_view
+    assert reopened.scale_combo.currentIndex() == 2
+    assert reopened.page_view.zoom == zoom
+    assert not reopened._mini_progress_enabled

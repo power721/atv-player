@@ -65,7 +65,7 @@ from PySide6.QtWidgets import (
 
 from atv_player.controllers.player_controller import PlayerSession
 from atv_player.episode_titles import playlist_item_display_title
-from atv_player.manga_library import chapter_key, read_chapters
+from atv_player.manga_library import chapter_key, read_chapters, reading_preferences
 from atv_player.ui.async_guard import AsyncGuardMixin
 from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
 from atv_player.ui.icon_cache import load_icon, tint_icon
@@ -1721,14 +1721,16 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._apply_theme()
 
     def _restore_reading_preferences(self) -> None:
-        layout = str(getattr(self.config, "manga_reading_layout", _MODE_CONTINUOUS) or _MODE_CONTINUOUS)
+        prefs = reading_preferences(self.session)
+        self._mini_progress_enabled = bool(prefs.get("mini_progress", True))
+        layout = str(prefs.get("layout", getattr(self.config, "manga_reading_layout", _MODE_CONTINUOUS)))
         if layout not in {_LAYOUT_SINGLE, _MODE_CONTINUOUS}:
             layout = _MODE_CONTINUOUS
-        scale_mode = str(getattr(self.config, "manga_scale_mode", _MODE_AUTO) or _MODE_AUTO)
+        scale_mode = str(prefs.get("scale", getattr(self.config, "manga_scale_mode", _MODE_AUTO)))
         if scale_mode not in {_MODE_AUTO, _MODE_FIT_WINDOW, _MODE_FIT_WIDTH}:
             scale_mode = _MODE_AUTO
         try:
-            zoom = float(getattr(self.config, "manga_zoom", 1.0))
+            zoom = float(prefs.get("zoom", getattr(self.config, "manga_zoom", 1.0)))
         except (TypeError, ValueError):
             zoom = 1.0
         if not math.isfinite(zoom):
@@ -1746,8 +1748,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.page_view.set_zoom(zoom)
         self.continuous_view.set_zoom(zoom)
         self.zoom_label.setText(f"{round(zoom * 100)}%")
-        if layout == _MODE_CONTINUOUS:
-            self.view_stack.setCurrentWidget(self.continuous_view)
+        self.view_stack.setCurrentWidget(self.continuous_view if layout == _MODE_CONTINUOUS else self.page_view)
         # 背景色、亮度、自动滚动速度没有常驻控件,右键菜单里选;这里读出来备着。
         background = str(getattr(self.config, "manga_background", _READER_DEFAULT_BACKGROUND) or "")
         self._reader_background = background if background in _READER_PALETTES else _READER_DEFAULT_BACKGROUND
@@ -1974,6 +1975,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._prefetch_skipped.clear()
         self._failed_pages.clear()
         self._progress_timer.stop()
+        self.page_view.clear()
+        self.continuous_view.clear()
+        self._restore_reading_preferences()
         title = str(getattr(getattr(session, "vod", None), "vod_name", "") or "").strip()
         self.title_label.setText(title or str(getattr(session, "initial_vod_name", "") or ""))
         self._set_details(getattr(session, "vod", None))
@@ -2645,11 +2649,21 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._save_reading_preferences()
 
     def _save_reading_preferences(self) -> None:
+        layout = self.layout_combo.currentData() or _MODE_CONTINUOUS
+        scale = self.scale_combo.currentData() or _MODE_AUTO
+        if self._details_loaded():
+            reading_preferences(self.session, save={
+                "layout": layout,
+                "scale": scale,
+                "zoom": self.page_view.zoom,
+                "mini_progress": self._mini_progress_enabled,
+            })
+        elif self.config is not None:
+            self.config.manga_reading_layout = layout
+            self.config.manga_scale_mode = scale
+            self.config.manga_zoom = self.page_view.zoom
         if self.config is None:
             return
-        self.config.manga_reading_layout = str(self.layout_combo.currentData() or _MODE_CONTINUOUS)
-        self.config.manga_scale_mode = str(self.scale_combo.currentData() or _MODE_AUTO)
-        self.config.manga_zoom = self.page_view.zoom
         self.config.manga_background = self._reader_background
         self.config.manga_brightness = self._reader_brightness_level
         self.config.manga_auto_scroll_speed = self._auto_scroll_speed_choice
@@ -3026,6 +3040,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _set_mini_progress(self, enabled: bool) -> None:
         self._mini_progress_enabled = enabled
         self._update_mini_progress()
+        self._save_reading_preferences()
 
     def _update_mini_progress(self) -> None:
         visible = self._mini_progress_enabled and not self._chrome_visible and self._page_count > 0

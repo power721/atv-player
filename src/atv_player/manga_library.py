@@ -37,3 +37,22 @@ def read_chapters(session, *, finished: str | None = None) -> set[str]:
     except (sqlite3.Error, OSError):
         logger.exception("Failed to access manga reading history")
         return set()
+
+
+def reading_preferences(session, *, save: dict | None = None) -> dict:
+    """同一来源的同一作品共用布局,不同卷之间沿用设置。"""
+    if session is None or session.is_placeholder or not session.vod.vod_id:
+        return {}
+    try:
+        with managed_connection(app_data_dir() / "manga.sqlite3") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS preferences (work TEXT PRIMARY KEY, settings TEXT NOT NULL)")
+            work = work_key(session)
+            if save is not None:
+                db.execute("INSERT OR REPLACE INTO preferences VALUES (?, ?)", (work, json.dumps(save)))
+                return save
+            row = db.execute("SELECT settings FROM preferences WHERE work=?", (work,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            return data if isinstance(data, dict) else {}
+    except (sqlite3.Error, OSError, ValueError):
+        logger.exception("Failed to access manga preferences")
+        return {}
