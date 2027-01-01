@@ -4100,3 +4100,6 @@ def test_mpv_widget_left_button_binding_forwards_press_and_release(qtbot, monkey
     # 不带状态的旧式调用按按下处理, 抬起只能来自明确的 "up"
     player._left_click_handler()
     assert (pressed["count"], released["count"]) == (2, 1)
+    for state in ("dm", "rm", "um"):
+        player._left_click_handler(state, "MBTN_LEFT", None, None, None)
+    assert (pressed["count"], released["count"]) == (3, 2)

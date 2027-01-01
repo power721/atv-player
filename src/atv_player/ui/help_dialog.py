@@ -58,7 +58,7 @@ _PLAYER_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("PgUp", "播放上一集"),
     ShortcutEntry("PgDn", "播放下一集"),
     ShortcutEntry("Left", "后退 15 秒"),
-    ShortcutEntry("Right", "前进 15 秒"),
+    ShortcutEntry("Right", "短按前进 15 秒，长按右方向键或在画面上长按左键临时 2 倍速"),
     ShortcutEntry("Ctrl+Left", "后退 60 秒"),
     ShortcutEntry("Ctrl+Right", "前进 60 秒"),
     ShortcutEntry("Ctrl+Z", "撤销最近一次进度跳转"),

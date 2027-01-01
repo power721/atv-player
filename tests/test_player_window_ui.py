@@ -29746,3 +29746,29 @@ def test_undo_seek_returns_to_drag_start_once(qtbot, mini) -> None:
     window._seek_relative(-15)
     window._undo_seek()
     assert seeks[-1] == 38
+
+
+def test_hold_right_or_mouse_temporarily_boosts_without_seeking(qtbot) -> None:
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    video = RecordingVideo()
+    window.video = video
+    window.is_playing = True
+    window.current_speed = 1.25
+    window.show()
+    qtbot.waitUntil(window.isActiveWindow)
+    send_key(window, Qt.Key.Key_Right)
+    assert video.seek_relative_calls == [15]
+    for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        QApplication.sendEvent(window, QKeyEvent(kind, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
+        if kind == QEvent.Type.KeyPress:
+            qtbot.waitUntil(lambda: video.set_speed_calls == [2.0], timeout=1500)
+            assert window.current_speed == 1.25
+    assert video.set_speed_calls == [2.0, 1.25]
+    assert video.seek_relative_calls == [15]
+    window.video_widget.left_pressed.emit()
+    qtbot.waitUntil(lambda: window._speed_boosted)
+    QApplication.sendEvent(window, QEvent(QEvent.Type.WindowDeactivate))
+    window.video_widget.left_released.emit()
+    assert video.set_speed_calls == [2.0, 1.25, 2.0, 1.25]
+    assert window.speed_hold_badge.isHidden()

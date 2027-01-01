@@ -1072,11 +1072,11 @@ class MpvWidget(QWidget):
 
         def handle_left_click(*args) -> None:
             # wid 嵌入时 mpv 子窗口直接拦截鼠标,Qt 收不到事件,左键语义经信号转发。
-            # python-mpv 回调首参是按键状态: "up"=抬起, 其余("down"/"repeat")按按下处理。
-            key_state = str(args[0]) if args else ""
-            if key_state.lower().startswith("up"):
+            # python-mpv 传入 um/dm/rm 等状态，重复事件不能重新启动长按。
+            key_state = str(args[0]).lower() if args else ""
+            if key_state.startswith("u"):
                 self.left_released.emit()
-            else:
+            elif not key_state or key_state.startswith("d"):
                 self.left_pressed.emit()
             self.left_clicked.emit()
             self.context_menu_dismiss_requested.emit()

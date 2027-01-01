@@ -1229,6 +1229,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.session = None
         self.current_index = 0
         self.current_speed = 1.0
+        self._speed_hold_source: str | None = None
+        self._speed_hold_timer = QTimer(self, singleShot=True, interval=400)
+        self._speed_hold_timer.timeout.connect(self._activate_speed_hold)
+        self._speed_boosted = False
         self.is_playing = True
         self._playback_intent_generation = 0
         self._is_muted = bool(getattr(self.config, "player_muted", False))
@@ -1559,7 +1563,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.video_widget.context_menu_dismiss_requested.connect(self._dismiss_video_context_menu_at_cursor)
         self.video_widget.left_clicked.connect(self._release_focus_for_video_press)
         self.video_widget.left_pressed.connect(self._handle_video_left_pressed)
-        self.video_widget.left_released.connect(self._end_mini_window_drag)
+        self.video_widget.left_released.connect(self._handle_video_left_released)
         self.video_widget.playback_failed.connect(self._handle_playback_failed)
         self.video_widget.external_audio_attach_failed.connect(self._handle_external_audio_attach_failed)
         self.video_widget.external_audio_starved.connect(self._handle_external_audio_starved)
@@ -2191,6 +2195,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._self_danmaku_preview_timer = QTimer(self)
         self._self_danmaku_preview_timer.setInterval(50)
         self._self_danmaku_preview_timer.timeout.connect(self._tick_self_danmaku_preview)
+        self.speed_hold_badge = QLabel("▶▶  临时 2×", self.video_stack)
+        self.speed_hold_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.speed_hold_badge.setStyleSheet(
+            "color: white; background: rgba(0,0,0,165); padding: 6px 12px; border-radius: 8px;"
+        )
+        self.speed_hold_badge.hide()
         self.video_stack.installEventFilter(self)
 
         self.playlist_panel = QWidget()
@@ -6537,6 +6547,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._reset_playback_observation()
         self._ignore_playback_finished_until = 0.0
         self._recent_user_seek_target_seconds = None
+        self._finish_speed_hold()
         self._seek_undo_position = None
         self._drag_origin = None
         self._set_startup_state(self._startup_coordinator.preparing())
@@ -8786,6 +8797,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self.session.start_position_seconds = position_seconds
 
     def _stop_current_playback(self) -> None:
+        self._finish_speed_hold()
         if self.session is None:
             return
         session = self.session
@@ -9136,7 +9148,48 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         except Exception as exc:
             self._append_log(f"静音恢复失败: {exc}")
 
+    def _begin_speed_hold(self, source: str) -> None:
+        if self._speed_hold_source is not None:
+            return
+        if self._is_live_session() or not self.is_playing:
+            if source == "key":
+                self._seek_relative(self._SEEK_SHORTCUT_SECONDS)
+            return
+        self._speed_hold_source = source
+        self._speed_hold_timer.start()
+
+    def _activate_speed_hold(self) -> None:
+        if self._speed_hold_source is None or not self.is_playing or self._is_live_session():
+            return
+        try:
+            self.controls.set_speed(2.0)
+            self._speed_boosted = True
+            self.speed_hold_badge.adjustSize()
+            self.speed_hold_badge.move((self.video_stack.width() - self.speed_hold_badge.width()) // 2, 16)
+            self.speed_hold_badge.show()
+            self.speed_hold_badge.raise_()
+        except Exception as exc:
+            self._append_log(f"临时倍速失败: {exc}")
+
+    def _finish_speed_hold(self, source: str | None = None) -> None:
+        # 来源为空表示失焦、换集等中断，不触发短按快进。
+        if self._speed_hold_source is None or (source and source != self._speed_hold_source):
+            return
+        self._speed_hold_source = None
+        short_press = self._speed_hold_timer.isActive()
+        self._speed_hold_timer.stop()
+        if self._speed_boosted:
+            self._speed_boosted = False
+            self.speed_hold_badge.hide()
+            try:
+                self.controls.set_speed(self.current_speed)
+            except Exception as exc:
+                self._append_log(f"恢复倍速失败: {exc}")
+        elif source == "key" and short_press:
+            self._seek_relative(self._SEEK_SHORTCUT_SECONDS)
+
     def _change_speed(self, text: str) -> None:
+        self._finish_speed_hold()
         try:
             self.current_speed = float(text.rstrip("x"))
             self.controls.set_speed(self.current_speed)
@@ -14369,7 +14422,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             (QKeySequence(Qt.Key.Key_Down), lambda: self._step_volume(-self._VOLUME_SHORTCUT_STEP)),
             (QKeySequence(Qt.Key.Key_Up), lambda: self._step_volume(self._VOLUME_SHORTCUT_STEP)),
             (QKeySequence(Qt.Key.Key_Left), lambda: self._seek_relative(-self._SEEK_SHORTCUT_SECONDS)),
-            (QKeySequence(Qt.Key.Key_Right), lambda: self._seek_relative(self._SEEK_SHORTCUT_SECONDS)),
+            (QKeySequence(Qt.Key.Key_Right), lambda: self._begin_speed_hold("key")),
             (
                 QKeySequence("Ctrl+Left"),
                 lambda: self._seek_relative(-self._MODIFIED_SEEK_SHORTCUT_SECONDS),
@@ -15519,6 +15572,12 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # mpv 转发的左键按下(视频区): 小窗内即拖动窗口的起点
         if self._is_mini_player:
             self._begin_mini_window_drag(QCursor.pos(), source="mpv")
+        else:
+            self._begin_speed_hold("mouse")
+
+    def _handle_video_left_released(self) -> None:
+        self._finish_speed_hold("mouse")
+        self._end_mini_window_drag()
 
     def _mini_drag_tick(self) -> None:
         offset = self._mini_drag_offset
@@ -16709,6 +16768,15 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             if not isinstance(watched, QObject):
                 return False
             return super().eventFilter(cast(QObject, watched), event)
+        if self._speed_hold_source is not None:
+            if watched is self and event.type() in (QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
+                self._finish_speed_hold()
+            elif (event.type() == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent)
+                  and event.key() == Qt.Key.Key_Right and not event.isAutoRepeat()):
+                self._finish_speed_hold("key")
+            elif (event.type() == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent)
+                  and event.button() == Qt.MouseButton.LeftButton):
+                self._finish_speed_hold("mouse")
         details = getattr(self, "details", None)
         if watched is details and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
             self._update_log_section_max_height()
@@ -16804,6 +16872,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                     if self._close_video_context_menu():
                         event.accept()
                         return True
+                    if not self._is_mini_player:
+                        self._begin_speed_hold("mouse")
                 if event.button() == Qt.MouseButton.RightButton:
                     self._show_video_context_menu_from_widget(watched, event.position().toPoint())
                     event.accept()
@@ -16927,7 +16997,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             event.accept()
             return
         if event.key() == Qt.Key.Key_Right:
-            self._seek_relative(self._SEEK_SHORTCUT_SECONDS)
+            self._begin_speed_hold("key")
             event.accept()
             return
         if event.key() == Qt.Key.Key_PageUp:
