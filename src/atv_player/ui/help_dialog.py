@@ -88,7 +88,7 @@ _MANGA_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("+", "放大"),
     ShortcutEntry("-", "缩小"),
     ShortcutEntry("0", "恢复缩放"),
-    ShortcutEntry("A", "自动阅读开/关，默认定时翻屏，点击或滚轮可停止"),
+    ShortcutEntry("A", "自动阅读开/关，长按左键或切出窗口暂停，松开或返回后继续，点击或滚轮停止"),
     ShortcutEntry("[", "自动阅读减速"),
     ShortcutEntry("]", "自动阅读加速"),
     ShortcutEntry("H", "隐藏或显示界面"),

@@ -1544,24 +1544,73 @@ class MangaContinuousView(_ReaderSurface):
 
 
 class _AutoScrollInterruptFilter(QObject):
-    """自动滚动期间挂在应用上的事件过滤器:任何按键、鼠标按下或滚轮都停下自动滚动。不消费事件。
+    """只在自动阅读期间监听。长按和切出窗口暂停，其他手动操作结束自动阅读。"""
 
-    管自动滚动自己的键(A 开关、[ ] 调速)除外:开关要留给窗口快捷键去关,这里先停的话快捷键会把它重新打开。
-    """
+    def __init__(self, reader: MangaWindow) -> None:
+        super().__init__(reader)
+        self.reader = reader
+        self._on_interrupt = reader._stop_auto_scroll
+        self.press: QPoint | None = None
+        self.paused_at: float | None = None
+        self.inactive = False
 
-    _STOP_EVENT_TYPES = frozenset(
-        {QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress, QEvent.Type.Wheel, QEvent.Type.TouchBegin}
-    )
+    def reset(self) -> None:
+        self.press = None
+        self.paused_at = None
+        self.inactive = False
 
-    def __init__(self, on_interrupt: Callable[[], None]) -> None:
-        super().__init__()
-        self._on_interrupt = on_interrupt
+    def _pause(self) -> None:
+        if self.paused_at is None:
+            self.paused_at = monotonic()
+            self.reader._auto_scroll_timer.stop()
 
-    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt 虚函数命名
-        event_type = event.type()
-        if event_type in self._STOP_EVENT_TYPES and not (
-            event_type == QEvent.Type.KeyPress and event.key() in _AUTO_SCROLL_CONTROL_KEYS
-        ):
+    def _resume(self) -> None:
+        if self.paused_at is None or self.inactive or self.press is not None:
+            return
+        if self.reader._auto_scroll_dwell_since is not None:
+            self.reader._auto_scroll_dwell_since += monotonic() - self.paused_at
+        self.paused_at = None
+        self.reader._auto_scroll_timer.start()
+
+    def eventFilter(self, watched, event) -> bool:
+        kind = event.type()
+        if not self.reader._auto_scroll_timer.isActive() and self.paused_at is None:
+            return False
+        if watched is self.reader and kind == QEvent.Type.WindowDeactivate:
+            if self.press is not None:
+                self.reader._active_view()._press_pos = None
+                self.press = None
+            self.inactive = True
+            self._pause()
+        elif watched is self.reader and kind == QEvent.Type.WindowActivate:
+            self.inactive = False
+            self._resume()
+        elif self.inactive:
+            return False
+        elif kind == QEvent.Type.MouseButtonPress:
+            if not isinstance(watched, QWidget) or self.press is not None:
+                return False  # 原生窗口的按下还会传给控件
+            view = self.reader._active_view()
+            if watched is view._viewport and event.button() == Qt.MouseButton.LeftButton:
+                self.press = event.position().toPoint()
+                self._pause()
+            else:
+                self._on_interrupt()
+        elif self.press is not None and kind in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
+            if watched is self.reader._active_view()._viewport:
+                moved = (event.position().toPoint() - self.press).manhattanLength()
+                if moved > _TAP_DRAG_TOLERANCE:
+                    self._on_interrupt()
+                elif kind == QEvent.Type.MouseButtonRelease:
+                    if self.paused_at is not None and monotonic() - self.paused_at >= 0.4:
+                        self.reader._active_view()._press_pos = None
+                        self.press = None
+                        self._resume()
+                        return True
+                    self._on_interrupt()
+        elif kind in (QEvent.Type.Wheel, QEvent.Type.TouchBegin, QEvent.Type.MouseButtonDblClick):
+            self._on_interrupt()
+        elif kind == QEvent.Type.KeyPress and event.key() not in _AUTO_SCROLL_CONTROL_KEYS:
             self._on_interrupt()
         return False
 
@@ -1697,14 +1746,14 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_retry_timer.timeout.connect(self._retry_active_page)
         self._build_ui()
         self._restore_reading_preferences()
-        # 自动阅读:定时器负责翻屏或滚动;挂在应用上的过滤器负责"任何按键/点击即停"。
+        # 自动阅读期间由应用事件过滤器处理暂停与手动中断。
         self._auto_scroll_timer = QTimer(self)
         self._auto_scroll_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._auto_scroll_timer.timeout.connect(self._auto_scroll_tick)
         self._auto_scroll_carry = 0.0
         # 当前屏内容就绪后开始计时,加载时间不计入阅读时间。
         self._auto_scroll_dwell_since: float | None = None
-        self._auto_scroll_filter = _AutoScrollInterruptFilter(self._stop_auto_scroll)
+        self._auto_scroll_filter = _AutoScrollInterruptFilter(self)
         self._install_shortcuts()
         self.resize(1240, 860)
         # 阅读窗口一打开就最大化:漫画页在默认尺寸下看不清。状态在显示之前就置好,
@@ -2596,7 +2645,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def toggle_auto_scroll(self) -> None:
         """按选定方式开始或停止自动阅读。"""
-        if self._auto_scroll_timer.isActive():
+        if self._auto_scroll_timer.isActive() or self._auto_scroll_filter.paused_at is not None:
             self._stop_auto_scroll()
             return
         if not self._pages:
@@ -2610,18 +2659,19 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             app.installEventFilter(self._auto_scroll_filter)
         mode = _AUTO_READ_MODES[self._auto_read_mode]
         pace = self._auto_scroll_speed_text(self._auto_scroll_speed_choice)
-        self._show_position_toast(f"{mode} · {pace} · [ ] 调速 · A 停止")
+        self._show_position_toast(f"{mode} · {pace} · 长按暂停 · [ ] 调速 · A 停止")
 
     def _stop_auto_scroll(self) -> None:
         """停下自动滚动(没在滚时什么都不做)。读者自己的操作、换章、回主窗口都走这里。"""
-        if not self._auto_scroll_timer.isActive():
+        if not self._auto_scroll_timer.isActive() and self._auto_scroll_filter.paused_at is None:
             return
+        self._auto_scroll_filter.reset()
         self._auto_scroll_timer.stop()
         # 过滤器可能正是在自己的回调里把滚动停下的:摘除推迟到下一轮事件循环,不在 Qt 遍历过滤器时改它的列表。
         QTimer.singleShot(0, self._detach_auto_scroll_filter)
 
     def _detach_auto_scroll_filter(self) -> None:
-        if self._auto_scroll_timer.isActive():
+        if self._auto_scroll_timer.isActive() or self._auto_scroll_filter.paused_at is not None:
             return  # 停下之后这一轮里又开了:过滤器接着用
         app = QApplication.instance()
         if app is not None:

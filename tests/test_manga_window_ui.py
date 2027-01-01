@@ -3507,3 +3507,31 @@ def test_crop_white_borders_is_optional_persisted_and_preserves_original_for_exp
     window._set_crop_borders(False)
     assert window.continuous_view._sizes[0] == (200, 400)
     assert loader.requests.count(pages_of("c1")[0]) == 1
+
+
+def test_auto_read_holds_on_long_press_and_deactivation(qtbot, monkeypatch) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",)))
+    loader.deliver(pages_of("c1")[0], make_image(400, 2400))
+    view = window.page_view
+    now = 10.0
+    monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
+    window.toggle_auto_scroll()
+    window._auto_scroll_tick()
+    now += 1
+    _mouse_event(view, QEvent.Type.MouseButtonPress, QPoint(30, 30))
+    assert not window._auto_scroll_timer.isActive()
+    now += 4
+    _mouse_event(view, QEvent.Type.MouseButtonRelease, QPoint(30, 30))
+    assert window._auto_scroll_timer.isActive()
+    assert not view._tap_timer.isActive()
+    assert window._auto_scroll_dwell_since == 14
+    QApplication.sendEvent(window, QEvent(QEvent.Type.WindowDeactivate))
+    assert not window._auto_scroll_timer.isActive()
+    now += 30
+    QApplication.sendEvent(window, QEvent(QEvent.Type.WindowActivate))
+    assert window._auto_scroll_timer.isActive()
+    assert window._auto_scroll_dwell_since == 44
+    _mouse_event(view, QEvent.Type.MouseButtonPress, QPoint(30, 30))
+    _mouse_event(view, QEvent.Type.MouseButtonRelease, QPoint(30, 30))
+    assert not window._auto_scroll_timer.isActive()
+    assert view._tap_timer.isActive()
