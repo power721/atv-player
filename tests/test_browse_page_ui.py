@@ -1653,10 +1653,10 @@ def test_history_page_loads_history_outside_main_thread(qtbot) -> None:
     qtbot.addWidget(page)
 
     page.load_history()
-    _wait_for_history_load(qtbot, controller, 1, 100)
+    _wait_for_history_load(qtbot, controller, 1, 60)
     controller.finish_load(
         1,
-        100,
+        60,
         records=[
             HistoryRecord(
                 id=1,
@@ -1951,8 +1951,8 @@ def test_history_page_delete_selected_runs_off_main_thread_and_reloads(qtbot) ->
         timeout=1000,
     )
     controller.finish_delete_many()
-    _wait_for_history_load(qtbot, controller, 1, 100)
-    controller.finish_load(1, 100, records=[], total=0)
+    _wait_for_history_load(qtbot, controller, 1, 60)
+    controller.finish_load(1, 60, records=[], total=0)
 
     qtbot.waitUntil(lambda: page.table.rowCount() == 0 and page.page_label.text() == "第 1 / 1 页", timeout=1000)
 

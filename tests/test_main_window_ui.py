@@ -5348,7 +5348,7 @@ def test_main_window_global_search_includes_playback_history_results(qtbot) -> N
     window.global_search_button.click()
 
     qtbot.waitUntil(lambda: [window.nav_tabs.tabText(i) for i in range(window.nav_tabs.count())] == ["播放记录(1)"])
-    assert history.load_calls == [(1, 100, "庆余年")]
+    assert history.load_calls == [(1, 60, "庆余年")]
     assert window.global_history_page.table.item(0, 0).text() == "庆余年"
     assert window.global_history_page.table.item(0, 5).text() == "电报影视"
 

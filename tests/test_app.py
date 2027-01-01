@@ -730,7 +730,7 @@ def test_main_window_restores_last_selected_main_tab_on_startup(qtbot) -> None:
     assert window.nav_tabs.currentWidget() is window.history_page
     assert douban_controller.category_calls == 0
     assert browse_controller.load_calls == []
-    assert history_controller.load_calls == [(1, 100)]
+    assert history_controller.load_calls == [(1, 60)]
 
 
 def test_main_window_remembers_selected_main_tab(qtbot) -> None:
@@ -1539,7 +1539,7 @@ def test_main_window_loads_only_default_tab_on_startup_and_lazy_loads_others(qtb
     assert browse_controller.load_calls == [("/", 1, 50)]
 
     window.nav_tabs.setCurrentWidget(window.history_page)
-    assert history_controller.load_calls == [(1, 100)]
+    assert history_controller.load_calls == [(1, 60)]
 
 
 def test_main_window_only_auto_loads_each_tab_once(qtbot) -> None:
@@ -1569,7 +1569,7 @@ def test_main_window_only_auto_loads_each_tab_once(qtbot) -> None:
     window.nav_tabs.setCurrentWidget(window.browse_page)
     assert browse_controller.load_calls == [("/", 1, 50)]
     window.nav_tabs.setCurrentWidget(window.history_page)
-    assert history_controller.load_calls == [(1, 100)]
+    assert history_controller.load_calls == [(1, 60)]
 
     window.nav_tabs.setCurrentWidget(window.douban_page)
     window.nav_tabs.setCurrentWidget(window.telegram_page)
@@ -1582,7 +1582,7 @@ def test_main_window_only_auto_loads_each_tab_once(qtbot) -> None:
     assert telegram_controller.item_calls == [("1", 1)]
     assert live_controller.item_calls == [("1", 1)]
     assert browse_controller.load_calls == [("/", 1, 50)]
-    assert history_controller.load_calls == [(1, 100)]
+    assert history_controller.load_calls == [(1, 60)]
 
 
 def test_main_window_logout_button_emits_logout_requested(qtbot) -> None:

@@ -103,7 +103,7 @@ from atv_player.ui.help_dialog import (
     show_shortcut_help_dialog,
 )
 from atv_player.ui.heat_recommendations_dialog import HeatRecommendationsDialog
-from atv_player.ui.history_page import HistoryPage
+from atv_player.ui.history_page import DEFAULT_HISTORY_PAGE_SIZE, HistoryPage
 from atv_player.ui.icon_cache import load_tinted_icon
 from atv_player.ui.live_source_manager_dialog import LiveSourceManagerDialog
 from atv_player.ui.manga_window import MangaWindow
@@ -227,7 +227,7 @@ class _EmptyFollowingController:
 
 
 class _HistoryGlobalSearchAdapter:
-    page_size = 100
+    page_size = DEFAULT_HISTORY_PAGE_SIZE
 
     def __init__(self, history_controller) -> None:
         self._history_controller = history_controller

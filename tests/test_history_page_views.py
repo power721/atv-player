@@ -207,6 +207,7 @@ def test_history_page_opens_in_requested_view_and_falls_back_to_card(qtbot, mode
     page = HistoryPage(Controller(), view_mode=f" {mode.upper()} ")
     qtbot.addWidget(page)
     assert page.view_mode == mode
+    assert page.page_size == page.page_size_combo.currentData() == 60
     assert (not page.table.isHidden()) is (mode == HISTORY_VIEW_TABLE)
     assert (not page.record_list.isHidden()) is (mode != HISTORY_VIEW_TABLE)
     if mode != HISTORY_VIEW_TABLE:

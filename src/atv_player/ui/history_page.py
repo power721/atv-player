@@ -77,6 +77,7 @@ HISTORY_VIEW_TABLE = "table"
 HISTORY_VIEW_LIST = "list"
 HISTORY_VIEW_CARD = "card"
 HISTORY_VIEW_MODES = (HISTORY_VIEW_TABLE, HISTORY_VIEW_LIST, HISTORY_VIEW_CARD)
+DEFAULT_HISTORY_PAGE_SIZE = 60
 
 _ICONS_DIR = Path(__file__).resolve().parent.parent / "icons"
 _RECORD_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -657,7 +658,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
 
         self.records: list[HistoryRecord] = []
         self.current_page = 1
-        self.page_size = 100
+        self.page_size = DEFAULT_HISTORY_PAGE_SIZE
         self.total_items = 0
         self._load_request_id = 0
         self._mutation_request_id = 0
@@ -676,8 +677,8 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         self._connect_async_signal(self._mutation_signals.failed, self._handle_mutation_failed)
         self._connect_async_signal(self._mutation_signals.unauthorized, self._handle_mutation_unauthorized)
         self._connect_async_signal(self._poster_store.loaded, self._handle_poster_loaded)
-        for size in ("20", "30", "50", "100"):
-            self.page_size_combo.addItem(size, int(size))
+        for size in (20, 30, 50, DEFAULT_HISTORY_PAGE_SIZE, 100):
+            self.page_size_combo.addItem(str(size), size)
         self.page_size_combo.setCurrentText(str(self.page_size))
 
         self.search_edit = QLineEdit()
