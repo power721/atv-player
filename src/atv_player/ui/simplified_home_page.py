@@ -93,7 +93,7 @@ class SimplifiedHomePage(QWidget, AsyncGuardMixin):
         self.search_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.search_button.setEnabled(False)
 
-        search_row = QHBoxLayout()
+        self.search_row = search_row = QHBoxLayout()
         search_row.setContentsMargins(0, 0, 0, 0)
         search_row.setSpacing(10)
         search_row.addWidget(self.search_edit, 1)

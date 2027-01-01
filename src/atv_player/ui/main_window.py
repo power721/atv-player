@@ -409,6 +409,17 @@ def _plugin_value(definition: Any, key: str):
     return getattr(definition, key)
 
 
+def _plugin_categories(categories: str) -> list[str]:
+    return [part.strip() for part in (categories or "").split(",") if part.strip()]
+
+
+def _plugin_category_options(entries: Iterable[_TabDefinition | SourceEntry]) -> list[str]:
+    categories = (
+        category for entry in entries for category in _plugin_categories(entry.categories)
+    )
+    return list(dict.fromkeys(categories))
+
+
 def _looks_like_http_url(value: str) -> bool:
     candidate = value.strip()
     if not candidate:
@@ -1291,6 +1302,13 @@ class _TabDefinition:
     # 插件级分类(逗号拼接,来自爬虫源码 PLUGIN_CATEGORIES),仅插件 tab 有值
     categories: str = ""
 
+    def matches_search_category(self, category: str) -> bool:
+        if not category:
+            return True
+        if self.key.startswith("plugin:"):
+            return category in _plugin_categories(self.categories)
+        return category != "漫画"
+
 
 @dataclass(slots=True)
 class _BuiltinTabDefinition:
@@ -1331,10 +1349,12 @@ class _NavigationTabs(QWidget):
         self.plugin_overflow_button = QPushButton("更多", self)
         self.plugin_overflow_button.setCheckable(True)
         self.plugin_overflow_button.hide()
-        # 首页插件分类筛选:选项由主窗口从已启用插件动态聚合,无分类数据时保持隐藏
+        # 首页插件标签和全局搜索共用分类筛选。
         tokens = current_tokens()
         self.plugin_category_combo = FlatComboBox(self)
         self.plugin_category_combo.addItem("全部分类", "")
+        self.plugin_category_combo.setAccessibleName("插件分类和全局搜索范围")
+        self.plugin_category_combo.setToolTip("筛选插件标签和全局搜索范围。除漫画外，所有分类都包含内置搜索源。")
         self.plugin_category_combo.setStyleSheet(build_form_combobox_qss(tokens, border_radius=15, min_height=26))
         configure_form_flat_combobox(self.plugin_category_combo, tokens, border_radius=15, height=26)
         self.plugin_category_combo.setMaxVisibleItems(12)
@@ -1344,7 +1364,7 @@ class _NavigationTabs(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        nav_row = QHBoxLayout()
+        self.nav_row = nav_row = QHBoxLayout()
         nav_row.setContentsMargins(0, 0, 0, 0)
         nav_row.setSpacing(8)
         nav_row.addWidget(self.tab_bar, 1)
@@ -1676,6 +1696,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._plugin_overflow_drawer = PluginTabDrawer(self.nav_tabs)
         self._plugin_overflow_drawer.hide()
         self._startup_plugin_placeholder_page = QWidget(self)
+        self._global_search_empty_page = QWidget()
         self.global_search_container = QWidget()
         self.global_search_edit = SearchInputWithHotkey()
         self.global_search_button = QPushButton("搜索")
@@ -2115,7 +2136,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.global_search_edit.textChanged.connect(self._handle_global_search_text_changed)
         self.global_search_edit.escape_pressed.connect(self._hide_global_search_popup)
         self.home_button.clicked.connect(self._return_to_configured_home)
-        search_layout = QHBoxLayout(self.global_search_container)
+        self.global_search_layout = search_layout = QHBoxLayout(self.global_search_container)
         search_layout.setContentsMargins(0, 0, 0, 0)
         search_layout.setSpacing(8)
         search_layout.addWidget(self.global_search_edit, 1)
@@ -2163,6 +2184,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         container_layout.addLayout(search_status)
         self._home_stack = QStackedWidget()
         self._home_stack.addWidget(self.nav_tabs)
+        self._home_stack.currentChanged.connect(self._position_plugin_category_combo)
         container_layout.addWidget(self._home_stack)
         self.content_layout().addWidget(container)
         if self.config.main_window_geometry:
@@ -2484,9 +2506,24 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         "tv": "电视模式 (直播)",
     }
 
+    def _position_plugin_category_combo(self) -> None:
+        # 浏览模式沿用标签栏的位置，其他模式的首页没有可见的插件标签栏。
+        page = self._home_stack.currentWidget()
+        if isinstance(page, SimplifiedHomePage):
+            layout, index = page.search_row, 0
+        elif self._active_home_mode in {"classic", "media"}:
+            layout, index = self.global_search_layout, 0
+        else:
+            layout, index = self.nav_tabs.nav_row, 1
+        combo = self.plugin_category_combo
+        if layout.indexOf(combo) < 0:
+            layout.insertWidget(index, combo)
+            combo.setVisible(combo.count() > 1)
+
     def apply_home_mode(self, mode: str) -> None:
         normalized = mode if mode in {"browse", "classic", "simplified", "media", "tv"} else "browse"
         self._active_home_mode = normalized
+        self._position_plugin_category_combo()
         # 电视模式下"首页"就是回到电视: 这个入口得让人认得出来, 不能只剩一个房子图标。
         is_tv_mode = normalized == "tv"
         self.home_button.setToolTip("返回电视" if is_tv_mode else "首页")
@@ -2506,6 +2543,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if normalized == "classic":
             self._apply_classic_home_mode()
             return
+        if normalized in {"simplified", "media"}:
+            self._rebuild_plugin_category_filter_options()
         if normalized == "simplified":
             self._apply_simplified_home_mode()
             return
@@ -3106,6 +3145,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
 
     def _apply_classic_home_mode(self) -> None:
         entries = self._build_classic_source_entries()
+        self._rebuild_plugin_category_filter_options(entries)
         if not entries:
             return
         initial_key = ""
@@ -3146,7 +3186,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if not hasattr(self, "_classic_home_page"):
             return
         preferred_key = str(getattr(self.config, "last_selected_tab", "") or "")
-        self._classic_home_page.set_source_entries(self._build_classic_source_entries(), preferred_key=preferred_key)
+        entries = self._build_classic_source_entries()
+        if self._active_home_mode == "classic":
+            self._rebuild_plugin_category_filter_options(entries)
+        self._classic_home_page.set_source_entries(entries, preferred_key=preferred_key)
 
     def _handle_classic_source_changed(self, source_key: str) -> None:
         if source_key and self.config.last_selected_tab != source_key:
@@ -3171,11 +3214,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         plugin_id = source_key.removeprefix("plugin:")
         self._ensure_classic_plugin_sources_loaded([plugin_id])
 
-    def _ensure_classic_global_search_plugins_loaded(self) -> None:
+    def _ensure_classic_global_search_plugins_loaded(self, category: str) -> None:
         missing_plugin_ids = [
             entry.key.removeprefix("plugin:")
             for entry in self._build_classic_source_entries()
             if entry.key.startswith("plugin:") and entry.controller is None
+            and (not category or category in _plugin_categories(entry.categories))
         ]
         self._ensure_classic_plugin_sources_loaded(missing_plugin_ids)
 
@@ -3461,7 +3505,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             total_nav_width += self._plugin_overflow_button_width() + button_spacing
         if total_nav_width <= 0:
             total_nav_width = max(self.nav_tabs.width(), 0)
-            if self.plugin_category_combo.isVisible():
+            if (
+                self.plugin_category_combo.isVisible()
+                and self.nav_tabs.nav_row.indexOf(self.plugin_category_combo) >= 0
+            ):
                 total_nav_width -= self.plugin_category_combo.width() + button_spacing
         builtin_width = sum(
             self._plugin_tab_title_width(definition.title)
@@ -3474,7 +3521,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             plugin_definitions = [
                 definition
                 for definition in plugin_definitions
-                if self._plugin_category_filter in (definition.categories or "").split(",")
+                if self._plugin_category_filter in _plugin_categories(definition.categories)
             ]
         total_plugin_width = sum(
             self._plugin_tab_title_width(definition.title)
@@ -3485,19 +3532,19 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         return max(available, 0)
 
     def _split_visible_and_hidden_plugin_tabs(self) -> tuple[list[_TabDefinition], list[_TabDefinition]]:
-        if self._global_search_restore_plugin_keys:
-            restore_keys = set(self._global_search_restore_plugin_keys)
-            visible = [definition for definition in self._plugin_tab_definitions if definition.key in restore_keys]
-            hidden = [definition for definition in self._plugin_tab_definitions if definition.key not in restore_keys]
-            return visible, hidden
         definitions = self._plugin_tab_definitions
         # 首页分类筛选:先按插件分类过滤,再做宽度分拆(放不下的仍进"更多"抽屉)
         if self._plugin_category_filter:
             definitions = [
                 definition
                 for definition in definitions
-                if self._plugin_category_filter in (definition.categories or "").split(",")
+                if self._plugin_category_filter in _plugin_categories(definition.categories)
             ]
+        if self._global_search_restore_plugin_keys:
+            restore_keys = set(self._global_search_restore_plugin_keys)
+            visible = [definition for definition in definitions if definition.key in restore_keys]
+            hidden = [definition for definition in definitions if definition.key not in restore_keys]
+            return visible, hidden
         available = self._available_plugin_tab_width()
         if not definitions:
             return [], []
@@ -3542,9 +3589,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         return visible, hidden
 
     def _refresh_navigation_tabs(self) -> None:
-        # 单一收口:任何路径(启动异步逐个加载/插件管理器变更/重载)改完插件 tab 后都会
-        # 走到这里刷新,分类下拉选项在此重建,保证可见性判定读到最新 categories。
-        self._rebuild_plugin_category_filter_options()
+        # 经典模式按需加载，已加载的标签并不包含所有插件分类。
+        if getattr(self, "_active_home_mode", "") != "classic":
+            self._rebuild_plugin_category_filter_options()
         current_widget = self._active_widget or self.nav_tabs.currentWidget()
         title_overrides = self._global_search_title_overrides() if self._global_search_active else {}
         for definition in self._all_tab_definitions():
@@ -3557,8 +3604,6 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._hidden_plugin_tab_definitions = hidden_results
             self.plugin_overflow_button.setVisible(bool(hidden_results))
             self.plugin_overflow_button.setText(f"更多({len(hidden_results)})" if hidden_results else "更多")
-            # 全局搜索期间按搜索结果展示 tab,插件分类筛选不参与
-            self.plugin_category_combo.setVisible(False)
             if not hidden_results:
                 self._close_plugin_overflow_drawer()
         else:
@@ -3593,6 +3638,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
 
         self.nav_tabs.blockSignals(True)
         self.nav_tabs.clear()
+        if self._global_search_active and not self._global_search_results:
+            # 切换搜索范围后，等待结果或没有命中时不再展示上次搜索的内容。
+            self.nav_tabs.setCurrentWidget(self._global_search_empty_page)
         for index, definition in enumerate(definitions):
             self.nav_tabs.addTab(definition.page, title_overrides.get(definition.key, definition.title))
             if definition.categories:
@@ -3619,10 +3667,16 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 self.nav_tabs.setCurrentIndex(current_index)
                 self._sync_plugin_overflow_drawer()
                 return
-            if not self._global_search_active and self._tab_key_for_widget(current_widget) is not None:
-                self.nav_tabs.setCurrentWidget(current_widget)
-                self._sync_plugin_overflow_drawer()
-                return
+            if not self._global_search_active:
+                # 允许保留“更多”中的页面，不能恢复被当前分类排除的插件。
+                key = self._tab_key_for_widget(current_widget)
+                if key and (
+                    not key.startswith("plugin:")
+                    or any(tab.key == key for tab in self._hidden_plugin_tab_definitions)
+                ):
+                    self.nav_tabs.setCurrentWidget(current_widget)
+                    self._sync_plugin_overflow_drawer()
+                    return
         if not self._global_search_active and self._restore_saved_tab_selection(definitions):
             self._sync_plugin_overflow_drawer()
             return
@@ -4971,6 +5025,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _searchable_tab_definitions(
         self,
         *,
+        category: str = "",
         include_smart_search: bool = True,
     ) -> list[_TabDefinition]:
         return [
@@ -4978,6 +5033,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             for definition in self._all_tab_definitions()
             if definition.search_controller is not None
             and (include_smart_search or definition.key != "smart:search")
+            and definition.matches_search_category(category)
         ]
 
     def _build_drive_detail_request(self, link: str) -> OpenPlayerRequest:
@@ -5370,23 +5426,23 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             except Exception:
                 pass
         active_home_mode = getattr(self, "_active_home_mode", getattr(self.config, "home_mode", "browse")) or "browse"
+        category = self._plugin_category_filter
         if active_home_mode == "classic":
-            self._ensure_classic_global_search_plugins_loaded()
+            self._ensure_classic_global_search_plugins_loaded(category)
         searchable = self._searchable_tab_definitions(
+            category=category,
             include_smart_search=include_smart_search,
         )
-        if not searchable:
-            self.global_search_status_label.setText("无可搜索来源")
-            return
         self._global_search_request_id += 1
         request_id = self._global_search_request_id
-        self._global_search_restore_plugin_keys = [
-            key
-            for key in (self._tab_key_for_widget(self.nav_tabs.widget(index)) for index in range(self.nav_tabs.count()))
-            if key is not None and key.startswith("plugin:")
-        ]
+        if not self._global_search_active:
+            self._global_search_restore_plugin_keys = [
+                key
+                for key in (self._tab_key_for_widget(self.nav_tabs.widget(index)) for index in range(self.nav_tabs.count()))
+                if key is not None and key.startswith("plugin:")
+            ]
         self._global_search_active = True
-        self._global_search_in_progress = True
+        self._global_search_in_progress = bool(searchable)
         self._global_search_keyword = keyword
         self._global_search_results = {}
         self._global_search_sources = {definition.key: definition for definition in searchable}
@@ -5491,6 +5547,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
 
     def _update_global_search_status(self) -> None:
         total = len(self._global_search_sources)
+        if not total:
+            self.global_search_status_label.setText("无可搜索来源")
+            self.global_search_retry_button.hide()
+            return
         pending = len(self._global_search_pending_keys)
         failed = self._global_search_failed_keys
         # 部分插件只返回页数，统一统计有结果的来源，避免将页数当成条目数。
@@ -5778,18 +5838,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if not self._defer_navigation_refresh:
             self._refresh_visible_tabs()
 
-    def _rebuild_plugin_category_filter_options(self) -> None:
-        """首页分类下拉:从已启用插件的 categories 动态聚合,不硬编码词表。
-
-        无分类数据时整个下拉隐藏(零打扰);选中项被插件更新淘汰时回落"全部分类"。
-        """
+    def _rebuild_plugin_category_filter_options(self, entries: list[SourceEntry] | None = None) -> None:
         combo = self.plugin_category_combo
-        categories: list[str] = []
-        for definition in self._plugin_tab_definitions:
-            for category in (definition.categories or "").split(","):
-                category = category.strip()
-                if category and category not in categories:
-                    categories.append(category)
+        categories = _plugin_category_options(entries if entries is not None else self._plugin_tab_definitions)
+        # 搜索结果逐个返回时也会刷新标签，保留正在操作的下拉列表。
+        if categories == [combo.itemData(i) for i in range(1, combo.count())]:
+            return
         current = self._plugin_category_filter
         blocker = QSignalBlocker(combo)
         combo.clear()
@@ -5808,6 +5862,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _handle_plugin_category_filter_changed(self, index: int) -> None:
         del index
         self._plugin_category_filter = str(self.plugin_category_combo.currentData() or "")
+        if self._global_search_active:
+            # 清空搜索时按新分类重新计算可见标签。
+            self._global_search_restore_plugin_keys = []
+            return
         self._refresh_visible_tabs()
 
     def _build_placeholder_player_request(

@@ -5028,6 +5028,94 @@ def test_main_window_uses_centered_rounded_search_box_with_icon_controls(qtbot) 
     assert window.header_layout.indexOf(window.global_search_container) < window.header_layout.indexOf(window.plugin_manager_button)
 
 
+@pytest.mark.parametrize("category", ["影视", "网盘", "动漫", "纪录片", "短剧"])
+def test_global_search_category_includes_builtins_and_only_matching_plugins(qtbot, category) -> None:
+    telegram = SearchableController([_vod("内置结果")])
+    matching = SearchableController([])
+    other = SearchableController([])
+    window = MainWindow(
+        FakeStaticController(), DummyHistoryController(), FakePlayerController(), AppConfig(),
+        telegram_controller=telegram,
+        spider_plugins=[
+            {"id": "1", "title": "聚合", "controller": matching, "categories": "影视,网盘,动漫,纪录片,短剧"},
+            {"id": "2", "title": "漫画源", "controller": other, "categories": "漫画"},
+        ],
+    )
+    qtbot.addWidget(window)
+    window.plugin_category_combo.setCurrentText(category)
+    window.global_search_edit.setText("三体")
+    window.global_search_button.click()
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    assert telegram.search_calls == [("三体", 1)]
+    assert matching.search_calls == [("三体", 1)]
+    assert other.search_calls == []
+
+
+def test_global_search_category_uses_home_filter_and_keeps_it_on_results(qtbot) -> None:
+    telegram = SearchableController([_vod("内置结果")])
+    plugins = {
+        "漫画源": "漫画",
+        "聚合": "网盘, 漫画",
+        "短剧": "短剧",
+        "其他": "漫画资讯",
+        "旧源": "",
+    }
+    controllers = {name: SearchableController([_vod(name)]) for name in plugins}
+    window = MainWindow(
+        FakeStaticController(), DummyHistoryController(), FakePlayerController(), AppConfig(),
+        telegram_controller=telegram,
+        spider_plugins=[
+            {"id": name, "title": name, "controller": controllers[name], "categories": categories}
+            for name, categories in plugins.items()
+        ],
+    )
+    qtbot.addWidget(window)
+    window.resize(1500, 700)
+    window.show()
+    combo = window.plugin_category_combo
+    assert window.nav_tabs.nav_row_widget.isAncestorOf(combo)
+    assert combo.isVisible()
+    assert [combo.itemText(i) for i in range(combo.count())] == [
+        "全部分类", "漫画", "网盘", "短剧", "漫画资讯",
+    ]
+    combo.setCurrentText("漫画")
+    window.global_search_edit.setText("庆余年")
+    window.global_search_button.click()
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+
+    assert [window.nav_tabs.tabText(i) for i in range(window.nav_tabs.count())] == [
+        "漫画源(1)", "聚合(1)",
+    ]
+    assert "已完成 2/2" in window.global_search_status_label.text()
+    assert telegram.search_calls == []
+    for name, controller in controllers.items():
+        assert controller.search_calls == ([("庆余年", 1)] if name in {"漫画源", "聚合"} else [])
+
+    assert combo.isVisible()
+    combo.setCurrentText("全部分类")
+    window.global_search_edit.returnPressed.emit()
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    assert telegram.search_calls == [("庆余年", 1)]
+    assert all(c.search_calls for c in controllers.values())
+    window.nav_tabs.setCurrentWidget(window._plugin_pages[0][0])
+    previous_page = window.nav_tabs.currentWidget()
+    controllers["漫画源"].items = []
+    controllers["聚合"].items = []
+    combo.setCurrentText("漫画")
+    window.global_search_button.click()
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    assert telegram.search_calls == [("庆余年", 1)]
+    assert window.nav_tabs.count() == 0
+    assert window.nav_tabs.currentWidget() is not previous_page
+    assert "无搜索结果" in window.global_search_status_label.text()
+    combo.setCurrentText("短剧")
+    window.global_search_edit.clear()
+    assert window.plugin_category_combo.currentText() == "短剧"
+    assert window.nav_tabs.tabText(window.nav_tabs.count() - 1) == "短剧"
+    assert window.nav_tabs.currentWidget() is not previous_page
+    assert not window._hidden_plugin_tab_definitions
+
+
 def test_main_window_global_search_shows_only_tabs_with_results_and_count_titles(qtbot) -> None:
     telegram = SearchableController([_vod("Telegram One")], total=12)
     emby = SearchableController([])
@@ -5101,7 +5189,8 @@ def test_main_window_global_search_overflow_results_use_more_button(qtbot, monke
     window.global_search_edit.setText("庆余年")
     window.global_search_button.click()
 
-    qtbot.waitUntil(lambda: window.plugin_overflow_button.isVisible() is True)
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    assert window.plugin_overflow_button.isVisible()
     assert window.plugin_overflow_button.text() == "更多(6)"
     assert [window.nav_tabs.tabText(i) for i in range(window.nav_tabs.count())] == [
         "电报影视(1)",

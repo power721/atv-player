@@ -1484,6 +1484,36 @@ def test_main_window_simplified_search_box_starts_global_search(
     assert not window.global_search_container.isHidden()
 
 
+def test_simplified_global_search_category_uses_same_plugin_dropdown(qtbot) -> None:
+    film = SearchableController([_vod("电影")])
+    other = SearchableController([])
+    window = MainWindow(
+        FakeStaticController(), DummyHistoryController(), FakePlayerController(),
+        AppConfig(home_mode="simplified"),
+        global_search_hotkey_loader=lambda source, hot_type: [],
+        spider_plugins=[
+            {"id": "1", "title": "电影", "controller": film, "categories": "影视"},
+            {"id": "2", "title": "动漫", "controller": other, "categories": "动漫"},
+        ],
+    )
+    qtbot.addWidget(window)
+    page = window._simplified_home_page
+    combo = window.plugin_category_combo
+    assert page.isAncestorOf(combo)
+    combo.setCurrentText("影视")
+    page.search_edit.setText("三体")
+    page.search_button.click()
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    assert film.search_calls == [("三体", 1)]
+    assert other.search_calls == []
+    assert window.nav_tabs.nav_row_widget.isAncestorOf(combo)
+    assert combo.currentText() == "影视"
+    combo.setCurrentText("动漫")
+    window.global_search_edit.clear()
+    assert page.isAncestorOf(combo)
+    assert combo.currentText() == "动漫"
+
+
 def test_main_window_simplified_clear_search_returns_to_search_home(
     qtbot,
     monkeypatch,
@@ -1964,6 +1994,47 @@ def test_main_window_classic_global_search_loads_and_searches_all_enabled_plugin
             for controller in manager.controllers.values()
         )
     )
+
+
+def test_classic_global_search_category_limits_lazy_plugin_loading(qtbot, monkeypatch) -> None:
+    manager = FakePluginManager()
+    manager.plugins[0].categories = "漫画"
+    manager.plugins[1].categories = "网盘,短剧"
+    manager.plugins[2].categories = "动漫"
+    manager.plugins[2].enabled = False
+    controller = SearchableController([_vod("短剧")])
+
+    def load_plugins(plugin_ids, **kwargs):
+        manager.load_plugins_calls.append(plugin_ids)
+        if "2" not in plugin_ids:
+            return []
+        return [{"id": "2", "title": "插件2", "controller": controller, "categories": "网盘,短剧"}]
+
+    monkeypatch.setattr(manager, "load_plugins", load_plugins)
+    window = MainWindow(
+        FakeStaticController(), DummyHistoryController(), FakePlayerController(),
+        AppConfig(home_mode="classic"), plugin_manager=manager,
+    )
+    qtbot.addWidget(window)
+    combo = window.plugin_category_combo
+    assert window.global_search_container.isAncestorOf(combo)
+    assert [combo.itemText(i) for i in range(combo.count())] == [
+        "全部分类", "漫画", "网盘", "短剧",
+    ]
+    assert manager.load_plugins_calls == []
+    combo.setCurrentText("短剧")
+    window.global_search_edit.setText("三体")
+    window.global_search_button.click()
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    assert manager.load_plugins_calls == [["2"]]
+    assert controller.search_calls == [("三体", 1)]
+    assert combo.currentText() == "短剧"
+    combo.setCurrentText("漫画")
+    window.global_search_button.click()
+    assert manager.load_plugins_calls == [["2"], ["1"]]
+    assert window.global_search_status_label.text() == "无可搜索来源"
+    assert window.nav_tabs.count() == 0
+    assert controller.search_calls == [("三体", 1)]
 
 
 def test_main_window_classic_clear_global_search_returns_to_classic_home(qtbot) -> None:
