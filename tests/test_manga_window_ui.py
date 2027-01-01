@@ -1907,7 +1907,7 @@ def test_page_view_drag_scrolls_the_page_and_is_not_a_tap(qtbot) -> None:
     assert (turns, chrome) == ([], [])
 
 
-def _window_mouse_event(view: MangaPageView, kind: QEvent.Type, pos: QPoint) -> None:
+def _window_mouse_event(view: MangaPageView | MangaWindow, kind: QEvent.Type, pos: QPoint) -> None:
     """从窗口层投递鼠标事件,走真实的命中测试:事件先落在该坐标处的子控件上,再冒泡到视口。
 
     这个版本的 QTest.mousePress(widget) 把事件直接投给目标控件本身、不做命中测试,模拟不了这条路径。
@@ -3570,3 +3570,27 @@ def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
     assert view.scroll_by_screen(-1)
     assert view.screen_boundary.y() == round(view.viewport_height() * 0.9) - 1
     qtbot.waitUntil(view.screen_boundary.isHidden, timeout=2000)
+
+
+def test_auto_read_holds_on_image_tile_without_triggering_tap(qtbot, monkeypatch) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",)))
+    for url in pages_of("c1"):
+        loader.deliver(url, make_image(400, 2400))
+    view = window.page_view
+    qtbot.waitUntil(lambda: view._scroll.verticalScrollBar().maximum() > 0)
+    pos = view._viewport.mapTo(window, view._viewport.rect().center())
+    qtbot.waitUntil(lambda: isinstance(window.childAt(pos), QLabel))
+    now = 10.0
+    monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
+    for mode in ("screen", "scroll"):
+        window._set_auto_read_mode(mode)
+        window.toggle_auto_scroll()
+        window._auto_scroll_tick()
+        _window_mouse_event(window, QEvent.Type.MouseButtonPress, pos)
+        assert not window._auto_scroll_timer.isActive()
+        now += 2
+        _window_mouse_event(window, QEvent.Type.MouseButtonRelease, pos)
+        assert window._auto_scroll_timer.isActive()
+        assert not view._tap_timer.isActive()
+        assert view._press_pos is None
+        window.toggle_auto_scroll()

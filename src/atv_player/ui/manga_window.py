@@ -1611,6 +1611,10 @@ class _AutoScrollInterruptFilter(QObject):
             if not isinstance(watched, QWidget) or self.press is not None:
                 return False  # 原生窗口的按下还会传给控件
             view = self.reader._active_view()
+            # 图片分块、内容容器先收到同一次按下。让它冒泡到视口，
+            # 与普通点击、拖动共用视口坐标，避免提前把按下当成中断。
+            if watched is not view._viewport and view._viewport.isAncestorOf(watched):
+                return False
             if watched is view._viewport and event.button() == Qt.MouseButton.LeftButton:
                 self.press = event.position().toPoint()
                 self._pause()
