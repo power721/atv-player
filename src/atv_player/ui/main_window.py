@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
     QSpacerItem,
     QStackedWidget,
     QTabBar,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -1318,6 +1319,8 @@ class _BuiltinTabDefinition:
     search_controller: Any | None = None
     global_search_only: bool = False
     trailing: bool = False
+    # 改名前的原始名称(仅有效定义上有值),与 title 不同时 tab 悬停提示
+    original_title: str = ""
 
 
 @dataclass(slots=True)
@@ -1380,16 +1383,25 @@ class _NavigationTabs(QWidget):
         self.tab_bar.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:
-        if (
-            obj is self.tab_bar
-            and event.type() == QEvent.Type.MouseButtonRelease
-            and event.button() == Qt.MouseButton.LeftButton
-        ):
-            index = self.tab_bar.tabAt(event.position().toPoint())
-            if index >= 0 and index == self.tab_bar.currentIndex():
-                widget = self.widget(index)
-                if widget is not None and self.currentWidget() is not widget:
-                    self.setCurrentIndex(index)
+        if obj is self.tab_bar:
+            event_type = event.type()
+            if event_type == QEvent.Type.ToolTip:
+                index = self.tab_bar.tabAt(event.pos())
+                # 同一栏内从带提示的 tab 移到不带的 tab:QTabBar 对空提示不调 showText,
+                # 上一个提示会一直挂到超时,须主动隐藏
+                if index < 0 or not self.tab_bar.tabToolTip(index):
+                    QToolTip.hideText()
+                    event.accept()
+                    return True
+            elif (
+                event_type == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                index = self.tab_bar.tabAt(event.position().toPoint())
+                if index >= 0 and index == self.tab_bar.currentIndex():
+                    widget = self.widget(index)
+                    if widget is not None and self.currentWidget() is not widget:
+                        self.setCurrentIndex(index)
         return super().eventFilter(obj, event)
 
     def _handle_tab_bar_changed(self, index: int) -> None:
@@ -3435,10 +3447,22 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                     search_controller=definition.search_controller,
                     global_search_only=definition.global_search_only,
                     trailing=definition.trailing,
+                    original_title=definition.title,
                 )
             )
         self._builtin_hidden_keys = hidden
         return result
+
+    def _builtin_tab_original_title_tooltip(self, tab_key: str) -> str:
+        # 改过名的内置源悬停显示原始名称;未改名的 tab 文本就是原始名称,不重复提示
+        definition = self._builtin_tab_definition_by_key(tab_key)
+        if (
+            definition is None
+            or not definition.original_title
+            or definition.original_title == definition.title
+        ):
+            return ""
+        return definition.original_title
 
     def _builtin_tab_definition_by_key(self, key: str) -> _BuiltinTabDefinition | None:
         for definition in self._builtin_tab_definitions:
@@ -3648,6 +3672,11 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 self.nav_tabs.tab_bar.setTabToolTip(
                     index, f"分类：{definition.categories.replace(',', '、')}"
                 )
+            else:
+                # 改过名的内置源:悬停显示原始名称
+                tooltip = self._builtin_tab_original_title_tooltip(definition.key)
+                if tooltip:
+                    self.nav_tabs.tab_bar.setTabToolTip(index, tooltip)
         self.nav_tabs.blockSignals(False)
 
         # Plugin startup can restore the previous tab after TV mode has already
@@ -4329,6 +4358,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 title_overrides.get(definition.key, definition.title),
                 definition.key == active_key,
                 definition.categories,
+                self._builtin_tab_original_title_tooltip(definition.key),
             )
             for definition in self._hidden_plugin_tab_definitions
         ]

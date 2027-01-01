@@ -5,8 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, QEvent, Qt
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtCore import QObject, QEvent, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 import atv_player.danmaku.cache as danmaku_cache_module
 import atv_player.danmaku.direct_parse as direct_parse_danmaku_module
@@ -2144,6 +2145,199 @@ def test_main_window_overflow_drawer_items_carry_categories(qtbot) -> None:
 
     item = next(entry for entry in window._plugin_overflow_drawer.visible_items() if entry.text() == "玩偶聚合")
     assert item.toolTip() == "分类：网盘、影视"
+
+
+def test_main_window_renamed_builtin_tab_shows_original_title_tooltip(qtbot) -> None:
+    config = AppConfig(
+        builtin_tab_overrides_json='{"renames":{"telegram":"纸飞机"}}'
+    )
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=config,
+    )
+    qtbot.addWidget(window)
+    window.resize(1200, 700)
+    window.show()
+
+    def tab_tooltips() -> dict[str, str]:
+        return {
+            window.nav_tabs.tabText(index): window.nav_tabs.tab_bar.tabToolTip(index)
+            for index in range(window.nav_tabs.count())
+        }
+
+    # 改过名的内置源 tab 悬停显示原始名称
+    assert tab_tooltips()["纸飞机"] == "电报影视"
+    # 未改名的 tab 文本就是原始名称,不重复提示
+    assert tab_tooltips()["豆瓣电影"] == ""
+
+    # 运行期改名后提示跟着刷新;改回原名后提示消失
+    window._handle_builtin_tab_overrides_saved(
+        '{"renames":{"telegram":"电报影视","douban":"电影"}}'
+    )
+    tooltips = tab_tooltips()
+    assert tooltips["电报影视"] == ""
+    assert tooltips["电影"] == "豆瓣电影"
+
+
+def test_plugin_tab_drawer_shows_original_title_tooltip(qtbot) -> None:
+    from atv_player.ui.plugin_tab_drawer import PluginTabDrawer
+
+    drawer = PluginTabDrawer()
+    qtbot.addWidget(drawer)
+    drawer.set_plugins(
+        [
+            ("telegram", "纸飞机(1)", False, "", "电报影视"),
+            ("douban", "豆瓣电影(2)", False, "", ""),
+            ("plugin:1", "玩偶聚合(3)", False, "网盘,影视", ""),
+        ]
+    )
+
+    assert drawer.list_widget.item(0).toolTip() == "电报影视"
+    # 未改名的条目不加提示;插件条目仍是分类提示
+    assert drawer.list_widget.item(1).toolTip() == ""
+    assert drawer.list_widget.item(2).toolTip() == "分类：网盘、影视"
+
+
+def test_main_window_global_search_renamed_builtin_results_keep_original_title_tooltip(
+    qtbot, monkeypatch
+) -> None:
+    controllers = [
+        SearchableController([_vod(f"结果{i}")], total=i) for i in range(1, 8)
+    ]
+    config = AppConfig(
+        builtin_tab_overrides_json='{"renames":{"telegram":"纸飞机","emby":"家庭影院"}}'
+    )
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=controllers[0],
+        live_controller=FakeStaticController(),
+        emby_controller=controllers[1],
+        jellyfin_controller=controllers[2],
+        feiniu_controller=controllers[3],
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=config,
+        spider_plugins=[
+            {
+                "id": f"plugin-{index}",
+                "title": f"插件{index}",
+                "controller": controller,
+                "search_enabled": True,
+            }
+            for index, controller in enumerate(controllers[4:], start=1)
+        ],
+        plugin_manager=FakePluginManager(),
+    )
+
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "_plugin_tab_title_width", lambda title: 88)
+    monkeypatch.setattr(window.nav_tabs.tab_bar, "width", lambda: 240)
+    monkeypatch.setattr(window.nav_tabs, "width", lambda: 240)
+    window.show()
+
+    window.global_search_edit.setText("庆余年")
+    window.global_search_button.click()
+
+    # 结果标题带条数时仍提示原始名称;未改名的不提示
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    tab_texts = [window.nav_tabs.tabText(i) for i in range(window.nav_tabs.count())]
+    assert tab_texts == ["纸飞机(1)"]
+    assert window.nav_tabs.tab_bar.tabToolTip(0) == "电报影视"
+
+    # 溢出到"更多"抽屉的内置源条目同口径
+    window._open_plugin_overflow_drawer()
+    renamed_item, plain_item = window._plugin_overflow_drawer.visible_items()[:2]
+    assert (renamed_item.text(), renamed_item.toolTip()) == ("家庭影院(2)", "Emby")
+    assert (plain_item.text(), plain_item.toolTip()) == ("Jellyfin(3)", "")
+
+
+def _move_mouse_to(widget: QWidget, window: QWidget, pos) -> None:
+    """经窗口句柄投递鼠标移动(真实路径),pos 为 widget 内坐标。"""
+    event = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(widget.mapTo(window, pos)),
+        QPointF(widget.mapToGlobal(pos)),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(window.windowHandle(), event)
+
+
+def _hover_then_check_tooltip(
+    qtbot, widget: QWidget, window: QWidget, with_tip, without_tip
+) -> None:
+    # 首次合成移动只产生 Enter、不启动提示计时,先落到无提示的位置上
+    _move_mouse_to(widget, window, without_tip)
+    qtbot.wait(100)
+    _move_mouse_to(widget, window, with_tip)
+    qtbot.waitUntil(QToolTip.isVisible, timeout=5000)
+
+    # 移到没有提示的位置:上一个提示须收起,而不是挂到超时
+    _move_mouse_to(widget, window, without_tip)
+    qtbot.waitUntil(lambda: not QToolTip.isVisible(), timeout=5000)
+
+
+def test_main_window_tab_tooltip_hides_when_hovering_tab_without_tooltip(qtbot) -> None:
+    config = AppConfig(
+        builtin_tab_overrides_json='{"renames":{"telegram":"纸飞机"}}'
+    )
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=config,
+    )
+    qtbot.addWidget(window)
+    window.resize(1200, 700)
+    window.show()
+
+    bar = window.nav_tabs.tab_bar
+    texts = [
+        window.nav_tabs.tabText(index) for index in range(window.nav_tabs.count())
+    ]
+    renamed_center = bar.tabRect(texts.index("纸飞机")).center()
+    plain_center = bar.tabRect(texts.index("豆瓣电影")).center()
+    _hover_then_check_tooltip(qtbot, bar, window, renamed_center, plain_center)
+
+
+def test_plugin_tab_drawer_hides_tooltip_when_hovering_item_without_tooltip(
+    qtbot,
+) -> None:
+    from atv_player.ui.plugin_tab_drawer import PluginTabDrawer
+
+    drawer = PluginTabDrawer()
+    qtbot.addWidget(drawer)
+    drawer.set_plugins(
+        [
+            ("telegram", "纸飞机", False, "", "电报影视"),
+            ("douban", "豆瓣电影", False, "", ""),
+        ]
+    )
+    drawer.resize(280, 300)
+    drawer.show()
+
+    list_widget = drawer.list_widget
+    with_tip_rect, without_tip_rect = [
+        list_widget.visualItemRect(item) for item in drawer.visible_items()
+    ]
+    viewport = list_widget.viewport()
+    _hover_then_check_tooltip(
+        qtbot, viewport, drawer, with_tip_rect.center(), without_tip_rect.center()
+    )
 
 
 def test_main_window_places_global_catalog_after_douban(qtbot) -> None:

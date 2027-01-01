@@ -45,7 +45,7 @@ class PluginTabDrawer(QWidget):
         escape_shortcut.activated.connect(self.close_requested.emit)
 
     def set_plugins(self, items: list[tuple]) -> None:
-        # 条目形态: (key, title, active) 或 (key, title, active, categories)
+        # 条目形态: (key, title, active[, categories[, original_title]])
         self._items = list(items)
         self._apply_filter()
 
@@ -86,6 +86,9 @@ class PluginTabDrawer(QWidget):
             if len(entry) > 3 and entry[3]:
                 # 插件归属分类,与导航 tab 悬停提示同口径
                 item.setToolTip(f"分类：{str(entry[3]).replace(',', '、')}")
+            elif len(entry) > 4 and entry[4]:
+                # 改过名的内置源:悬停显示原始名称,与导航 tab 同口径
+                item.setToolTip(str(entry[4]))
             if active:
                 font = item.font()
                 font.setBold(True)
