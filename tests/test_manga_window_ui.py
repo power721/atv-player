@@ -3040,3 +3040,18 @@ def test_chapter_search_and_sort_keep_the_original_reading_order(qtbot) -> None:
     assert window.current_index == 2
     assert window.chapter_list.currentRow() == 0
     assert not window.chapter_list.item(0).icon().isNull()
+
+
+def test_mini_progress_follows_hidden_reader_and_can_be_disabled(qtbot) -> None:
+    window, _, _ = open_window(qtbot, make_session(resolved=("c1",), pages=5))
+    bar = window.mini_progress
+    assert bar.isHidden()
+    window.toggle_chrome()
+    assert not bar.isHidden()
+    assert (bar.value(), bar.maximum(), bar.height()) == (1, 5, 3)
+    window._turn_page_to(3)
+    assert bar.value() == 4
+    _find_action(window._build_context_menu(), "隐藏界面时显示进度条").trigger()
+    assert bar.isHidden()
+    window.toggle_chrome()
+    assert bar.isHidden()

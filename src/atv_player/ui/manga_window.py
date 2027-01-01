@@ -1456,6 +1456,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.view_stack.addWidget(self.continuous_view)
         # 顶部浮层:界面隐藏/全屏时翻页报一下「章节 · 页码」,也用于书首书末等提示。
         # 对鼠标透明,不挡下面的点击分区。
+        self._mini_progress_enabled = True
+        self.mini_progress = QProgressBar(self.view_stack)
+        self.mini_progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.mini_progress.setAccessibleName("本章阅读进度")
+        self.mini_progress.setTextVisible(False)
+        self.mini_progress.hide()
         self.position_toast = QLabel("", self.view_stack)
         self.position_toast.setObjectName("mangaPositionToast")
         self.position_toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -1790,6 +1796,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             f"{tokens.panel_alt_bg}; }} QProgressBar::chunk {{ border-radius: 3px; "
             f"background-color: {tokens.accent}; }}"
         )
+        self.mini_progress.setStyleSheet(self.chapter_progress_bar.styleSheet().replace("3px", "0px"))
         self.synopsis_heading.setStyleSheet(f"color: {tokens.text_secondary}; font-weight: 600; background: transparent;")
         self.synopsis_view.setStyleSheet(build_player_text_panel_qss(tokens, padding="8px 10px"))
         # 侧栏小图标透明底、悬浮才出底色。
@@ -2722,6 +2729,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.next_chapter_button.setEnabled(self.current_index + 1 < chapter_count)
         self.zoom_label.setText(f"{round(self.page_view.zoom * 100)}%")
         self.setWindowTitle(self._window_title())
+        self._update_mini_progress()
 
     def _window_title(self) -> str:
         session = self.session
@@ -2805,6 +2813,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         menu.addAction("复制图片", lambda: self._copy_page_image(page_index)).setEnabled(has_pages)
         menu.addAction("保存图片…", lambda: self._save_page_image(page_index)).setEnabled(has_pages)
         menu.addSeparator()
+        mini_action = menu.addAction("隐藏界面时显示进度条")
+        mini_action.setCheckable(True)
+        mini_action.setChecked(self._mini_progress_enabled)
+        mini_action.toggled.connect(self._set_mini_progress)
         hide_action = menu.addAction("隐藏界面 (H)")
         hide_action.setCheckable(True)
         hide_action.setChecked(not self._chrome_visible)
@@ -2919,12 +2931,26 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     # ── 界面显隐 ──────────────────────────────────────────────────────────
 
+    def _set_mini_progress(self, enabled: bool) -> None:
+        self._mini_progress_enabled = enabled
+        self._update_mini_progress()
+
+    def _update_mini_progress(self) -> None:
+        visible = self._mini_progress_enabled and not self._chrome_visible and self._page_count > 0
+        self.mini_progress.setVisible(visible)
+        if visible:
+            self.mini_progress.setGeometry(0, self.view_stack.height() - 3, self.view_stack.width(), 3)
+            self.mini_progress.setRange(0, self._page_count)
+            self.mini_progress.setValue(self._page_index + 1)
+            self.mini_progress.raise_()
+
     def toggle_chrome(self) -> None:
         self._set_chrome_visible(not self._chrome_visible)
 
     def _set_chrome_visible(self, visible: bool) -> None:
         self._chrome_visible = visible
         self.sidebar.setVisible(visible)
+        self._update_mini_progress()
         self.bottom_bar.setVisible(visible)
         self.set_title_bar_visible(visible)
         if visible:
@@ -2952,6 +2978,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return True
         if watched is getattr(self, "view_stack", None) and event.type() == QEvent.Type.Resize:
             self._position_toast()
+            self._update_mini_progress()
         return super().eventFilter(watched, event)
 
     # ── 顶部浮层 ──────────────────────────────────────────────────────────
