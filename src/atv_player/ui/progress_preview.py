@@ -12,7 +12,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, QPoint, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
@@ -23,6 +23,37 @@ from atv_player.ui.theme import current_resolved_theme, current_theme_manager
 # 单媒体常驻内存的雪碧图上限(按最近使用淘汰):红果一张 10×10×136×240
 # 解码后约 13 MB, 4 张封顶;换媒体即清。
 _SHEET_CACHE_LIMIT = 4
+
+
+def _remove_portrait_padding(frame: QPixmap, display_size: QSize) -> QPixmap:
+    """B站横格可能已给竖屏画面补边，也可能整格都是真实画面。"""
+    width, height = frame.width(), frame.height()
+    if width <= height or display_size.width() >= display_size.height():
+        return frame
+    content_width = max(1, round(height * display_size.width() / display_size.height()))
+    margin = (width - content_width) // 2
+    if margin < 4:
+        return frame
+
+    # 沿高度取各列平均亮度。只在两侧都有与预期宽度匹配的近黑色平坦区域时裁剪。
+    gray = frame.toImage().convertToFormat(QImage.Format.Format_Grayscale8)
+    row = gray.scaled(
+        width, 1, Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    levels = bytes(row.constBits()[:width])
+    edge_width = margin - 2
+    edges = levels[:edge_width] + levels[-edge_width:]
+    if max(edges) > 24 or max(edges) - min(edges) > 6:
+        return frame
+
+    # 视频编码的偶数对齐可能让左右补边相差两像素，例如 54 + 50 + 56。
+    for offset in range(edge_width, margin + 2):
+        if abs(levels[offset] - levels[0]) > 3:
+            return frame.copy(offset, 0, content_width, height)
+        if abs(levels[-1 - offset] - levels[-1]) > 3:
+            return frame.copy(width - offset - content_width, 0, content_width, height)
+    return frame.copy(margin - margin % 2, 0, content_width, height)
 
 
 class _SignalBridge(QObject):
@@ -47,7 +78,7 @@ class _ProgressPreviewPopup(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(4)
-        layout.addWidget(self.frame_label)
+        layout.addWidget(self.frame_label, alignment=Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(self.caption_label)
         self._apply_theme()
 
@@ -96,10 +127,12 @@ class ProgressPreviewManager:
         parent: QWidget,
         *,
         caption_formatter: Callable[[int], str] | None = None,
+        display_size_provider: Callable[[], tuple[int, int] | None] | None = None,
         fetch=load_remote_sprite_sheet,
     ) -> None:
         self._parent = parent
         self._caption_formatter = caption_formatter
+        self._display_size_provider = display_size_provider
         self._fetch = fetch
         self._thumbs: PreviewThumbs | None = None
         self._popup = _ProgressPreviewPopup(parent)
@@ -110,7 +143,7 @@ class ProgressPreviewManager:
         self._lock = threading.Lock()
         # 当前悬停帧 (url, x, y, w, h):取图完成时用它补帧。
         self._current_frame: tuple[str, int, int, int, int] | None = None
-        self._last_shown_key: tuple[str, int, int] | None = None
+        self._last_shown_key: tuple[str, int, int, QSize] | None = None
         self._bridge = _SignalBridge()
         self._bridge.sheet_ready.connect(self._on_sheet_ready)
 
@@ -139,9 +172,12 @@ class ProgressPreviewManager:
             return False
         self._current_frame = frame
         url, x, y, width, height = frame
-        scale = self.DISPLAY_LONG_SIDE / max(width, height)
+        # 只修正显示比例，裁剪仍按雪碧图中每格的原始坐标和尺寸。
+        size = self._display_size_provider() if self._display_size_provider else None
+        display_width, display_height = size or (width, height)
+        scale = self.DISPLAY_LONG_SIDE / max(display_width, display_height)
         self._popup.set_display_size(
-            max(1, round(width * scale)), max(1, round(height * scale))
+            max(1, round(display_width * scale)), max(1, round(display_height * scale))
         )
         if self._caption_formatter is not None:
             self._popup.set_caption(self._caption_formatter(seconds))
@@ -165,6 +201,7 @@ class ProgressPreviewManager:
     # ---- 内部 ----
 
     def _move_popup(self, global_pos: QPoint) -> None:
+        self._popup.adjustSize()
         popup_size = self._popup.size()
         x = global_pos.x() - popup_size.width() // 2
         y = global_pos.y() - popup_size.height() - 16
@@ -192,14 +229,16 @@ class ProgressPreviewManager:
         frame_width: int,
         frame_height: int,
     ) -> None:
-        shown_key = (url, x, y)
+        display_size = self._popup.frame_label.size()
+        shown_key = (url, x, y, display_size)
         if shown_key != self._last_shown_key:
             self._last_shown_key = shown_key
             # 裁剪用声明的原始帧像素, 再放大到显示尺寸(雪碧图不能整图缩放)。
             crop = sheet.copy(x, y, frame_width, frame_height)
+            crop = _remove_portrait_padding(crop, display_size)
             self._popup.set_frame(
                 crop.scaled(
-                    self._popup.frame_label.size(),
+                    display_size,
                     Qt.AspectRatioMode.IgnoreAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )

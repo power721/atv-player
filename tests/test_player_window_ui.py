@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QByteArray, QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal, QMargins
-from PySide6.QtGui import QAction, QColor, QContextMenuEvent, QCursor, QIcon, QImage, QKeyEvent, QKeySequence, QMouseEvent, QPixmap, QResizeEvent, QWindow
+from PySide6.QtGui import QAction, QColor, QContextMenuEvent, QCursor, QIcon, QImage, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QPixmap, QResizeEvent, QWindow
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDoubleSpinBox, QLabel, QMenu, QPushButton, QSpinBox, QStyle, QStyleOptionComboBox, QTableWidget, QToolButton, QWidget
 from PySide6.QtWidgets import QSplitter, QToolTip
 from atv_player.controllers.player_controller import PlayerController, PlayerSession
@@ -30,6 +30,7 @@ from atv_player.models import (
     PlaybackDetailField,
     PlaybackDetailValuePart,
     PlaybackLoadResult,
+    PreviewThumbs,
     VideoQualityOption,
     VodItem,
     VodRelatedEntry,
@@ -14070,6 +14071,77 @@ def test_player_window_clicking_progress_track_seeks_immediately(qtbot) -> None:
     window.progress.clicked_value.emit(48)
 
     assert window.video.seek_calls == [48]
+
+
+def test_bilibili_portrait_preview_uses_video_aspect_for_cached_frame(qtbot, monkeypatch) -> None:
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    session = make_bilibili_grouped_session()
+    url = "https://i0.hdslb.com/bfs/videoshot/demo.jpg"
+    session.playlist[0].preview_thumbs = PreviewThumbs(
+        urls=[url], cols=2, rows=1, frame_width=160, frame_height=90, times=[0, 5],
+    )
+    window.open_session(session)
+    window._refresh_chapter_markers()
+    preview = window._progress_preview
+    sheet = QImage(320, 90, QImage.Format.Format_RGB32)
+    sheet.fill(Qt.GlobalColor.red)
+    with QPainter(sheet) as painter:
+        painter.fillRect(160, 0, 160, 90, Qt.GlobalColor.green)
+    preview._on_sheet_ready(url, sheet)
+    label = preview._popup.frame_label
+    position = QPoint(400, 400)
+    monkeypatch.setattr(window.video_widget, "current_video_display_size", lambda: None)
+    assert preview.hover(7, position)
+    assert label.pixmap().size() == QSize(256, 144)
+
+    # mpv 稍后才拿到竖屏尺寸，再悬停到同一格时也要按视频比例重新显示。
+    monkeypatch.setattr(window.video_widget, "current_video_display_size", lambda: (1080, 1920))
+    assert preview.hover(7, position)
+    assert label.size() == QSize(144, 256)
+    assert label.pixmap().size() == QSize(144, 256)
+    frame = label.pixmap().toImage()
+    assert frame.pixelColor(0, 0) == QColor(Qt.GlobalColor.green)
+    assert frame.pixelColor(143, 255) == QColor(Qt.GlobalColor.green)
+    assert preview._popup.geometry().bottom() < position.y()
+    assert preview._popup.width() < preview._popup.height()
+
+    monkeypatch.setattr(window.video_widget, "current_video_display_size", lambda: (1920, 1080))
+    assert preview.hover(0, position)
+    assert label.pixmap().size() == QSize(256, 144)
+    assert label.pixmap().toImage().pixelColor(0, 0) == QColor(Qt.GlobalColor.red)
+
+
+@pytest.mark.parametrize("left", [54, 55, 56])
+def test_bilibili_portrait_preview_removes_side_padding_before_scaling(
+    qtbot, monkeypatch, left
+) -> None:
+    window = PlayerWindow(RecordingPlayerController())
+    qtbot.addWidget(window)
+    session = make_bilibili_grouped_session()
+    url = "https://i0.hdslb.com/bfs/videoshot/padded.jpg"
+    session.playlist[0].preview_thumbs = PreviewThumbs(
+        urls=[url], cols=2, rows=1, frame_width=160, frame_height=90, times=[0, 5],
+    )
+    window.open_session(session)
+    window._refresh_chapter_markers()
+    monkeypatch.setattr(window.video_widget, "current_video_display_size", lambda: (720, 1288))
+    # 第一格是没有补边的暗场，第二格是带深灰补边的 50×90 竖屏画面。
+    sheet = QImage(320, 90, QImage.Format.Format_RGB32)
+    sheet.fill(QColor(16, 16, 16))
+    with QPainter(sheet) as painter:
+        painter.fillRect(0, 0, 20, 90, QColor(4, 4, 4))
+        painter.fillRect(160 + left, 0, 50, 90, Qt.GlobalColor.green)
+    preview = window._progress_preview
+    preview._on_sheet_ready(url, sheet)
+    assert preview.hover(0, QPoint(400, 400))
+    frame = preview._popup.frame_label.pixmap().toImage()
+    assert frame.pixelColor(0, 128) == QColor(4, 4, 4)
+    assert preview.hover(7, QPoint(400, 400))
+    frame = preview._popup.frame_label.pixmap().toImage()
+    assert frame.size() == QSize(143, 256)
+    assert frame.pixelColor(0, 128) == QColor(Qt.GlobalColor.green)
+    assert frame.pixelColor(142, 128) == QColor(Qt.GlobalColor.green)
 
 
 def test_player_window_progress_slider_hover_formats_time(qtbot, monkeypatch) -> None:

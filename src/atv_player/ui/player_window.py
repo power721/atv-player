@@ -1733,7 +1733,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.progress = ClickableSlider(Qt.Orientation.Horizontal)
         self.progress.set_hover_tooltip_formatter(self._format_progress_tooltip)
         self._progress_preview = ProgressPreviewManager(
-            self, caption_formatter=self._format_progress_tooltip
+            self,
+            caption_formatter=self._format_progress_tooltip,
+            display_size_provider=self._progress_preview_display_size,
         )
         self.progress.set_hover_preview_handler(self._progress_preview)
         self.progress.setFixedHeight(24)
@@ -15843,6 +15845,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if hours:
             return f"{hours:02d}:{minutes:02d}:{remaining_seconds:02d}"
         return f"{minutes:02d}:{remaining_seconds:02d}"
+
+    def _progress_preview_display_size(self) -> tuple[int, int] | None:
+        # B站 videoshot 会把竖屏画面压进横屏网格，按当前视频的显示比例还原。
+        if self._is_bilibili_metadata_session():
+            size = self.video_widget.current_video_display_size()
+            if size and 0 < size[0] < size[1]:
+                return size
+        return None
 
     def _format_progress_tooltip(self, seconds: int) -> str:
         text = self._format_time(seconds)
