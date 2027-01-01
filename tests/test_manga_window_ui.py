@@ -2845,8 +2845,8 @@ def test_auto_scroll_speed_choice_is_persisted(qtbot) -> None:
         "慢(约 12.5 秒一屏)",
         "中(约 6.7 秒一屏)",
         "快(约 4 秒一屏)",
-        "很快(约 2.5 秒一屏)",
-        "极快(约 1.7 秒一屏)",
+        "很快(约 2.9 秒一屏)",
+        "极快(约 2.2 秒一屏)",
     ]
     assert [action.text() for action in speed_menu.actions() if action.isChecked()] == ["中(约 6.7 秒一屏)"]
     viewport_height = window.page_view.viewport_height()
@@ -2881,7 +2881,7 @@ def test_auto_scroll_speed_keys_adjust_speed_without_stopping(qtbot) -> None:
     QTest.keyClick(window, Qt.Key.Key_BracketRight)  # 滚动中调速不算"读者的操作",不停
     assert (window._auto_scroll_timer.isActive(), window._auto_scroll_speed()) == (
         True,
-        round(viewport_height * 40 / 100),
+        round(viewport_height * 35 / 100),
     )
     QTest.keyClick(window, Qt.Key.Key_BracketLeft)
     QTest.keyClick(window, Qt.Key.Key_BracketLeft)
@@ -2897,6 +2897,7 @@ def test_auto_scroll_speed_keys_adjust_speed_without_stopping(qtbot) -> None:
     for _ in range(10):  # 到头就停在最高一档
         QTest.keyClick(window, Qt.Key.Key_BracketRight)
     assert (config.manga_auto_scroll_speed, window._auto_scroll_timer.isActive()) == ("turbo", True)
+    assert window._auto_scroll_speed() == round(viewport_height * 45 / 100)
 
 
 def test_reader_context_menu_copies_the_right_clicked_page(qtbot) -> None:
