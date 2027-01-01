@@ -10,7 +10,7 @@ import logging
 import math
 import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
@@ -36,9 +36,7 @@ from PySide6.QtGui import (
     QImage,
     QKeySequence,
     QMouseEvent,
-    QPainter,
     QPixmap,
-    QRegion,
     QShortcut,
     QWheelEvent,
 )
@@ -57,11 +55,8 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSlider,
     QSplitter,
     QStackedWidget,
-    QStyle,
-    QStyleOptionSlider,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -89,6 +84,7 @@ from atv_player.ui.manga_page_loader import (
     page_cache_key,
 )
 from atv_player.ui.poster_loader import _decode_image_from_bytes
+from atv_player.ui.progress_slider import ProgressSlider
 from atv_player.ui.theme import (
     build_combobox_popup_qss,
     build_combobox_qss,
@@ -96,7 +92,6 @@ from atv_player.ui.theme import (
     build_player_list_qss,
     build_player_panel_qss,
     build_player_text_panel_qss,
-    build_slider_qss,
     configure_flat_combobox,
     current_resolved_theme,
     current_theme_manager,
@@ -1680,15 +1675,23 @@ class _ChapterPrefetch:
         self.error = ""
 
 
-class MangaPageSlider(QSlider):
-    """在原有滑轨内标出本章各页的加载状态。"""
+class MangaPageSlider(ProgressSlider):
+    """底栏按页下标定位,沉浸模式的只读细条按已读页数计进度。"""
 
-    def __init__(self, loader) -> None:
-        super().__init__(Qt.Orientation.Horizontal)
+    def __init__(
+        self, loader: MangaPageLoader, parent: QWidget | None = None, *, mini: bool = False
+    ) -> None:
+        super().__init__(
+            Qt.Orientation.Horizontal,
+            parent,
+            handle_diameter=0 if mini else self.HANDLE_DIAMETER,
+        )
+        self._mini = mini
         self._loader = loader
         self.pages: list[str] = []
         self.failures: set[str] = set()
-        self.setToolTip("拖动定位到本章页面 · 蓝色加载中 · 红色加载失败")
+        if not mini:
+            self.setToolTip("拖动定位到本章页面 · 浅灰色已缓存 · 蓝色加载中 · 红色加载失败")
 
     def page_status(self, url: str) -> str:
         if self._loader.cached_image(url) is not None:
@@ -1697,27 +1700,33 @@ class MangaPageSlider(QSlider):
             return "loading"
         return "failed" if url in self.failures else ""
 
-    def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
+    def _track_spans(self) -> Iterator[tuple[float, float, str]]:
         if not self.pages:
             return
-        option = QStyleOptionSlider()
-        self.initStyleOption(option)
-        control = QStyle.ComplexControl.CC_Slider
-        groove = self.style().subControlRect(control, option, QStyle.SubControl.SC_SliderGroove, self)
-        handle = self.style().subControlRect(control, option, QStyle.SubControl.SC_SliderHandle, self)
-        painter = QPainter(self)
-        # 在滑轨内侧画两像素的状态线,不增加控件高度,也不覆盖把手。
-        painter.setClipRegion(QRegion(groove).subtracted(QRegion(handle)))
-        colors = {"loading": QColor("#56a6ff"), "failed": QColor("#ff6767")}
-        step = groove.width() / len(self.pages)
-        for i, url in enumerate(self.pages):
-            color = colors.get(self.page_status(url))
-            if color is not None:
-                left = round(i * step)
-                width = max(1, round((i + 1) * step) - left - int(step > 4))
-                painter.fillRect(groove.left() + left, groove.bottom() - 1, width, 2, color)
-        painter.end()
+        current = self.value()
+        if self._mini:
+            for index in range(current, len(self.pages)):
+                if self._loader.cached_image(self.pages[index]) is not None:
+                    yield index, index + 1, "cached"
+            return
+
+        # 把手左侧包含当前页。首页没有左侧空间,加载或失败时在右侧留出首段。
+        split = current + 1
+        if current == 0 and self.page_status(self.pages[0]) in ("loading", "failed"):
+            split = 0
+        for start, stop, left, right in (
+            (0, split, 0, current),
+            (split, len(self.pages), current, self.maximum()),
+        ):
+            if start >= stop:
+                continue
+            step = (right - left) / (stop - start)
+            for index in range(start, stop):
+                status = self.page_status(self.pages[index])
+                if not status or (status == "cached" and index <= current):
+                    continue
+                position = left + (index - start) * step
+                yield position, position + step, status
 
 
 class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
@@ -1851,10 +1860,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 顶部浮层:界面隐藏/全屏时翻页报一下「章节 · 页码」,也用于书首书末等提示。
         # 对鼠标透明,不挡下面的点击分区。
         self._mini_progress_enabled = True
-        self.mini_progress = QProgressBar(self.view_stack)
-        self.mini_progress.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.mini_progress = MangaPageSlider(self._page_loader, self.view_stack, mini=True)
         self.mini_progress.setAccessibleName("本章阅读进度")
-        self.mini_progress.setTextVisible(False)
         self.mini_progress.hide()
         self.turn_countdown = QLabel(self.view_stack)
         self.turn_countdown.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -2208,7 +2215,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             f"{tokens.panel_alt_bg}; }} QProgressBar::chunk {{ border-radius: 3px; "
             f"background-color: {tokens.accent}; }}"
         )
-        self.mini_progress.setStyleSheet(self.chapter_progress_bar.styleSheet().replace("3px", "0px"))
+        self.page_slider.apply_theme(player_tokens)
+        self.mini_progress.apply_theme(player_tokens)
         self.synopsis_heading.setStyleSheet(f"color: {tokens.text_secondary}; font-weight: 600; background: transparent;")
         self.synopsis_view.setStyleSheet(build_player_text_panel_qss(tokens, padding="8px 10px"))
         # 侧栏小图标透明底、悬浮才出底色。
@@ -2251,11 +2259,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 底栏贴着深色阅读区,沿用播放器控制栏的沉浸配色。
         control_qss = build_player_control_button_qss(player_tokens)
         self.bottom_bar.setStyleSheet(
-            f"QWidget#mangaBottomBar {{ background: {player_tokens.player_controls_bg}; }}\n"
+            f"QWidget#mangaBottomBar {{ background: {player_tokens.player_overlay_bg}; }}\n"
             f"QLabel {{ color: {player_tokens.player_text_on_dark}; background: transparent; }}\n"
             f"QComboBox {{ color: {player_tokens.player_text_on_dark}; background: transparent; }}\n"
-            f"{control_qss}\n"
-            f"{build_slider_qss(player_tokens)}"
+            f"{control_qss}"
         )
         # 顶部浮层沿用播放窗口跳过横幅的配色,但底色半透明(阅读区是普通控件,不像 mpv 原生窗口
         # 那样画不了半透明子控件):浮层压在漫画内容上,能少遮一点是一点,文字仍不透明。
@@ -3002,6 +3009,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if image is not None and self._current_page_url() == url:
             self._schedule_progress()
         self.page_slider.update()
+        self.mini_progress.update()
         self._refresh_prefetch_window()
         if self._continuous():
             self.continuous_view.page_loaded(url, image)
@@ -3658,7 +3666,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         visible = self._mini_progress_enabled and not self._chrome_visible and self._page_count > 0
         self.mini_progress.setVisible(visible)
         if visible:
-            self.mini_progress.setGeometry(0, self.view_stack.height() - 3, self.view_stack.width(), 3)
+            self.mini_progress.pages = self._pages
+            self.mini_progress.update()
+            height = self.mini_progress.height()
+            self.mini_progress.setGeometry(0, self.view_stack.height() - height, self.view_stack.width(), height)
             self.mini_progress.setRange(0, self._page_count)
             self.mini_progress.setValue(self._page_index + 1)
             self.mini_progress.raise_()

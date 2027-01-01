@@ -1268,8 +1268,6 @@ def build_slider_qss(
     add_page_color: str | None = None,
 ) -> str:
     handle_margin = max(0, (handle_diameter - groove_height) // 2)
-    hover_diameter = handle_diameter + 4
-    hover_margin = max(0, (hover_diameter - groove_height) // 2)
     fill = add_page_color or tokens.accent
     return f"""
     QSlider {{
@@ -1303,10 +1301,6 @@ def build_slider_qss(
         background: {tokens.player_text_on_dark};
     }}
     QSlider::handle:horizontal:hover {{
-        width: {hover_diameter}px;
-        height: {hover_diameter}px;
-        margin: -{hover_margin}px 0;
-        border-radius: {max(1, hover_diameter // 2)}px;
         border: none;
         background: {tokens.accent};
     }}

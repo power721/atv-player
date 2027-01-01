@@ -8,9 +8,9 @@ from time import monotonic, sleep
 from types import SimpleNamespace
 
 from PySide6.QtCore import QBuffer, QEvent, QObject, QPoint, QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QContextMenuEvent, QImage, QKeyEvent, QKeySequence, QMouseEvent, QShortcut, QWheelEvent
+from PySide6.QtGui import QColor, QContextMenuEvent, QImage, QKeyEvent, QKeySequence, QMouseEvent, QPainter, QShortcut, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QMenu, QSlider, QStyle, QStyleOptionSlider
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QStyle, QStyleOptionSlider
 
 import atv_player.ui.manga_page_loader as page_loader_module
 import atv_player.ui.manga_window as manga_window_module
@@ -24,6 +24,7 @@ from atv_player.models import (
 )
 from atv_player.ui.manga_page_loader import MangaPageLoader, prune_manga_page_cache
 from atv_player.ui.manga_window import _TILE_HEIGHT, MangaContinuousView, MangaPageView, MangaWindow
+from atv_player.ui.theme import current_resolved_theme, current_theme_manager
 
 
 def make_image(width: int, height: int) -> QImage:
@@ -3194,7 +3195,9 @@ def test_mini_progress_follows_hidden_reader_and_can_be_disabled(qtbot) -> None:
     assert bar.isHidden()
     window.toggle_chrome()
     assert not bar.isHidden()
-    assert (bar.value(), bar.maximum(), bar.height()) == (1, 5, 3)
+    assert (bar.value(), bar.maximum(), bar.height()) == (1, 5, 4)
+    assert bar.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert bar.focusPolicy() == Qt.FocusPolicy.NoFocus
     window._turn_page_to(3)
     assert bar.value() == 4
     _find_action(window._build_context_menu(), "隐藏界面时显示进度条").trigger()
@@ -3217,21 +3220,49 @@ def test_slider_applies_the_landing_page_after_pausing_during_drag(qtbot) -> Non
     assert loader.requests.count(url) == 1
 
 
-def test_slider_matches_original_height_and_keeps_status_inside_groove(qtbot) -> None:
+def test_slider_matches_video_track_and_handle_in_each_state(qtbot) -> None:
+    from atv_player.ui.player_window import ClickableSlider
+
+    loader = FakePageLoader()
+    manga = manga_window_module.MangaPageSlider(loader)
+    video = ClickableSlider(Qt.Orientation.Horizontal)
+    tokens = current_theme_manager().player_tokens_for(current_resolved_theme())
+    for slider in (manga, video):
+        qtbot.addWidget(slider)
+        slider.apply_theme(tokens)
+        slider.setFixedWidth(300)
+        slider.setRange(0, 4)
+        slider.setValue(1)
+    manga.pages = pages_of("c1", 5)
+    for url in manga.pages[:4]:
+        loader.finish(url, make_image(30, 40))
+    video.set_buffer_value(3)
+
+    assert manga.height() == video.height() == 24
+    assert manga.cursor().shape() == video.cursor().shape() == Qt.CursorShape.PointingHandCursor
+    for hovered, pressed, color in (
+        (False, False, tokens.player_text_on_dark),
+        (True, False, tokens.accent),
+        (True, True, tokens.accent_hover),
+    ):
+        for slider in (manga, video):
+            slider.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, hovered)
+            slider.setSliderDown(pressed)
+        pixels = manga.grab().toImage()
+        assert pixels == video.grab().toImage()
+        x = round((6 + (manga.width() - 12) / 4) * pixels.devicePixelRatio())
+        assert pixels.pixelColor(x, pixels.height() // 2) == QColor(color)
+
+
+def test_slider_keeps_status_inside_video_sized_groove(qtbot) -> None:
     window, _, _ = open_window(qtbot, make_session(resolved=("c1",), pages=4))
     slider = window.page_slider
-    original = QSlider(Qt.Orientation.Horizontal, window.bottom_bar)
-    window.bottom_bar.layout().addWidget(original)
-    original.show()
-    window.bottom_bar.layout().activate()
-    assert slider.height() == original.height()
-    assert slider.minimumHeight() == original.minimumHeight()
-
     option = QStyleOptionSlider()
     slider.initStyleOption(option)
     groove = slider.style().subControlRect(
         QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, slider
     )
+    assert groove.height() == 4
     pixels = slider.grab().toImage()
     ratio = pixels.devicePixelRatio()
     x = int((groove.left() + groove.width() * 0.625) * ratio)
@@ -3241,14 +3272,68 @@ def test_slider_matches_original_height_and_keeps_status_inside_groove(qtbot) ->
     assert max(blue) < round((groove.bottom() + 1) * ratio)
 
 
-def test_slider_cached_pages_look_like_the_original_track(qtbot) -> None:
-    window, loader, _ = open_window(qtbot, make_session(chapters=(("c1", "第1话"),), resolved=("c1",)))
+def _track_color(bar, fraction: float) -> QColor:
+    image = bar.grab().toImage()
+    return image.pixelColor(int(image.width() * fraction), (image.height() - 1) // 2)
+
+
+def test_slider_shows_cached_pages_ahead_without_filling_gaps(qtbot) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1", "c2"), pages=5))
     slider = window.page_slider
-    for url in pages_of("c1"):
-        loader.deliver(url, make_image(30, 40))
-    cached = slider.grab().toImage()
-    slider.pages = []
-    assert cached == slider.grab().toImage()
+    tokens = current_theme_manager().player_tokens_for(current_resolved_theme())
+    cached = QColor(tokens.player_buffer)
+    track = QColor(tokens.player_button_border)
+    first, second, third, fourth, _ = pages_of("c1", 5)
+    loader.deliver(first, make_image(30, 40))
+    assert _track_color(slider, 0.125) == track
+    loader.deliver(fourth, make_image(30, 40))
+    loader.deliver(third, None)
+    loader.deliver(second, make_image(30, 40))
+    assert [_track_color(slider, x) for x in (0.125, 0.375, 0.625, 0.875)] == [
+        cached,
+        track,
+        cached,
+        track,
+    ]
+    window._turn_page_to(1)
+    assert _track_color(slider, 0.125) == QColor(tokens.accent)
+    assert _track_color(slider, 0.625) == cached
+    window._load_chapter(1)
+    assert _track_color(slider, 0.625) == track
+
+
+def test_slider_keeps_first_page_failure_visible_beside_cached_pages(qtbot) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",)))
+    first, second = pages_of("c1")
+    loader.deliver(first, None)
+    loader.deliver(second, make_image(30, 40))
+    image = window.page_slider.grab().toImage()
+    assert any(
+        image.pixelColor(image.width() // 4, y) == QColor("#ff6767")
+        for y in range(image.height())
+    )
+    tokens = current_theme_manager().player_tokens_for(current_resolved_theme())
+    assert _track_color(window.page_slider, 0.75) == QColor(tokens.player_buffer)
+
+
+def test_mini_progress_shows_cached_pages_in_continuous_layout(qtbot) -> None:
+    loader = FakePageLoader()
+    session = make_session(resolved=("c1",), pages=4)
+    window, _ = open_continuous_window(qtbot, loader, session)
+    window.toggle_chrome()
+    bar = window.mini_progress
+    tokens = current_theme_manager().player_tokens_for(current_resolved_theme())
+    cached = QColor(tokens.player_buffer)
+    first, second, _, last = pages_of("c1", 4)
+    loader.deliver(first, make_image(500, 2000))
+    loader.deliver(second, make_image(500, 2000))
+    loader.deliver(last, make_image(500, 2000))
+    assert _track_color(bar, 0.125) == QColor(tokens.accent)
+    assert _track_color(bar, 0.375) == cached
+    assert _track_color(bar, 0.625) == QColor(tokens.player_button_border)
+    assert _track_color(bar, 0.875) == cached
+    loader.images.pop(second)
+    assert _track_color(bar, 0.375) != cached
 
 
 def test_slider_load_status_tracks_requests_failure_and_retry(qtbot) -> None:
@@ -3506,7 +3591,7 @@ def test_crop_white_borders_is_optional_persisted_and_preserves_original_for_exp
     session = make_session(resolved=("c1",))
     window, loader, _ = open_window(qtbot, session)
     image = make_image(200, 400)
-    painter = manga_window_module.QPainter(image)
+    painter = QPainter(image)
     painter.fillRect(20, 20, 160, 360, QColor("black"))
     painter.end()
     loader.deliver(pages_of("c1")[0], image)

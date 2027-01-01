@@ -39,7 +39,6 @@ from PySide6.QtGui import (
     QKeySequence,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPixmap,
     QShortcut,
     QWindow,
@@ -63,7 +62,6 @@ from PySide6.QtWidgets import (
     QTreeWidget,
     QTreeWidgetItem,
     QSizePolicy,
-    QSlider,
     QSpinBox,
     QSplitter,
     QStackedLayout,
@@ -180,6 +178,7 @@ from atv_player.ui.external_links import external_link_html
 from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
 from atv_player.ui.icon_cache import load_icon, tint_icon
 from atv_player.ui.progress_preview import ProgressPreviewManager
+from atv_player.ui.progress_slider import ProgressSlider
 from atv_player.ui.poster_loader import (
     load_local_poster_image,
     load_remote_poster_image,
@@ -207,7 +206,6 @@ from atv_player.ui.theme import (
     build_player_spinbox_qss,
     build_player_tabbar_qss,
     build_player_text_panel_qss,
-    build_slider_qss,
     configure_form_flat_combobox,
     configure_flat_combobox,
     current_resolved_theme,
@@ -384,81 +382,29 @@ def _build_metadata_hydration_query_log(query: MetadataQuery) -> str:
     )
 
 
-class ClickableSlider(QSlider):
+class ClickableSlider(ProgressSlider):
     """A QSlider that allows clicking on the groove to set position directly."""
 
     clicked_value = Signal(int)
 
     _CHAPTER_GAP_PX = 2.0
 
-    def __init__(self, orientation: Qt.Orientation, parent: QWidget | None = None) -> None:
-        super().__init__(orientation, parent)
+    def __init__(
+        self,
+        orientation: Qt.Orientation,
+        parent: QWidget | None = None,
+        *,
+        handle_diameter: int = ProgressSlider.HANDLE_DIAMETER,
+    ) -> None:
+        super().__init__(orientation, parent, handle_diameter=handle_diameter)
         self._hover_tooltip_formatter: Callable[[int], str] | None = None
         self._hover_preview_handler: ProgressPreviewManager | None = None
         self._buffer_value: int = 0
         self._chapter_positions: list[float] = []
 
-    def paintEvent(self, event) -> None:
-        if self.orientation() != Qt.Orientation.Horizontal:
-            super().paintEvent(event)
-            return
-
-        tokens = current_theme_manager().player_tokens_for(current_resolved_theme())
-        track_height = max(1, int(self.property("track_height") or 4))
-        handle_diameter = max(1, int(self.property("handle_diameter") or 12))
-        available_width = max(1, self.width() - handle_diameter)
-        value_range = max(1, self.maximum() - self.minimum())
-        progress = (self.value() - self.minimum()) / value_range
-        handle_center_x = handle_diameter / 2 + progress * available_width
-        track_top = (self.height() - track_height) / 2
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor(tokens.player_overlay_bg))
-        painter.setPen(Qt.PenStyle.NoPen)
-
-        segments = self._chapter_segments(handle_diameter, available_width)
-        if segments:
-            clip_path = QPainterPath()
-            for segment_start, segment_width in segments:
-                clip_path.addRoundedRect(
-                    segment_start,
-                    track_top,
-                    segment_width,
-                    track_height,
-                    track_height / 2,
-                    track_height / 2,
-                )
-            painter.setClipPath(clip_path)
-
-        track_color = tokens.player_button_border if self.isEnabled() else tokens.border_subtle
-        painter.setBrush(QColor(track_color))
-        painter.drawRoundedRect(0, track_top, self.width(), track_height, track_height / 2, track_height / 2)
-
-        if self.isEnabled() and self._buffer_value > self.value():
-            buffer_progress = (self._buffer_value - self.minimum()) / value_range
-            buffer_end_x = handle_diameter / 2 + buffer_progress * available_width
-            painter.setBrush(QColor(tokens.player_buffer))
-            painter.drawRoundedRect(0, track_top, buffer_end_x, track_height, track_height / 2, track_height / 2)
-
-        if self.isEnabled() and handle_center_x > handle_diameter / 2:
-            painter.setBrush(QColor(tokens.accent))
-            painter.drawRoundedRect(0, track_top, handle_center_x, track_height, track_height / 2, track_height / 2)
-
-        if segments:
-            painter.setClipping(False)
-
-        handle_color = tokens.player_text_on_dark
-        if not self.isEnabled():
-            handle_color = tokens.text_secondary
-        elif self.isSliderDown():
-            handle_color = tokens.accent_hover
-        elif self.underMouse():
-            handle_color = tokens.accent
-        painter.setBrush(QColor(handle_color))
-        handle_top = (self.height() - handle_diameter) / 2
-        painter.drawEllipse(handle_center_x - handle_diameter / 2, handle_top, handle_diameter, handle_diameter)
-        painter.end()
+    def _track_spans(self) -> Iterable[tuple[float, float, str]]:
+        if self._buffer_value > self.value():
+            yield self.value(), self._buffer_value, "cached"
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -566,7 +512,7 @@ class ClickableSlider(QSlider):
 
     def _pixel_pos_to_value(self, pos: int) -> int:
         groove_rect = self.rect()
-        handle_width = max(1, int(self.property("handle_diameter") or 12))
+        handle_width = self.handle_diameter
         available_width = groove_rect.width() - handle_width
 
         if available_width <= 0:
@@ -1738,12 +1684,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             display_size_provider=self._progress_preview_display_size,
         )
         self.progress.set_hover_preview_handler(self._progress_preview)
-        self.progress.setFixedHeight(24)
-        self.progress.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.volume_slider = ClickableSlider(Qt.Orientation.Horizontal)
+        self.volume_slider = ClickableSlider(Qt.Orientation.Horizontal, handle_diameter=10)
         self.volume_slider.set_hover_tooltip_formatter(lambda value: f"{value}%")
         self.volume_slider.setRange(0, 100)
-        self.volume_slider.setCursor(Qt.CursorShape.PointingHandCursor)
         initial_volume = 100
         if self.config is not None:
             initial_volume = max(
@@ -2168,7 +2111,6 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             mini_bar_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mini_progress = ClickableSlider(Qt.Orientation.Horizontal)
         self.mini_progress.setFixedHeight(14)
-        self.mini_progress.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mini_time_label = QLabel("00:00 / 00:00")
         self.mini_channel_label = QLabel("")
         self.mini_restore_button = QPushButton("")
@@ -2642,12 +2584,9 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             + "\nQPushButton { padding-left: 16px; padding-right: 16px; }"
         )
         self.danmaku_input_send_button.setFixedHeight(30)
-        self.progress.setProperty("track_height", 4)
-        self.progress.setProperty("handle_diameter", 12)
-        self.volume_slider.setProperty("track_height", 4)
-        self.volume_slider.setProperty("handle_diameter", 10)
-        self.progress.setStyleSheet(build_slider_qss(player_tokens, groove_height=4, handle_diameter=12))
-        self.volume_slider.setStyleSheet(build_slider_qss(player_tokens, groove_height=4, handle_diameter=10))
+        self.progress.apply_theme(player_tokens)
+        self.mini_progress.apply_theme(player_tokens)
+        self.volume_slider.apply_theme(player_tokens)
         self._sync_playlist_item_styles()
         # 树里当前项的高亮色是按主题取的, 换主题要重刷
         self._sync_bilibili_tree_item_styles()

@@ -206,6 +206,9 @@ def test_hover_caption_uses_formatter(qtbot) -> None:
     manager.attach(_make_thumbs())
     assert manager.hover(30, QPointF(100, 100).toPoint()) is True
     assert manager._popup.caption_label.text() == "30s"
+    # 等取图结果回到 GUI 线程后再销毁浮窗。
+    qtbot.waitUntil(lambda: bool(manager._sheets))
+    assert manager._popup.caption_label.text() == "30s"
 
 
 def test_leave_hides_popup(qtbot) -> None:
@@ -214,6 +217,8 @@ def test_leave_hides_popup(qtbot) -> None:
     assert manager.hover(30, QPointF(100, 100).toPoint()) is True
     assert manager._popup.isVisible()
     manager.leave()
+    assert not manager._popup.isVisible()
+    qtbot.waitUntil(lambda: bool(manager._sheets))
     assert not manager._popup.isVisible()
 
 
@@ -229,6 +234,7 @@ def test_failed_sheet_is_not_refetched(qtbot) -> None:
     # 换媒体清失败记录
     manager.attach(_make_thumbs(interval=2.0, urls=_SINGLE_SHEET, frame_count=50))
     assert manager.hover(30, QPointF(100, 100).toPoint()) is True
+    qtbot.waitUntil(lambda: "https://cdn/sheet0.jpg" in manager._failed)
     assert len(fetch.calls) == 2
 
 
@@ -248,10 +254,9 @@ def test_sheet_ready_after_media_switch_is_dropped(qtbot) -> None:
     # 取图线程完成前换了媒体: 旧图不能混进新媒体的缓存
     manager = _make_manager(qtbot, FetchSpy())
     manager.attach(_make_thumbs(interval=2.0, urls=_SINGLE_SHEET, frame_count=50))
-    manager.hover(30, QPointF(100, 100).toPoint())
-    manager.attach(_make_thumbs(interval=2.0, urls=_OTHER_SHEET, frame_count=50))
-    # 直接模拟迟到的旧图回调(GUI 线程)
-    manager._on_sheet_ready("https://cdn/sheet0.jpg", _solid_image())
+    with qtbot.waitSignal(manager._bridge.sheet_ready):
+        manager.hover(30, QPointF(100, 100).toPoint())
+        manager.attach(_make_thumbs(interval=2.0, urls=_OTHER_SHEET, frame_count=50))
     assert "https://cdn/sheet0.jpg" not in manager._sheets
 
 
