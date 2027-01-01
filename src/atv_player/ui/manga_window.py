@@ -349,6 +349,11 @@ class _ReaderSurface(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._zoom = 1.0
+        self._magnified = False
+        self._tap_timer = QTimer(self)
+        self._tap_timer.setSingleShot(True)
+        self._tap_timer.timeout.connect(lambda: self._handle_tap(self._tap_point))
+        self._tap_point = QPoint()
         self._failed = False
         self._palette = _DARK_PALETTE
         # 沉浸阅读时的指针自动隐藏:鼠标停住满 _CURSOR_HIDE_DELAY_MS 就把指针藏起来,一动即恢复。
@@ -416,10 +421,38 @@ class _ReaderSurface(QWidget):
     def zoom(self) -> float:
         return self._zoom
 
+    def _display_zoom(self) -> float:
+        return self._zoom * (2 if self._magnified else 1)
+
+    def _page_rect(self, index: int) -> QRect:
+        raise NotImplementedError
+
+    def _toggle_magnification(self, point: QPoint) -> None:
+        # 按页内比例锚定鼠标下的原图位置,避免长图放大后跳回页首。
+        horizontal = self._scroll.horizontalScrollBar()
+        vertical = self._scroll.verticalScrollBar()
+        y = point.y() + vertical.value()
+        index = self.page_at(y) if isinstance(self, MangaContinuousView) else 0
+        rect = self._page_rect(index)
+        if rect.isEmpty():
+            return
+        fx = (point.x() + horizontal.value() - rect.left()) / rect.width()
+        fy = (y - rect.top()) / rect.height()
+        self._magnified = not self._magnified
+        self.relayout()
+        target = self._page_rect(index)
+        if target.isEmpty():
+            return
+        x = target.left() + round(target.width() * fx) - point.x()
+        y = target.top() + round(target.height() * fy) - point.y()
+        horizontal.setValue(x)
+        vertical.setValue(y)
+
     def set_zoom(self, zoom: float) -> None:
         value = min(max(float(zoom), _ZOOM_MIN), _ZOOM_MAX)
-        if math.isclose(value, self._zoom):
+        if math.isclose(value, self._zoom) and not self._magnified:
             return
+        self._magnified = False
         self._zoom = value
         self.relayout()
 
@@ -524,6 +557,12 @@ class _ReaderSurface(QWidget):
             elif isinstance(event, QWheelEvent) and self._handle_edge_wheel(event):
                 return True
             elif isinstance(event, QMouseEvent):
+                if event_type == QEvent.Type.MouseButtonDblClick and event.button() == Qt.MouseButton.LeftButton:
+                    self._tap_timer.stop()
+                    self._press_pos = None
+                    if self._has_content() and not self._failed:
+                        self._toggle_magnification(event.position().toPoint())
+                    return True
                 if event_type == QEvent.Type.MouseButtonPress:
                     self._wake_cursor()
                     if event.button() == Qt.MouseButton.LeftButton:
@@ -546,7 +585,13 @@ class _ReaderSurface(QWidget):
                     released = event.position().toPoint()
                     # 拖动过就不算点击;容差以内的抖动仍按点击分区处理。
                     if not dragging and (released - pressed).manhattanLength() <= _TAP_DRAG_TOLERANCE:
-                        self._handle_tap(released)
+                        if self._failed:
+                            self._handle_tap(released)
+                        elif self._has_content():
+                            if self._tap_timer.isActive():
+                                self._handle_tap(self._tap_point)
+                            self._tap_point = released
+                            self._tap_timer.start(QApplication.doubleClickInterval())
         return super().eventFilter(watched, event)
 
     def _handle_drag(self, event: QMouseEvent) -> None:
@@ -690,10 +735,18 @@ class MangaPageView(_ReaderSurface):
     def restore_fraction(self, fraction: float) -> None:
         self._scroll.verticalScrollBar().setValue(round(self._content.minimumHeight() * fraction))
 
+    def _page_rect(self, index: int) -> QRect:
+        size = self._content.minimumSize()
+        left = max(0, (self._viewport.width() - size.width()) // 2)
+        top = max(0, (self._viewport.height() - size.height()) // 2)
+        return QRect(QPoint(left, top), size)
+
     def is_strip(self) -> bool:
         return self._is_strip(self._image)
 
     def set_image(self, image: QImage, *, bottom: bool = False) -> None:
+        self._tap_timer.stop()
+        self._magnified = False
         self._image = image
         self._image_key += 1
         self._failed = False
@@ -712,6 +765,8 @@ class MangaPageView(_ReaderSurface):
             QTimer.singleShot(0, lambda: self._scroll_to(image_key, bottom=False))
 
     def clear(self) -> None:
+        self._tap_timer.stop()
+        self._magnified = False
         self._image = None
         self._tiles_key = None
         self._edge_state = None
@@ -753,7 +808,7 @@ class MangaPageView(_ReaderSurface):
             scale = available_width / source_width
         else:
             scale = min(available_width / source_width, available_height / source_height) * _FIT_WINDOW_MARGIN
-        scale = min(max(scale, 0.01), 8.0) * self._zoom
+        scale = min(max(scale, 0.01), 8.0) * self._display_zoom()
         target_width = _capped_width(source_width, source_height, max(1, round(source_width * scale)))
         if self._tiles_key != (self._image_key, target_width):
             self._tiles_key = (self._image_key, target_width)
@@ -1017,6 +1072,8 @@ class MangaContinuousView(_ReaderSurface):
         return True
 
     def clear(self) -> None:
+        self._tap_timer.stop()
+        self._magnified = False
         self._next_start = None
         self._next_headers = {}
         self._render_timer.stop()
@@ -1171,7 +1228,7 @@ class MangaContinuousView(_ReaderSurface):
             return  # 窗口还没显示出来,等首次 Resize 再排
         scrollbar = self._scroll.verticalScrollBar()
         # 连读列宽跟随视口与缩放倍率,具体图片宽度由 _page_width 按所选缩放模式决定。
-        width = max(1, round(viewport.width() * self._zoom))
+        width = max(1, round(viewport.width() * self._display_zoom()))
         ratio = width / self._width if self._width else None
         anchor_index = self._page_at(scrollbar.value()) if self._heights else 0
         old_page_top = self._top(anchor_index) if self._heights else 0
@@ -1208,6 +1265,15 @@ class MangaContinuousView(_ReaderSurface):
         QTimer.singleShot(0, self._flush_scroll_adjustment)
         self._render_pass()
 
+    def _page_rect(self, index: int) -> QRect:
+        size = self._sizes[index]
+        if size is None:
+            return QRect()
+        width = _capped_width(*size, self._page_width(index))
+        left = (max(self._width, self._viewport.width()) - width) // 2
+        divider = _CHAPTER_SEPARATOR_HEIGHT if index == self._next_start else 0
+        return QRect(left, self._top(index) + divider, width, self._heights[index] - divider)
+
     def _top(self, index: int) -> int:
         return sum(self._heights[:index])
 
@@ -1223,7 +1289,7 @@ class MangaContinuousView(_ReaderSurface):
         size = self._sizes[index]
         if self._mode == _MODE_FIT_WINDOW and size is not None:
             # 连读页首尾相接,按窗口高度缩放时不留单页模式用的 5% 余白。
-            fit_height_width = round(self._viewport.height() * self._zoom * size[0] / max(1, size[1]))
+            fit_height_width = round(self._viewport.height() * self._display_zoom() * size[0] / max(1, size[1]))
             target = min(target, max(1, fit_height_width))
         return target
 
@@ -2323,6 +2389,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if session is None or not (0 <= index < len(session.playlist)):
             return
         self._slider_apply_timer.stop()
+        self._active_view()._tap_timer.stop()
         self._cancel_page_retry()
         self._page_retry_attempts.clear()
         self._flush_progress()

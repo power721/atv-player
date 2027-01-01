@@ -1862,8 +1862,8 @@ def test_page_view_tap_zones_turn_pages_or_toggle_chrome(qtbot) -> None:
     QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(50, 400))
     QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=QPoint(500, 400))
 
+    qtbot.waitUntil(lambda: chrome == [1])
     assert turns == [1, -1]
-    assert chrome == [1]
 
 
 def _mouse_event(view: MangaPageView | MangaContinuousView, kind: QEvent.Type, pos: QPoint) -> None:
@@ -1947,7 +1947,7 @@ def test_page_view_drag_and_tap_reach_the_viewport_through_hit_testing(qtbot) ->
     tap = view._scroll.viewport().mapTo(view, QPoint(950, 400))
     for kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
         _window_mouse_event(view, kind, tap)
-    assert turns == [1]
+    qtbot.waitUntil(lambda: turns == [1])
 
 
 def test_page_view_drag_pans_horizontally_when_zoomed_in(qtbot) -> None:
@@ -1976,7 +1976,7 @@ def test_page_view_tap_survives_small_jitter_and_a_drag_on_a_static_page_does_no
     _mouse_event(view, QEvent.Type.MouseButtonPress, start)
     _mouse_event(view, QEvent.Type.MouseMove, start + QPoint(2, -3))  # 手抖 5px:仍是点击
     _mouse_event(view, QEvent.Type.MouseButtonRelease, start + QPoint(2, -3))
-    assert (turns, chrome) == ([1], [])
+    qtbot.waitUntil(lambda: (turns, chrome) == ([1], []))
 
     _mouse_event(view, QEvent.Type.MouseButtonPress, QPoint(500, 400))
     _mouse_event(view, QEvent.Type.MouseMove, QPoint(300, 200))  # 在中间分区里拖动:不算点击
@@ -2111,7 +2111,7 @@ def test_page_view_status_overlays_the_kept_page_instead_of_clearing_it(qtbot) -
     view.set_image(make_image(100, 100))
     assert view._notice.isHidden() is True
     QTest.mouseClick(view._viewport, Qt.MouseButton.LeftButton, pos=QPoint(950, 400))
-    assert turns == [1]  # 恢复正常后点击翻页
+    qtbot.waitUntil(lambda: turns == [1])  # 恢复正常后点击翻页
 
 
 def test_page_view_status_and_clear(qtbot) -> None:
@@ -3262,3 +3262,29 @@ def test_seamless_backward_wheel_keeps_the_current_image_and_allows_return(qtbot
     assert view._tiled[0][0] is original
     assert view._urls == pages_of("c2") + pages_of("c3")
     assert (window._page_index, bar.value()) == (0, 50)
+
+
+def test_double_click_magnifies_at_pointer_without_turning_or_changing_saved_zoom(qtbot) -> None:
+    for layout in ("single_page", "continuous"):
+        window, loader, _ = open_window(qtbot, make_session(resolved=("c1",)))
+        window.layout_combo.setCurrentIndex(window.layout_combo.findData(layout))
+        loader.deliver(pages_of("c1")[0], make_image(500, 3200))
+        view = window._active_view()
+        qtbot.wait(180)
+        bar = view._scroll.verticalScrollBar()
+        bar.setValue(300)
+        point = QPoint(view._viewport.width() * 3 // 4, 200)
+        width = view._page_rect(0).width()
+        QTest.mouseClick(view._viewport, Qt.MouseButton.LeftButton, pos=point)
+        QTest.mouseDClick(view._viewport, Qt.MouseButton.LeftButton, pos=point)
+        qtbot.wait(QApplication.doubleClickInterval() + 50)
+        assert window._page_index == 0
+        assert view._page_rect(0).width() == 2 * width
+        assert abs(bar.value() - 800) <= 2
+        assert abs(view._scroll.horizontalScrollBar().value() - point.x()) <= 2
+        assert view.zoom == 1
+        QTest.mouseDClick(view._viewport, Qt.MouseButton.LeftButton, pos=point)
+        qtbot.wait(100)
+        assert view._page_rect(0).width() == width
+        assert abs(bar.value() - 300) <= 2
+        window.close()
