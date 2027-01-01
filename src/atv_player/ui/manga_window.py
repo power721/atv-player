@@ -37,6 +37,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QPixmap,
+    QRegion,
     QShortcut,
     QWheelEvent,
 )
@@ -58,6 +59,8 @@ from PySide6.QtWidgets import (
     QSlider,
     QSplitter,
     QStackedWidget,
+    QStyle,
+    QStyleOptionSlider,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -1408,15 +1411,14 @@ class _ChapterPrefetch:
 
 
 class MangaPageSlider(QSlider):
-    """在滑块下沿标出本章各页的加载状态。"""
+    """在原有滑轨内标出本章各页的加载状态。"""
 
     def __init__(self, loader) -> None:
         super().__init__(Qt.Orientation.Horizontal)
         self._loader = loader
         self.pages: list[str] = []
         self.failures: set[str] = set()
-        self.setMinimumHeight(24)
-        self.setToolTip("拖动预览本章页面 · 绿色已缓存 · 蓝色加载中 · 红色加载失败")
+        self.setToolTip("拖动定位到本章页面 · 绿色已缓存 · 蓝色加载中 · 红色加载失败")
 
     def page_status(self, url: str) -> str:
         if self._loader.cached_image(url) is not None:
@@ -1429,15 +1431,22 @@ class MangaPageSlider(QSlider):
         super().paintEvent(event)
         if not self.pages:
             return
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        control = QStyle.ComplexControl.CC_Slider
+        groove = self.style().subControlRect(control, option, QStyle.SubControl.SC_SliderGroove, self)
+        handle = self.style().subControlRect(control, option, QStyle.SubControl.SC_SliderHandle, self)
         painter = QPainter(self)
+        # 在滑轨内侧画两像素的状态线,不增加控件高度,也不覆盖把手。
+        painter.setClipRegion(QRegion(groove).subtracted(QRegion(handle)))
         colors = {"cached": QColor("#45c590"), "loading": QColor("#56a6ff"), "failed": QColor("#ff6767")}
-        step = self.width() / len(self.pages)
+        step = groove.width() / len(self.pages)
         for i, url in enumerate(self.pages):
             color = colors.get(self.page_status(url))
             if color is not None:
                 left = round(i * step)
                 width = max(1, round((i + 1) * step) - left - int(step > 4))
-                painter.fillRect(left, self.height() - 3, width, 3, color)
+                painter.fillRect(groove.left() + left, groove.bottom() - 1, width, 2, color)
         painter.end()
 
 

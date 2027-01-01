@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from PySide6.QtCore import QBuffer, QEvent, QObject, QPoint, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QContextMenuEvent, QImage, QKeyEvent, QKeySequence, QMouseEvent, QShortcut, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QMenu
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QSlider, QStyle, QStyleOptionSlider
 
 import atv_player.ui.manga_page_loader as page_loader_module
 import atv_player.ui.manga_window as manga_window_module
@@ -3070,6 +3070,30 @@ def test_slider_applies_the_landing_page_after_pausing_during_drag(qtbot) -> Non
     assert url not in loader.prefetch_requests
     slider.setSliderDown(False)
     assert loader.requests.count(url) == 1
+
+
+def test_slider_matches_original_height_and_keeps_status_inside_groove(qtbot) -> None:
+    window, _, _ = open_window(qtbot, make_session(resolved=("c1",), pages=4))
+    slider = window.page_slider
+    original = QSlider(Qt.Orientation.Horizontal, window.bottom_bar)
+    window.bottom_bar.layout().addWidget(original)
+    original.show()
+    window.bottom_bar.layout().activate()
+    assert slider.height() == original.height()
+    assert slider.minimumHeight() == original.minimumHeight()
+
+    option = QStyleOptionSlider()
+    slider.initStyleOption(option)
+    groove = slider.style().subControlRect(
+        QStyle.ComplexControl.CC_Slider, option, QStyle.SubControl.SC_SliderGroove, slider
+    )
+    pixels = slider.grab().toImage()
+    ratio = pixels.devicePixelRatio()
+    x = int((groove.left() + groove.width() * 0.625) * ratio)
+    blue = [y for y in range(pixels.height()) if pixels.pixelColor(x, y).name() == "#56a6ff"]
+    assert blue
+    assert min(blue) >= int(groove.top() * ratio)
+    assert max(blue) < round((groove.bottom() + 1) * ratio)
 
 
 def test_slider_load_status_tracks_requests_failure_and_retry(qtbot) -> None:
