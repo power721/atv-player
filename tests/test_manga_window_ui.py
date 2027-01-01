@@ -502,13 +502,42 @@ def test_manga_window_chapter_list_opens_the_highlighted_chapter_with_enter(qtbo
 
     assert chapter_list.currentRow() == 1
     assert window.current_index == 0
+    assert chapter_list.item(0).font().bold()
+    assert not chapter_list.item(0).icon().isNull()
+    assert chapter_list.item(1).icon().isNull()
 
     QTest.keyClick(chapter_list, Qt.Key.Key_Return)  # 回车打开高亮的章
 
     assert window.current_index == 1
+    assert not chapter_list.item(0).font().bold()
+    assert chapter_list.item(0).icon().isNull()
+    assert not chapter_list.item(1).icon().isNull()
     gated.gate("c2").set()
     qtbot.waitUntil(lambda: window._page_count == 2, timeout=3000)
     assert chapter_list.currentRow() == 1
+
+
+def test_manga_window_locates_reading_chapter_without_reloading_or_turning_pages(qtbot) -> None:
+    chapters = tuple((f"c{i}", f"第{i}话") for i in range(1, 101))
+    session = make_session(chapters=chapters, resolved=("c51", "c52"), start_index=50, start_position=1)
+    window, loader, controller = open_window(qtbot, session)
+    chapter_list = window.chapter_list
+    reading = chapter_list.item(50)
+    assert reading.text() == "第51话"
+    assert not reading.icon().isNull()
+    chapter_list.setCurrentRow(0)
+    chapter_list.scrollToTop()
+    assert not chapter_list.viewport().rect().intersects(chapter_list.visualItemRect(reading))
+    requests = loader.requests.copy()
+    reports = controller.reports.copy()
+
+    QTest.mouseClick(window.locate_chapter_button, Qt.MouseButton.LeftButton)
+
+    assert chapter_list.currentRow() == 50
+    assert chapter_list.viewport().rect().intersects(chapter_list.visualItemRect(reading))
+    assert (window.current_index, window._page_index) == (50, 1)
+    assert loader.requests == requests
+    assert controller.reports == reports
 
 
 def test_manga_window_double_clicking_a_chapter_requests_it_once(qtbot) -> None:
@@ -977,12 +1006,15 @@ def test_manga_window_placeholder_shows_loading_message(qtbot) -> None:
     assert status_text(window) == "正在加载详情..."
     assert window.page_label.text() == "— / —"
     assert window.chapter_list.count() == 0
+    assert window.locate_chapter_button.isHidden()
     assert loader.requests == []
     assert controller.reports == []
 
     # 真实会话到达后原地接管
     window.open_session(make_session(resolved=("c1",)))
     assert window.page_label.text() == "1 / 2"
+    assert not window.locate_chapter_button.isHidden()
+    assert not window.chapter_list.item(0).icon().isNull()
 
 
 def test_manga_window_switches_volume_and_keeps_group_coordinates(qtbot) -> None:
@@ -1016,6 +1048,7 @@ def test_manga_window_switches_volume_and_keeps_group_coordinates(qtbot) -> None
     assert window.session.playlist_index == 1
     assert (window.session.source_group_index, window.session.source_index) == (1, 0)
     assert [window.chapter_list.item(0).text()] == ["番外1话"]
+    assert not window.chapter_list.item(0).icon().isNull()
     assert window.title_label.text() == "测试漫画"
 
     single = open_window(qtbot, make_session(resolved=("c1",)))[0]

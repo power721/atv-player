@@ -31,6 +31,7 @@ from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QContextMenuEvent,
+    QIcon,
     QImage,
     QKeySequence,
     QMouseEvent,
@@ -1549,6 +1550,19 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.chapter_list.itemActivated.connect(self._on_chapter_clicked)
         self.chapter_progress_label = QLabel("章节进度 —")
         self.chapter_progress_label.setObjectName("mangaChapterProgressLabel")
+        self.chapter_progress_label.setWordWrap(True)
+        self.locate_chapter_button = QPushButton()
+        self.locate_chapter_button.setToolTip("定位当前章")
+        self.locate_chapter_button.setAccessibleName("定位当前章")
+        self.locate_chapter_button.setIconSize(QSize(16, 16))
+        self.locate_chapter_button.setFixedSize(24, 24)
+        self.locate_chapter_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.locate_chapter_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.locate_chapter_button.clicked.connect(self._locate_current_chapter)
+        chapter_progress_row = QHBoxLayout()
+        chapter_progress_row.setSpacing(4)
+        chapter_progress_row.addWidget(self.chapter_progress_label, 1)
+        chapter_progress_row.addWidget(self.locate_chapter_button)
         self.chapter_progress_bar = QProgressBar()
         self.chapter_progress_bar.setObjectName("mangaChapterProgressBar")
         self.chapter_progress_bar.setRange(0, 100)
@@ -1591,7 +1605,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         sidebar_layout.setSpacing(8)
         sidebar_layout.addWidget(self.title_label)
         sidebar_layout.addWidget(self.volume_combo)
-        sidebar_layout.addWidget(self.chapter_progress_label)
+        sidebar_layout.addLayout(chapter_progress_row)
         sidebar_layout.addWidget(self.chapter_progress_bar)
         sidebar_layout.addWidget(self.chapter_list, 1)
         sidebar_layout.addWidget(self.synopsis_panel)
@@ -1736,12 +1750,20 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         )
         self.synopsis_heading.setStyleSheet(f"color: {tokens.text_secondary}; font-weight: 600; background: transparent;")
         self.synopsis_view.setStyleSheet(build_player_text_panel_qss(tokens, padding="8px 10px"))
-        # 收藏图标贴着标题:透明底、悬浮才出底色,不沿用侧栏 QSS 给普通按钮的边框底色。
-        self.favorite_button.setStyleSheet(
+        # 侧栏小图标透明底、悬浮才出底色。
+        icon_button_qss = (
             "QPushButton { background: transparent; border: none; border-radius: 8px; padding: 0; }"
             f"QPushButton:hover {{ background-color: {tokens.panel_alt_bg}; }}"
             f"QPushButton:pressed {{ background-color: {tokens.input_bg}; }}"
         )
+        self.favorite_button.setStyleSheet(icon_button_qss)
+        self.locate_chapter_button.setStyleSheet(icon_button_qss)
+        self.locate_chapter_button.setIcon(
+            tint_icon(
+                load_icon(self._icons_dir / "pin-filled.svg"), tokens.accent, size=self.locate_chapter_button.iconSize()
+            )
+        )
+        self._mark_chapter(self.current_index, True)
         self._refresh_favorite_button()
         sidebar_combo_qss = build_combobox_qss(tokens)
         sidebar_popup_qss = build_combobox_popup_qss(
@@ -1939,12 +1961,23 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.chapter_list.clear()
         for item in session.playlist if session is not None else []:
             self.chapter_list.addItem(QListWidgetItem(playlist_item_display_title(item, "original") or "—"))
-        self._highlight_chapter()
 
-    def _highlight_chapter(self) -> None:
-        self.chapter_list.setCurrentRow(self.current_index)
-        if 0 <= self.current_index < self.chapter_list.count():
-            self.chapter_list.scrollToItem(self.chapter_list.item(self.current_index))
+    def _mark_chapter(self, index: int, reading: bool) -> None:
+        # 方向键只移动列表选中行,阅读标记跟着实际打开的章节走。
+        item = self.chapter_list.item(index)
+        if item is None:
+            return
+        font = item.font()
+        font.setBold(reading)
+        item.setFont(font)
+        item.setIcon(self.locate_chapter_button.icon() if reading else QIcon())
+        item.setToolTip("当前阅读章节" if reading else "")
+
+    def _locate_current_chapter(self) -> None:
+        item = self.chapter_list.item(self.current_index)
+        if item is not None:
+            self.chapter_list.setCurrentItem(item)
+            self.chapter_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def _on_chapter_clicked(self, item: QListWidgetItem) -> None:
         row = self.chapter_list.row(item)
@@ -1986,6 +2019,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_retry_attempts.clear()
         self._flush_progress()
         item = session.playlist[index]
+        self._mark_chapter(self.current_index, False)
         self.current_index = index
         self._pending_page = int(page)
         # 章末预取可能正在后台解析这一章:认领它(取走登记),稍后复用结果,不重复请求源站。
@@ -1999,7 +2033,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_index = 0
         self._prefetch_skipped.clear()
         self._failed_pages.clear()
-        self._highlight_chapter()
+        self._mark_chapter(index, True)
+        self._locate_current_chapter()
         if item.manga_pages:
             self._show_pages(item)
             return
@@ -2508,6 +2543,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _update_controls(self) -> None:
         session = self.session
         chapter_count = len(session.playlist) if session is not None else 0
+        self.locate_chapter_button.setVisible(chapter_count > 0)
         if chapter_count > 0:
             current_chapter = min(chapter_count, max(1, self.current_index + 1))
             chapter_percent = round(current_chapter * 100 / chapter_count)
