@@ -663,7 +663,6 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         self._keyword = ""
         self._source_kind = ""
         self._time_range = ""
-        self._continue_watching = False
         self._external_results_active = False
         self._external_page_loader = None
         self._external_loading = False
@@ -712,7 +711,8 @@ class HistoryPage(QWidget, AsyncGuardMixin):
 
         self.continue_button = QPushButton("继续观看")
         self.continue_button.setCheckable(True)
-        self.continue_button.setStyleSheet(build_pill_button_qss(tokens, checked_accent=True))
+        self.reading_button = QPushButton("继续阅读")
+        self.reading_button.setCheckable(True)
 
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -743,6 +743,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         filters.addWidget(self.source_combo)
         filters.addWidget(self.time_combo)
         filters.addWidget(self.continue_button)
+        filters.addWidget(self.reading_button)
         for button, _icon_name, _mode, _tip in self._view_buttons:
             filters.addWidget(button)
         content_layout.addLayout(filters)
@@ -782,7 +783,8 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         self.search_edit.textChanged.connect(self._on_search_text_changed)
         self.source_combo.currentIndexChanged.connect(self._on_source_changed)
         self.time_combo.currentIndexChanged.connect(self._on_time_changed)
-        self.continue_button.toggled.connect(self._on_continue_watching_toggled)
+        self.continue_button.clicked.connect(self._on_continue_filter_clicked)
+        self.reading_button.clicked.connect(self._on_continue_filter_clicked)
         self._apply_view_mode()
         self._apply_theme()
         self._update_pagination_controls()
@@ -805,7 +807,8 @@ class HistoryPage(QWidget, AsyncGuardMixin):
     def _apply_theme(self) -> None:
         tokens = current_tokens()
         self.search_edit.setStyleSheet(build_search_line_edit_qss(tokens))
-        self.continue_button.setStyleSheet(build_pill_button_qss(tokens, checked_accent=True))
+        for button in (self.continue_button, self.reading_button):
+            button.setStyleSheet(build_pill_button_qss(tokens, checked_accent=True))
         for button, _icon_name, _mode, _tip in self._view_buttons:
             button.setStyleSheet(
                 build_pill_button_qss(
@@ -998,7 +1001,8 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         keyword = self._keyword
         source_kind = self._source_kind
         time_range = self._time_range
-        continue_watching = self._continue_watching
+        continue_watching = self.continue_button.isChecked()
+        continue_reading = self.reading_button.isChecked()
 
         def run() -> None:
             try:
@@ -1009,6 +1013,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
                     source_kind=source_kind,
                     time_range=time_range,
                     continue_watching=continue_watching,
+                    continue_reading=continue_reading,
                 )
             except UnauthorizedError:
                 if not self._can_deliver_worker_result():
@@ -1035,6 +1040,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         source_kind: str,
         time_range: str,
         continue_watching: bool,
+        continue_reading: bool,
     ) -> tuple[list[HistoryRecord], int]:
         load_page = self.controller.load_page
         parameters = inspect.signature(load_page).parameters.values()
@@ -1047,6 +1053,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
                 source_kind=source_kind,
                 time_range=time_range,
                 continue_watching=continue_watching,
+                continue_reading=continue_reading,
             )
         supported_keys = {parameter.name for parameter in parameters}
         kwargs = {"page": page, "size": size}
@@ -1055,6 +1062,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
             "source_kind": source_kind,
             "time_range": time_range,
             "continue_watching": continue_watching,
+            "continue_reading": continue_reading,
         }
         for key, value in optional_kwargs.items():
             if key in supported_keys:
@@ -1187,8 +1195,10 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         self.current_page = 1
         self.load_history()
 
-    def _on_continue_watching_toggled(self, checked: bool) -> None:
-        self._continue_watching = checked
+    def _on_continue_filter_clicked(self, checked: bool) -> None:
+        if checked:
+            other = self.reading_button if self.sender() is self.continue_button else self.continue_button
+            other.setChecked(False)
         self.current_page = 1
         self.load_history()
 

@@ -40,6 +40,7 @@ class MediaHomeSections:
     continue_watching: list[MediaHomeCard] | None = None
     following: list[MediaHomeCard] | None = None
     favorites: list[MediaHomeCard] | None = None
+    continue_reading: list[MediaHomeCard] | None = None
 
 
 class _MediaHomeSignals(QObject):
@@ -68,6 +69,7 @@ class MediaHomePage(QWidget, AsyncGuardMixin):
         self._card_buttons: list[QToolButton] = []
         self.current_playing_button: QToolButton | None = None
         self.continue_buttons: list[QToolButton] = []
+        self.reading_buttons: list[QToolButton] = []
         self.following_buttons: list[QToolButton] = []
         self.favorite_buttons: list[QToolButton] = []
 
@@ -103,9 +105,12 @@ class MediaHomePage(QWidget, AsyncGuardMixin):
         self.content_layout.addWidget(self.current_section)
 
         self.continue_row, self.continue_layout = self._create_card_row("继续观看")
+        self.reading_row, self.reading_layout = self._create_card_row("继续阅读")
+        self.reading_row.hide()
         self.following_row, self.following_layout = self._create_card_row("追剧列表")
         self.favorites_row, self.favorites_layout = self._create_card_row("收藏列表")
         self.content_layout.addWidget(self.continue_row)
+        self.content_layout.addWidget(self.reading_row)
         self.content_layout.addWidget(self.following_row)
         self.content_layout.addWidget(self.favorites_row)
         self.content_layout.addStretch(1)
@@ -145,6 +150,13 @@ class MediaHomePage(QWidget, AsyncGuardMixin):
             list(sections.continue_watching or [])[: self._MAX_ROW_ITEMS],
             self.continue_requested.emit,
         )
+        self.reading_buttons = self._render_card_row(
+            self.reading_layout,
+            list(sections.continue_reading or [])[: self._MAX_ROW_ITEMS],
+            self.continue_requested.emit,
+        )
+        self.reading_row.setVisible(bool(self.reading_buttons))
+        self.continue_row.setVisible(bool(self.continue_buttons))
         self.following_buttons = self._render_card_row(
             self.following_layout,
             list(sections.following or [])[: self._MAX_ROW_ITEMS],
@@ -158,6 +170,7 @@ class MediaHomePage(QWidget, AsyncGuardMixin):
         has_any = bool(
             sections.current_playing
             or self.continue_buttons
+            or self.reading_buttons
             or self.following_buttons
             or self.favorite_buttons
         )

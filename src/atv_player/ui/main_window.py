@@ -2730,7 +2730,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _load_media_home_sections(self) -> MediaHomeSections:
         return MediaHomeSections(
             current_playing=self._current_playing_media_home_card(),
-            continue_watching=self._continue_watching_media_home_cards(),
+            continue_watching=self._resume_media_home_cards(reading=False),
+            continue_reading=self._resume_media_home_cards(reading=True),
             following=self._following_media_home_cards(),
             favorites=self._favorite_media_home_cards(),
         )
@@ -2833,7 +2834,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return record
         return None
 
-    def _continue_watching_media_home_cards(self) -> list[MediaHomeCard]:
+    def _resume_media_home_cards(self, *, reading: bool) -> list[MediaHomeCard]:
         load_page = getattr(self._history_controller, "load_page", None)
         if not callable(load_page):
             return []
@@ -2842,23 +2843,34 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 page=1,
                 size=12,
                 keyword="",
-                continue_watching=True,
+                continue_watching=not reading,
+                continue_reading=reading,
             )
         except TypeError:
             try:
                 records, _total = load_page(page=1, size=12, keyword="")
             except Exception:
                 return []
-            records = [record for record in records if int(getattr(record, "position", 0) or 0) > 0]
         except Exception:
             return []
-        return [self._history_media_home_card(record) for record in list(records)[:12]]
+        # 兼容不支持分类参数的历史控制器。
+        return [
+            self._history_media_home_card(record) for record in records
+            if bool(getattr(record, "no_sync", False)) == reading
+            and (reading or record.position > 0)
+        ][:12]
 
     def _history_media_home_card(self, record: HistoryRecord) -> MediaHomeCard:
         episode = int(getattr(record, "episode", 0) or 0)
         remark = str(getattr(record, "vod_remarks", "") or "").strip()
         subtitle = remark
-        if not subtitle and episode >= 0:
+        if getattr(record, "no_sync", False):
+            page = record.position // 1000 + 1
+            total = record.duration // 1000
+            progress = f"{page}/{total} 页" if total else f"第 {page} 页"
+            chapter = remark or f"第 {episode + 1} 章"
+            subtitle = f"{chapter} · {progress}"
+        elif not subtitle and episode >= 0:
             subtitle = f"第 {episode + 1} 集"
         return MediaHomeCard(
             title=str(getattr(record, "vod_name", "") or getattr(record, "key", "") or "播放记录"),

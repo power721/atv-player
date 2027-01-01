@@ -2152,3 +2152,34 @@ def test_main_window_classic_source_picker_has_limited_width(qtbot) -> None:
     window.apply_home_mode("classic")
 
     assert window._classic_home_page.source_button.maximumWidth() <= 180
+
+
+def test_media_home_separates_manga_before_pagination_and_resumes_first_page(qtbot) -> None:
+    from dataclasses import replace
+
+    from atv_player.controllers.history_controller import HistoryController
+
+    original = MediaHistoryController().load_page(1, 1)[0][0]
+    manga = replace(original, no_sync=True, key="book", vod_name="漫画", vod_remarks="第 2 章",
+                    position=0, duration=25000)
+    videos = [replace(original, key=str(i), create_time=10 + i) for i in range(14)]
+    repo = SimpleNamespace(list_histories=lambda: [*videos, manga])
+    history = HistoryController(playback_history_repository=repo)
+    window = MainWindow(FakeStaticController(), history, FakePlayerController(), AppConfig())
+    qtbot.addWidget(window)
+    opened = []
+    window.open_history_detail = opened.append
+    window.apply_home_mode("media")
+    page = window._media_home_page
+    qtbot.waitUntil(lambda: len(page.reading_buttons) == 1)
+    assert len(page.continue_buttons) == 12
+    assert "第 2 章 · 1/25 页" in page.reading_buttons[0].toolTip()
+    page.reading_buttons[0].click()
+    assert opened == [manga]
+    records = window.history_page
+    records.reading_button.click()
+    qtbot.waitUntil(lambda: records.records == [manga])
+    records.continue_button.click()
+    assert not records.reading_button.isChecked()
+    qtbot.waitUntil(lambda: len(records.records) == 14)
+    assert manga not in records.records

@@ -35,6 +35,7 @@ class HistoryController:
         source_kind: str = "",
         time_range: str = "",
         continue_watching: bool = False,
+        continue_reading: bool = False,
     ) -> tuple[list[HistoryRecord], int]:
         records: list[HistoryRecord] = []
         if self._playback_history_repository is not None:
@@ -51,8 +52,11 @@ class HistoryController:
             if days:
                 cutoff = now_ms - days * 86400 * 1000
                 records = [r for r in records if r.create_time >= cutoff]
-        if continue_watching:
-            records = [r for r in records if r.position > 0]
+        if continue_reading:
+            # 漫画记录按页保存，第 1 页的起点就是 0。
+            records = [r for r in records if r.no_sync]
+        elif continue_watching:
+            records = [r for r in records if not r.no_sync and r.position > 0]
         total = len(records)
         start = max(page - 1, 0) * size
         end = start + size
