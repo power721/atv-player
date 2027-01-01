@@ -63,6 +63,7 @@ from atv_player.controllers.browse_controller import (
 )
 from atv_player.controllers.media_detail_controller import MediaDetailIdentity, MediaDetailLookup
 from atv_player.controllers.live_controller import _looks_like_stream_url
+from atv_player.controllers.mdblist_catalog import CATEGORY_ID as MDBLIST_CATEGORY_ID
 from atv_player.controllers.telegram_search_controller import build_detail_playlist
 from atv_player.custom_live_service import parse_custom_channel_vod_id
 from atv_player.danmaku.direct_parse import DirectParseDanmakuController
@@ -2246,7 +2247,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.douban_page.search_requested.connect(self._handle_douban_search_requested)
         self._connect_video_item_context_menu(self.douban_page)
         self.global_catalog_page.search_requested.connect(self._handle_douban_search_requested)
-        self.global_catalog_page.item_open_requested.connect(self.open_media_detail_from_vod)
+        self.global_catalog_page.item_open_requested.connect(self._handle_global_catalog_item_open)
         self._connect_video_item_context_menu(self.global_catalog_page)
         self._connect_video_item_context_menu(self.telegram_page)
         self.telegram_page.item_open_requested.connect(self._handle_telegram_item_open_requested)
@@ -6225,6 +6226,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         previous_loudness_normalization = bool(
             getattr(self.config, "loudness_normalization_enabled", True)
         )
+        previous_mdblist_config = (
+            str(getattr(self.config, "metadata_mdblist_api_key", "") or ""),
+            list(getattr(self.config, "metadata_mdblist_lists", []) or []),
+        )
         dialog_kwargs = {
             "apply_theme": self._apply_application_theme,
             "app_log_service": self._app_log_service,
@@ -6261,9 +6266,32 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self.player_window.refresh_bottom_area_visibility()
         if self.youtube_page is not None:
             self.youtube_page.reload_categories()
+        self._apply_mdblist_config_change(previous_mdblist_config)
         current_home_mode = getattr(self.config, "home_mode", "browse") or "browse"
         if current_home_mode != previous_home_mode:
             self.apply_home_mode(current_home_mode)
+
+    def _apply_mdblist_config_change(self, previous: tuple[str, list[str]]) -> None:
+        """MDBList key/片单变了:就地更新片单源(清游标链)并重载分类,不用重启。
+        正停在 MDBList 分类上时从第一页重取——旧页的游标已作废,筛选值按新片单裁剪。"""
+        current = (
+            str(getattr(self.config, "metadata_mdblist_api_key", "") or ""),
+            list(getattr(self.config, "metadata_mdblist_lists", []) or []),
+        )
+        if current == previous:
+            return
+        update = getattr(self.global_catalog_page.controller, "update_mdblist_config", None)
+        if not callable(update):
+            return
+        update(api_key=current[0], lists=current[1])
+        # 分类落定后再决定:仍停在 MDBList 分类上(key 还在)就从第一页重取——旧页的游标已作废,
+        # 筛选值按新片单裁剪;分类已消失(key 清空)则选中项已回落到别的分类,不用管。
+        page = self.global_catalog_page
+        page.reload_categories(
+            lambda: page.reload_selected_category()
+            if current[0] and page.selected_category_id == MDBLIST_CATEGORY_ID
+            else None
+        )
 
     def _open_media_folder(self, page: PosterGridPage, controller: Any, item: Any) -> None:
         page.invalidate_pending_item_requests()
@@ -6751,6 +6779,14 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if self.player_window is None or self.player_window.session is None:
             return 0
         return max(0, int(getattr(self.player_window, "current_index", 0) or 0) + 1)
+
+    def _handle_global_catalog_item_open(self, vod: VodItem) -> None:
+        # MDBList 分类只靠 MDBList key 就能出现,此时可能没有 TMDB 接入(没有媒体详情控制器):
+        # 点击回退为按片名全局搜索,而不是弹"未配置媒体详情数据源"。
+        if self._media_detail_controller is None and self.global_catalog_page.selected_category_id == MDBLIST_CATEGORY_ID:
+            self._handle_favorite_global_search(str(getattr(vod, "vod_name", "") or ""))
+            return
+        self.open_media_detail_from_vod(vod)
 
     def open_media_detail_from_vod(self, vod: VodItem) -> None:
         controller = self._media_detail_controller

@@ -1164,6 +1164,8 @@ YouTube 标签页包含默认画质、2K+ 编码、默认字幕、默认音轨�
 - **启用剧集标题增强**：从 TMDB 等来源获取更准确的剧集标题
 - **TMDB API Key**：用于 TMDB 元数据来源
 - **Bangumi Access Token**：可选；留空时使用匿名访问
+- **MDBList API Key**：可选；在 [MDBList 偏好设置](https://mdblist.com/preferences/#api)领取。填写后「全球片单」会多出「MDBList 片单」分类（官方趋势榜 + 下面配置的片单），点击海报沿用 TMDB 详情；请求消耗你自己账户的配额，保存在本地。旁边的「测试连接」校验密钥并显示剩余额度，同时统计片单地址能否识别
+- **MDBList 片单**：每行一条片单地址，例如 `https://mdblist.com/lists/snoak/imdb-top-250-movies`；留空只有官方趋势榜
 - **豆瓣 Cookie**：用于豆瓣官方抓取；留空时跳过豆瓣官方来源
 - **刮削源**：可启用 / 禁用 Bangumi、B站、爱奇艺、腾讯、优酷、搜狐、豆瓣、豆瓣官方、TMDB 等来源
 - **弹幕源**：可启用 / 禁用腾讯、优酷、B站、爱奇艺、芒果、搜狐等来源

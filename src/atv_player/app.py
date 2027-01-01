@@ -2463,6 +2463,9 @@ class AppCoordinator(QObject):
         global_catalog_controller = GlobalCatalogController.from_config_tmdb_key(
             config.metadata_tmdb_api_key,
             tmdb_proxy_base_url=config.metadata_tmdb_proxy_base_url,
+            mdblist_api_key=config.metadata_mdblist_api_key,
+            mdblist_lists=config.metadata_mdblist_lists,
+            mdblist_proxy_decider=self._build_proxy_decider(),
         )
         media_detail_controller = None
         if _has_tmdb_access(config):

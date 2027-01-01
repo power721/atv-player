@@ -2509,6 +2509,125 @@ def test_global_catalog_card_click_opens_universal_media_detail(qtbot) -> None:
     qtbot.waitUntil(lambda: window.media_detail_page.episode_browser.episode_model.rowCount() == 1, timeout=1000)
 
 
+def _window_without_media_detail(qtbot, global_catalog_controller):
+    return MainWindow(
+        douban_controller=FakeStaticController(),
+        global_catalog_controller=global_catalog_controller,
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+    )
+
+
+def test_global_catalog_mdblist_card_click_falls_back_to_title_search_without_media_detail(qtbot, monkeypatch) -> None:
+    window = _window_without_media_detail(qtbot, FakeStaticController())
+    qtbot.addWidget(window)
+    searches: list[str] = []
+    monkeypatch.setattr(window, "_start_global_search", lambda: searches.append(window.global_search_edit.text()))
+    window.global_catalog_page.selected_category_id = "mdblist"
+
+    window.global_catalog_page.item_open_requested.emit(VodItem(vod_id="tmdb:movie:278", vod_name="肖申克的救赎"))
+
+    assert searches == ["肖申克的救赎"]
+    assert window.nav_tabs.currentWidget() is not window.media_detail_page
+
+
+def test_global_catalog_other_category_click_without_media_detail_keeps_error(qtbot, monkeypatch) -> None:
+    window = _window_without_media_detail(qtbot, FakeStaticController())
+    qtbot.addWidget(window)
+    errors: list[str] = []
+    searches: list[str] = []
+    monkeypatch.setattr(window, "show_error", lambda message: errors.append(message))
+    monkeypatch.setattr(window, "_start_global_search", lambda: searches.append(window.global_search_edit.text()))
+    window.global_catalog_page.selected_category_id = "movies"
+
+    window.global_catalog_page.item_open_requested.emit(VodItem(vod_id="tmdb:movie:278", vod_name="肖申克的救赎"))
+
+    assert errors == ["未配置媒体详情数据源"]
+    assert searches == []
+
+
+def test_global_catalog_mdblist_config_change_applies_without_restart(qtbot) -> None:
+    import httpx
+
+    from atv_player.controllers.global_catalog_controller import GlobalCatalogController, GlobalCatalogService
+    from atv_player.controllers.mdblist_catalog import MDBListCatalogSource
+    from atv_player.metadata.mdblist_client import MDBListClient
+
+    seen: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.params["apikey"], request.url.path))
+        return httpx.Response(
+            200,
+            json=[{"mediatype": "movie", "id": 278, "title": "肖申克的救赎", "ids": {"tmdb": 278}}],
+            headers={"X-Total-Items": "1", "X-Has-More": "false"},
+        )
+
+    controller = GlobalCatalogController(
+        GlobalCatalogService(
+            tmdb_api_key="tmdb-key",
+            mdblist_source=MDBListCatalogSource(MDBListClient("old-key", transport=httpx.MockTransport(handler))),
+        )
+    )
+    window = _window_without_media_detail(qtbot, controller)
+    qtbot.addWidget(window)
+    page = window.global_catalog_page
+    page.ensure_loaded()
+    qtbot.waitUntil(lambda: len(page.categories) == 8, timeout=2000)
+    mdblist_row = next(index for index, category in enumerate(page.categories) if category.type_id == "mdblist")
+    page.category_list.setCurrentRow(mdblist_row)
+    qtbot.waitUntil(lambda: len(page.items) == 1, timeout=2000)
+    assert seen[-1] == ("old-key", "/lists/official/trending/items")
+
+    window.config.metadata_mdblist_api_key = "new-key"
+    window.config.metadata_mdblist_lists = ["snoak/imdb-top-250-movies"]
+    window._apply_mdblist_config_change(("old-key", []))
+
+    # 正停在 MDBList 分类上:重载分类后筛选项跟着新片单走,并从第一页用新 key 重取
+    qtbot.waitUntil(
+        lambda: any(
+            option.value == "user:snoak/imdb-top-250-movies"
+            for group in page.categories[mdblist_row].filters
+            for option in group.options
+        ),
+        timeout=2000,
+    )
+    qtbot.waitUntil(lambda: "mdblist_list" in page.filter_buttons, timeout=2000)
+    qtbot.waitUntil(lambda: seen[-1] == ("new-key", "/lists/official/trending/items"), timeout=2000)
+    assert [item.vod_name for item in page.items] == ["肖申克的救赎"]
+    assert page.current_page == 1
+
+    # 选中用户片单后再把它从设置里删掉:分类落定后裁剪掉失效筛选值,回落官方趋势榜
+    user_list_button = next(
+        button for button in page.filter_buttons["mdblist_list"] if button.property("filterValue") == "user:snoak/imdb-top-250-movies"
+    )
+    qtbot.mouseClick(user_list_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(lambda: seen[-1] == ("new-key", "/lists/snoak/imdb-top-250-movies/items"), timeout=2000)
+    window.config.metadata_mdblist_lists = []
+    window._apply_mdblist_config_change(("new-key", ["snoak/imdb-top-250-movies"]))
+    qtbot.waitUntil(
+        lambda: all(group.key != "mdblist_list" for group in page.categories[mdblist_row].filters),
+        timeout=2000,
+    )
+    qtbot.waitUntil(lambda: seen[-1] == ("new-key", "/lists/official/trending/items"), timeout=2000)
+    assert "mdblist_list" not in page._category_filter_state["mdblist"]
+    assert "mdblist_list" not in page.filter_buttons
+    seen_before_clear = list(seen)
+
+    # 清空 key:分类消失,选中项回落到第一类
+    window.config.metadata_mdblist_api_key = ""
+    window._apply_mdblist_config_change(("new-key", []))
+    qtbot.waitUntil(lambda: all(category.type_id != "mdblist" for category in page.categories), timeout=2000)
+    assert page.selected_category_id == "genre_rank"
+    assert seen[len(seen_before_clear):] == []  # 没有为已消失的分类再发请求
+
+
 def test_heat_recommendation_click_opens_universal_media_detail(qtbot) -> None:
     detail_controller = FakeMediaDetailController()
     window = MainWindow(

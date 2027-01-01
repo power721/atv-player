@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
 
+from atv_player.api import ApiError
+from atv_player.controllers.mdblist_catalog import CATEGORY_ID, MDBListCatalogSource
+from atv_player.metadata.mdblist_client import MDBListClient, MDBListError
 from atv_player.metadata.tmdb_pool import build_mirror_pool, tmdb_auth_headers
 from atv_player.models import CategoryFilter, CategoryFilterOption, DoubanCategory, VodItem
+
+logger = logging.getLogger(__name__)
 
 
 GENRE_MAP = {
@@ -320,18 +326,54 @@ class GlobalCatalogService:
         transport: httpx.BaseTransport | None = None,
         client_factory=httpx.Client,
         external_title_loader=None,
+        mdblist_source: MDBListCatalogSource | None = None,
     ) -> None:
         self._tmdb_api_key = str(tmdb_api_key or "").strip()
         self._mirror_pool = build_mirror_pool(tmdb_proxy_base_url)
         first_api_base = self._mirror_pool.next_api_base()
         self._client = client_factory(base_url=f"{first_api_base}/3", timeout=20.0, transport=transport)
         self._external_title_loader = external_title_loader or self._default_external_title_loader
+        # MDBList 片单源:None/未配 key = 不出该分类;海报走同一个 TMDB 镜像池
+        self._mdblist = mdblist_source
+        self._mdblist_proxy_decider = None
 
     def _next_image_base_url(self) -> str:
         mirror_base = self._mirror_pool.next_image_base() if self._mirror_pool else None
         if mirror_base:
             return f"{mirror_base}/t/p/w500"
         return self._TMDB_IMAGE_BASE_URL
+
+    def configure_mdblist(self, *, api_key: str = "", lists=(), proxy_decider=None) -> None:
+        """挂载或更新 MDBList 片单源。未挂载时按配置新建(记住代理决策器,之后更新沿用);
+        已挂载(含测试注入的)就地换 key/片单并清空游标链。"""
+        if proxy_decider is not None:
+            self._mdblist_proxy_decider = proxy_decider
+        if self._mdblist is None:
+            self._mdblist = MDBListCatalogSource(
+                MDBListClient(api_key, proxy_decider=self._mdblist_proxy_decider),
+                lists,
+                image_base_url=self._next_image_base_url,
+            )
+            return
+        self._mdblist.update_config(api_key=api_key, lists=lists)
+
+    def mdblist_category(self) -> DoubanCategory | None:
+        if self._mdblist is None or not self._mdblist.is_configured():
+            return None
+        return self._mdblist.build_category()
+
+    def _load_mdblist(self, page: int, filters: dict[str, str]) -> tuple[list[VodItem], int]:
+        # MDBList 的 401 绝不能变成 UnauthorizedError(那会触发播放器主账户退出),
+        # 一律转成只带提示文字的 ApiError 显示在状态栏。
+        if self._mdblist is None:
+            raise ApiError("未配置 MDBList API Key") from None
+        try:
+            return self._mdblist.load_items(page, filters)
+        except MDBListError as exc:
+            raise ApiError(exc.message) from None
+        except Exception as exc:
+            logger.warning("mdblist load failed: %s", type(exc).__name__)
+            raise ApiError("MDBList 片单加载失败,请稍后重试") from None
 
     def load_items(
         self,
@@ -342,6 +384,8 @@ class GlobalCatalogService:
         filters = dict(filters or {})
         page = max(int(page or 1), 1)
         try:
+            if category_id == CATEGORY_ID:
+                return self._load_mdblist(page, filters)
             if category_id == "anime":
                 return self._load_anime(page, filters)
             if category_id == "movies":
@@ -673,16 +717,37 @@ class GlobalCatalogController:
         tmdb_api_key: str,
         *,
         tmdb_proxy_base_url: str = "",
+        mdblist_api_key: str = "",
+        mdblist_lists=(),
+        mdblist_proxy_decider=None,
     ) -> "GlobalCatalogController":
-        return cls(
-            GlobalCatalogService(
-                tmdb_api_key=tmdb_api_key,
-                tmdb_proxy_base_url=tmdb_proxy_base_url,
-            )
+        service = GlobalCatalogService(
+            tmdb_api_key=tmdb_api_key,
+            tmdb_proxy_base_url=tmdb_proxy_base_url,
         )
+        if str(mdblist_api_key or "").strip():
+            service.configure_mdblist(
+                api_key=mdblist_api_key,
+                lists=mdblist_lists,
+                proxy_decider=mdblist_proxy_decider,
+            )
+        return cls(service)
 
     def load_categories(self) -> list[DoubanCategory]:
-        return _categories()
+        categories = _categories()
+        # 测试替身只有 load_items,没有 MDBList 源的服务也不出该分类
+        mdblist_category = getattr(self._service, "mdblist_category", None)
+        if callable(mdblist_category):
+            category = mdblist_category()
+            if category is not None:
+                categories.append(category)
+        return categories
+
+    def update_mdblist_config(self, *, api_key: str, lists=()) -> None:
+        """高级设置保存后即时生效:换账户/片单并清游标链,调用方随后重载分类列表。"""
+        configure = getattr(self._service, "configure_mdblist", None)
+        if callable(configure):
+            configure(api_key=str(api_key or "").strip(), lists=lists)
 
     def load_items(
         self,

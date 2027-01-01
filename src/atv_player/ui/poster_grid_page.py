@@ -233,6 +233,7 @@ class PosterGridPage(QWidget, AsyncGuardMixin):
         self._category_filter_state: dict[str, dict[str, str]] = {}
         self._current_card_columns = self._MIN_CARD_COLUMNS
         self._categories_request_id = 0
+        self._pending_categories_loaded_callback: Callable[[], None] | None = None
         self._items_request_id = 0
         self._poster_generation = 0
         self._poster_semaphore = poster_load_slot()
@@ -364,9 +365,11 @@ class PosterGridPage(QWidget, AsyncGuardMixin):
         self._initial_load_started = True
         self.reload_categories()
 
-    def reload_categories(self) -> None:
+    def reload_categories(self, on_loaded: Callable[[], None] | None = None) -> None:
+        """重取分类;``on_loaded`` 在分类落到列表之后、GUI 线程里调用一次(过期请求不调)。"""
         self._categories_request_id += 1
         request_id = self._categories_request_id
+        self._pending_categories_loaded_callback = on_loaded
         self.status_label.setText("加载分类中...")
 
         def run() -> None:
@@ -416,6 +419,7 @@ class PosterGridPage(QWidget, AsyncGuardMixin):
     def _handle_categories_loaded(self, request_id: int, categories) -> None:
         if request_id != self._categories_request_id:
             return
+        callback, self._pending_categories_loaded_callback = self._pending_categories_loaded_callback, None
         self.categories = list(categories)
         self.category_list.clear()
         for category in self.categories:
@@ -429,9 +433,37 @@ class PosterGridPage(QWidget, AsyncGuardMixin):
             (index for index, category in enumerate(self.categories) if category.type_id == target_category_id),
             0,
         )
+        row_changed = self.category_list.currentRow() != target_row
         self.category_list.setCurrentRow(target_row)
         if self._category_layout == "tabs":
             self.category_list.setHidden(True)
+        if not row_changed and self._current_category() is not None:
+            # 选中行没变但分类定义可能变了(如 MDBList 片单增减):筛选值与面板跟着新定义走
+            self._prune_filter_state()
+            self._rebuild_filter_panel()
+        if callback is not None:
+            callback()
+
+    def _prune_filter_state(self) -> None:
+        """丢掉当前分类里已不存在的筛选键与筛选值(分类定义变了之后旧值不再有意义)。"""
+        category = self._current_category()
+        if category is None:
+            return
+        state = self._category_filter_state.setdefault(category.type_id, {})
+        valid_values = {group.key: {option.value for option in group.options} for group in category.filters}
+        for key in list(state):
+            if key not in valid_values or state[key] not in valid_values[key]:
+                del state[key]
+
+    def reload_selected_category(self) -> None:
+        """选中分类的定义变了(筛选项增减):丢掉已不存在的筛选值、重建筛选面板并从第一页重取。"""
+        category = self._current_category()
+        if category is None or self._search_mode:
+            return
+        self._prune_filter_state()
+        self._rebuild_filter_panel()
+        self.current_page = 1
+        self.load_items(category.type_id, 1)
 
     def _current_category(self):
         row = self.category_list.currentRow()

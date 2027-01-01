@@ -39,11 +39,13 @@ from atv_player.bilibili_sponsor import (
     normalize_server,
     sponsor_servers,
 )
+from atv_player.controllers.mdblist_catalog import parse_mdblist_list_ref
 from atv_player.controllers.youtube_category_config import (
     load_youtube_category_config,
     parse_youtube_category_config,
 )
 from atv_player.danmaku.providers.dandan import probe_dandan_server
+from atv_player.metadata.mdblist_client import MDBListClient, MDBListError
 from atv_player.metadata.tmdb_pool import (
     BUILTIN_WORKER_POOL,
     WORKER_POOL_VALUE,
@@ -99,6 +101,7 @@ class _InitialContentSignals(QObject):
     logs_failed = Signal(str)
     tmdb_speed_test_finished = Signal(object)
     dandan_test_finished = Signal(object)
+    mdblist_test_finished = Signal(object)
     sponsor_servers_loaded = Signal(object)
 
 
@@ -143,6 +146,27 @@ def _load_sponsor_servers(signals: _InitialContentSignals) -> None:
 def _test_dandan_server_in_background(signals: _InitialContentSignals, base_url: str) -> None:
     ok, message = probe_dandan_server(get=httpx.get, base_url=base_url)
     _emit_initial_content_signal(signals.dandan_test_finished, (ok, message))
+
+
+def _test_mdblist_in_background(signals: _InitialContentSignals, api_key: str, lists: list[str]) -> None:
+    # 只校验密钥(GET /user)并顺手数一数片单地址能否解析,不逐条访问片单(省配额)。
+    try:
+        account = MDBListClient(api_key).get_user()
+    except MDBListError as exc:
+        _emit_initial_content_signal(signals.mdblist_test_finished, (False, exc.message))
+        return
+    valid = sum(1 for item in lists if parse_mdblist_list_ref(item) is not None)
+    invalid = len(lists) - valid
+    message = f"账户 {account.username}" if account.username else "密钥有效"
+    if account.plan:
+        message += f"({account.plan})"
+    if account.rate_limit_remaining is not None:
+        message += f",剩余请求额度 {account.rate_limit_remaining}"
+    if lists:
+        message += f";片单地址 {valid} 条可用"
+        if invalid:
+            message += f",{invalid} 条无法识别"
+    _emit_initial_content_signal(signals.mdblist_test_finished, (True, message))
 
 
 def _test_tmdb_endpoints_in_background(signals: _InitialContentSignals, api_key: str) -> None:
@@ -339,6 +363,18 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.tmdb_proxy_base_url_edit.setPlaceholderText("例如 https://tmdb.example.com")
         self.bangumi_access_token_edit = QLineEdit()
         self.bangumi_access_token_edit.setPlaceholderText("可选；留空时使用匿名访问")
+        self.mdblist_api_key_edit = QLineEdit()
+        self.mdblist_api_key_edit.setPlaceholderText("在 mdblist.com/preferences/#api 领取；填写后「全球片单」出现 MDBList 片单")
+        self.mdblist_api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.mdblist_test_button = QPushButton("测试连接")
+        self.mdblist_test_status_label = QLabel("")
+        self.mdblist_test_status_label.setWordWrap(True)
+        self._mdblist_test_running = False
+        self.mdblist_lists_edit = QPlainTextEdit()
+        self.mdblist_lists_edit.setPlaceholderText(
+            "每行一条片单地址，例如 https://mdblist.com/lists/snoak/imdb-top-250-movies；留空只有官方趋势榜"
+        )
+        self.mdblist_lists_edit.setFixedHeight(84)
         self.ai_group = QGroupBox("AI 智能功能")
         self.ai_enabled_checkbox = QCheckBox("启用智能搜索")
         self.ai_metadata_enrichment_checkbox = QCheckBox("AI 增强元数据刮削")
@@ -530,6 +566,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self._initial_content_signals.logs_failed.connect(self.log_console.set_status_message)
         self._initial_content_signals.tmdb_speed_test_finished.connect(self._apply_tmdb_speed_results)
         self._initial_content_signals.dandan_test_finished.connect(self._apply_dandan_test_result)
+        self._initial_content_signals.mdblist_test_finished.connect(self._apply_mdblist_test_result)
         self._initial_content_signals.sponsor_servers_loaded.connect(self._apply_sponsor_servers)
         self.logging_enabled_checkbox = self.log_console.logging_enabled_checkbox
         self.cache_group = QGroupBox("缓存管理")
@@ -600,6 +637,8 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.tmdb_api_key_edit.setText(config.metadata_tmdb_api_key)
         self._select_tmdb_endpoint(config.metadata_tmdb_proxy_base_url)
         self.bangumi_access_token_edit.setText(config.metadata_bangumi_access_token)
+        self.mdblist_api_key_edit.setText(config.metadata_mdblist_api_key)
+        self.mdblist_lists_edit.setPlainText("\n".join(config.metadata_mdblist_lists))
         self.ai_enabled_checkbox.setChecked(config.ai_enabled)
         self.ai_metadata_enrichment_checkbox.setChecked(config.ai_metadata_enrichment_enabled)
         self.ai_danmaku_enrichment_checkbox.setChecked(config.ai_danmaku_enrichment_enabled)
@@ -723,6 +762,12 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         metadata_layout.addRow("TMDB 代理地址", self.tmdb_proxy_base_url_edit)
         metadata_layout.addRow("Bangumi Access Token", self.bangumi_access_token_edit)
         metadata_layout.addRow("豆瓣 Cookie", self.douban_cookie_edit)
+        mdblist_key_row = QHBoxLayout()
+        mdblist_key_row.addWidget(self.mdblist_api_key_edit, 1)
+        mdblist_key_row.addWidget(self.mdblist_test_button)
+        metadata_layout.addRow("MDBList API Key", mdblist_key_row)
+        metadata_layout.addRow("MDBList 状态", self.mdblist_test_status_label)
+        metadata_layout.addRow("MDBList 片单", self.mdblist_lists_edit)
         self.metadata_group.setLayout(metadata_layout)
         self.metadata_source_group.setLayout(
             _build_source_checkbox_layout(list(self.metadata_source_checkboxes.values()))
@@ -927,6 +972,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.tmdb_endpoint_combo.currentIndexChanged.connect(self._sync_tmdb_endpoint_inputs)
         self.tmdb_speed_test_button.clicked.connect(self._test_tmdb_endpoints)
         self.dandan_test_button.clicked.connect(self._test_dandan_server)
+        self.mdblist_test_button.clicked.connect(self._test_mdblist)
         self.sponsor_refresh_button.clicked.connect(self._refresh_sponsor_servers)
         self.sponsor_server_combo.currentIndexChanged.connect(self._sync_sponsor_inputs)
         self.settings_tabs.currentChanged.connect(self._sync_sponsor_inputs)
@@ -1020,6 +1066,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             self.m3u_proxy_segment_prefetch_size_edit,
             self.dandan_base_url_edit,
             self.sponsor_server_edit,
+            self.mdblist_api_key_edit,
         ):
             edit.setStyleSheet(line_edit_qss)
             edit.setFixedHeight(42)
@@ -1290,6 +1337,27 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.dandan_test_button.setEnabled(True)
         self.dandan_test_button.setText("测试连接")
         self.dandan_test_status_label.setText(("✅ " if ok else "❌ ") + message)
+
+    def _test_mdblist(self) -> None:
+        if self._mdblist_test_running:
+            return
+        api_key = self.mdblist_api_key_edit.text().strip()
+        if not api_key:
+            self.mdblist_test_status_label.setText("请先填写 MDBList API Key")
+            return
+        lists = [line.strip() for line in self.mdblist_lists_edit.toPlainText().splitlines() if line.strip()]
+        self._mdblist_test_running = True
+        self.mdblist_test_button.setEnabled(False)
+        self.mdblist_test_button.setText("测试中...")
+        self.mdblist_test_status_label.setText("")
+        self._start_background_thread(_test_mdblist_in_background, api_key, lists)
+
+    def _apply_mdblist_test_result(self, result: tuple[bool, str]) -> None:
+        ok, message = result
+        self._mdblist_test_running = False
+        self.mdblist_test_button.setEnabled(True)
+        self.mdblist_test_button.setText("测试连接")
+        self.mdblist_test_status_label.setText(("✅ " if ok else "❌ ") + message)
 
     def _apply_tmdb_speed_results(self, results: list[dict[str, object]]) -> None:
         self._tmdb_speed_test_running = False
@@ -1749,6 +1817,10 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self._config.metadata_tmdb_api_key = self.tmdb_api_key_edit.text().strip()
         self._config.metadata_tmdb_proxy_base_url = self._current_tmdb_proxy_base_url()
         self._config.metadata_bangumi_access_token = self.bangumi_access_token_edit.text().strip()
+        self._config.metadata_mdblist_api_key = self.mdblist_api_key_edit.text().strip()
+        self._config.metadata_mdblist_lists = [
+            line.strip() for line in self.mdblist_lists_edit.toPlainText().splitlines() if line.strip()
+        ]
         (
             self._config.ai_enabled,
             self._config.ai_base_url,

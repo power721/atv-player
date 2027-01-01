@@ -44,6 +44,9 @@ class AppConfig:
     metadata_tmdb_api_key: str = ""
     metadata_tmdb_proxy_base_url: str = ""
     metadata_bangumi_access_token: str = ""
+    # MDBList 片单(「全球片单」的可选分类):个人 API key + 粘贴的片单地址,每行一条
+    metadata_mdblist_api_key: str = ""
+    metadata_mdblist_lists: list[str] = field(default_factory=list)
     network_proxy_mode: str = "direct"
     network_proxy_url: str = ""
     network_proxy_bypass_rules: list[str] = field(default_factory=_default_network_proxy_bypass_rules)
