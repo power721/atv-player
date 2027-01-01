@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
+import pytest
 from PySide6.QtCore import QObject, Signal
 
 import atv_player.ui.main_window as main_window_module
@@ -11,13 +13,15 @@ from atv_player.controllers.player_controller import PlayerController, PlayerSes
 from atv_player.manga import MANGA_VOD_TAG
 from atv_player.models import AppConfig, HistoryRecord, OpenPlayerRequest, PlayItem, VodItem
 from atv_player.ui.main_window import MainWindow
+from atv_player.ui.manga_page_loader import MangaPageLoader
+from atv_player.ui.manga_window import MangaWindow
 from tests.test_main_window_ui import (
     FakeFavoritesController,
     FakeHeatController,
     FakeSpiderController,
     FakeStaticController,
 )
-from tests.test_manga_window_ui import FakePageLoader, pages_of
+from tests.test_manga_window_ui import FakeGet, FakePageLoader, GatedPlaybackLoader, _png_bytes, make_session, pages_of
 
 
 class StubPlayerWindow(QObject):
@@ -257,6 +261,65 @@ def test_manga_reading_progress_history_opens_placeholder_in_manga_window(qtbot,
     assert window.player_window is None
     assert controller.open_calls == ["m1"]
     assert errors == []
+
+
+@pytest.mark.parametrize("layout", ["single_page", "continuous"])
+def test_manga_restart_reads_disk_before_detail_and_keeps_page_during_refresh(
+    qtbot, monkeypatch, tmp_path, layout
+) -> None:
+    window, config, controller = make_main_window(
+        qtbot, monkeypatch, manga_reading_layout=layout, last_active_window="manga",
+        last_playback_source="plugin", last_playback_source_key="7", last_playback_vod_id="m1",
+    )
+    urls = pages_of("c2", 4)
+    chapters = (("c1", "第1话"), ("c2", "第2话"))
+    image = _png_bytes(300, 2400)
+    first_loader = MangaPageLoader(cache_dir=tmp_path, get=FakeGet(dict.fromkeys(urls, image)))
+    first = MangaWindow(controller, config, page_loader=first_loader)
+    qtbot.addWidget(first)
+    first.open_session(make_session(chapters=chapters, resolved=("c2",), pages=4, start_index=1, start_position=1))
+    qtbot.waitUntil(lambda: all(first_loader.cached_image(url) is not None for url in urls))
+    first._shutdown()
+    controller.manga_reports.clear()
+
+    record = HistoryRecord(
+        id=0, key="m1", vod_name="测试漫画", vod_pic="", vod_remarks="第2话",
+        episode=1, episode_url="c2@0@1", position=1400, duration=4000, opening=0, ending=0,
+        speed=1.0, create_time=1, source_kind="spider_plugin", source_key="7", no_sync=True,
+    )
+    get = FakeGet({})
+    fresh = MangaPageLoader(cache_dir=tmp_path, get=get)
+    reader = MangaWindow(controller, config, page_loader=fresh)
+    monkeypatch.setattr(window, "_create_manga_window", lambda: reader)
+    if layout == "single_page":
+        window._open_history_placeholder(replace(record, episode_url="other@0@1"))
+        assert not reader._pages
+        window._open_history_placeholder(replace(record, source_key="8"))
+        assert not reader._pages
+        window._open_history_placeholder(record)
+    else:
+        monkeypatch.setattr(window, "_find_restorable_history_record", lambda **kwargs: record)
+        window._open_restore_placeholder_if_needed()
+    assert reader.session.is_placeholder
+    assert reader._page_index == 1
+    assert reader.layout_combo.currentData() == layout
+    qtbot.waitUntil(lambda: abs(reader._active_view().page_fraction() - 0.4) < 0.005)
+    assert not controller.manga_reports
+    assert get.calls == []
+
+    gate = GatedPlaybackLoader(page_counts={"c2": 4})
+    try:
+        reader.open_session(make_session(chapters=chapters, start_index=1, start_position=1, playback_loader=gate))
+        qtbot.waitUntil(lambda: gate.calls == ["c2"])
+        assert reader._page_index == 1
+        reader._turn_page_to(2)
+        assert reader._page_index == 2
+    finally:
+        gate.gate("c2").set()
+    qtbot.waitUntil(lambda: reader._pages == urls)
+    assert reader._page_index == 2
+    assert controller.manga_reports[-1] == ("m1", 1, 2, 4)
+    assert get.calls == []
 
 
 def _favorite_session(vod_id: str = "m1", source_key: str = "plugin-1") -> PlayerSession:

@@ -33,6 +33,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QComboBox,
     QFrame,
@@ -774,7 +775,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         self.record_list.selectionModel().selectionChanged.connect(lambda *_args: self._sync_action_state())
         # 模型重置会清掉选中但不发 selectionChanged, 按钮状态要另外同步
         self.record_model.modelReset.connect(lambda *_args: self._sync_action_state())
-        self.record_list.doubleClicked.connect(lambda index: self._open_selected(index.row(), 0))
+        self.record_list.clicked.connect(self._handle_record_clicked)
         self.record_list.customContextMenuRequested.connect(self._handle_record_context_menu_requested)
         self.prev_page_button.clicked.connect(self.previous_page)
         self.next_page_button.clicked.connect(self.next_page)
@@ -968,6 +969,10 @@ class HistoryPage(QWidget, AsyncGuardMixin):
             elif watched is self.record_list.viewport():
                 self.record_empty_label.setGeometry(self.record_list.viewport().rect())
         return super().eventFilter(watched, event)
+
+    def _handle_record_clicked(self, index: QModelIndex) -> None:
+        if QApplication.keyboardModifiers() == Qt.KeyboardModifier.NoModifier:
+            self._open_selected(index.row(), 0)
 
     def _handle_record_context_menu_requested(self, pos) -> None:
         index = self.record_list.indexAt(pos)

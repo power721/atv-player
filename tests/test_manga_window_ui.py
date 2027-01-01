@@ -2169,6 +2169,21 @@ def test_page_loader_downloads_with_headers_then_hits_memory_and_disk(qtbot, tmp
     assert len(get.calls) == 1  # 新实例内存为空,命中磁盘
 
 
+def test_cached_chapter_never_downloads_missing_or_corrupt_pages(qtbot, tmp_path) -> None:
+    url = "https://img.example/1.jpg?token=expires"
+    get = FakeGet({url: _png_bytes(40, 60)})
+    loader = MangaPageLoader(cache_dir=tmp_path, get=get)
+    key = page_loader_module.page_cache_key(url)
+    assert not loader.has_cached_page(key)
+    assert loader.load(key) is None
+    loader._cache_path(url).write_bytes(b"broken")
+    assert loader.load(key) is None
+    assert get.calls == []
+    assert loader.load(url).width() == 40
+    assert len(get.calls) == 1
+    assert loader.cached_image(key) is loader.cached_image(url)
+
+
 def test_page_loader_emits_failure_and_never_caches_it(qtbot, tmp_path) -> None:
     url = "https://img.example/missing.jpg"
     get = FakeGet({url: RuntimeError("boom"), "https://img.example/broken.jpg": b"not an image"})

@@ -69,11 +69,25 @@ from PySide6.QtWidgets import (
 
 from atv_player.controllers.player_controller import PlayerSession
 from atv_player.episode_titles import playlist_item_display_title
-from atv_player.manga_library import chapter_key, read_chapters, reading_preferences
+from atv_player.manga_library import (
+    cached_chapter,
+    chapter_digest,
+    chapter_key,
+    read_chapters,
+    reading_preferences,
+    remember_chapter,
+    work_key,
+)
+from atv_player.models import HistoryRecord
 from atv_player.ui.async_guard import AsyncGuardMixin
 from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
 from atv_player.ui.icon_cache import load_icon, tint_icon
-from atv_player.ui.manga_page_loader import MAX_LOOKAHEAD_PAGES, MangaPageLoader
+from atv_player.ui.manga_page_loader import (
+    MAX_LOOKAHEAD_PAGES,
+    MangaPageLoader,
+    is_cache_reference,
+    page_cache_key,
+)
 from atv_player.ui.poster_loader import _decode_image_from_bytes
 from atv_player.ui.theme import (
     build_combobox_popup_qss,
@@ -1737,6 +1751,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_index = 0
         self._page_count = 0
         self._pages: list[str] = []
+        self._cached_chapter: str | None = None
         self._page_headers: dict[str, str] = {}
         self._pending_page = 0
         self._chapter_token = 0
@@ -2302,28 +2317,57 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     # ── 会话 ──────────────────────────────────────────────────────────────
 
+    def resume_cached_chapter(self, record: HistoryRecord) -> None:
+        """详情尚在加载时,按本地历史位置打开上一章的磁盘缓存。"""
+        session = self.session
+        if not session or not session.is_placeholder or not record.no_sync or session.vod.vod_id != record.key:
+            return
+        cached = cached_chapter(session, record)
+        if not cached:
+            return
+        chapter, pages = cached
+        page, offset = divmod(record.position, 1000)
+        if not 0 <= page < len(pages) or not all(map(is_cache_reference, pages)):
+            return
+        if not self._page_loader.has_cached_page(pages[page]):
+            return
+        self._cached_chapter = chapter
+        self._pending_page = page
+        self._resume_fraction = offset / 1000
+        self._display_pages(pages, {})
+
     def open_session(self, session: PlayerSession) -> None:
         self._stop_auto_scroll()
         self._flush_progress()
+        start_index = min(max(0, int(session.start_index)), len(session.playlist) - 1)
+        keep_cached = (
+            self._cached_chapter is not None
+            and self.session is not None and self.session.is_placeholder
+            and not session.is_placeholder and start_index >= 0
+            and work_key(self.session) == work_key(session)
+            and self._cached_chapter == chapter_digest(session, start_index)
+        )
         self._chapter_token += 1
         self.session = session
         self._undo_position = None
         self._read_chapters = read_chapters(session)
         self.current_index = 0
-        self._pages = []
-        self._page_count = 0
-        self._page_index = 0
-        self._pending_page = 0
-        self._resume_fraction = 0.0
+        if not keep_cached:
+            self._cached_chapter = None
+            self._pages = []
+            self._page_count = 0
+            self._page_index = 0
+            self._pending_page = 0
+            self._resume_fraction = 0.0
+            self.page_view.clear()
+            self.continuous_view.clear()
+            self._restore_reading_preferences()
         self._slider_apply_timer.stop()
         # 换了会话:旧会话的在途预取结果按令牌丢弃,这里只需清掉登记。
         self._chapter_prefetches.clear()
         self._prefetch_skipped.clear()
         self._failed_pages.clear()
         self._progress_timer.stop()
-        self.page_view.clear()
-        self.continuous_view.clear()
-        self._restore_reading_preferences()
         title = str(getattr(getattr(session, "vod", None), "vod_name", "") or "").strip()
         self.title_label.setText(title or str(getattr(session, "initial_vod_name", "") or ""))
         self._set_details(getattr(session, "vod", None))
@@ -2333,9 +2377,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._show_chapter_status(str(getattr(session, "initial_log_message", "") or "正在加载详情…"))
             self._update_controls()
             return
-        start_index = min(max(0, int(session.start_index)), len(session.playlist) - 1)
         # start_position_seconds 在漫画会话里就是续读页下标(PlayerController.report_manga_progress)。
-        self._load_chapter(start_index, max(0, int(session.start_position_seconds)), session.manga_page_fraction)
+        self._load_chapter(
+            start_index, max(0, int(session.start_position_seconds)), session.manga_page_fraction, keep_cached=keep_cached
+        )
 
     def _set_details(self, vod) -> None:
         rows = (
@@ -2541,7 +2586,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._render_chapters()
         self._load_chapter(0, 0)
 
-    def _load_chapter(self, index: int, page: int = 0, fraction: float = 0.0) -> None:
+    def _load_chapter(self, index: int, page: int = 0, fraction: float = 0.0, *, keep_cached: bool = False) -> None:
         session = self.session
         if session is None or not (0 <= index < len(session.playlist)):
             return
@@ -2550,21 +2595,24 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._active_view()._tap_timer.stop()
         self._cancel_page_retry()
         self._page_retry_attempts.clear()
-        self._flush_progress()
+        if not keep_cached:
+            self._flush_progress()
         item = session.playlist[index]
         self._mark_chapter(self.current_index, False)
         self.current_index = index
-        self._pending_page = int(page)
-        self._resume_fraction = fraction
+        if not keep_cached:
+            self._cached_chapter = None
+            self._pending_page = int(page)
+            self._resume_fraction = fraction
+            self._pages = []
+            self._page_count = 0
+            self._page_index = 0
         # 章末预取可能正在后台解析这一章:认领它(取走登记),稍后复用结果,不重复请求源站。
         # 只认当前阅读上下文发起的预取,所以要在下面自增章节令牌之前比较。
         pending = self._chapter_prefetches.pop(index, None)
         if pending is not None and pending.token != self._chapter_token:
             pending = None  # 是更早的阅读上下文留下的,不拿来当这一章的结果
         self._chapter_token += 1
-        self._pages = []
-        self._page_count = 0
-        self._page_index = 0
         self._prefetch_skipped.clear()
         self._failed_pages.clear()
         self._mark_chapter(index, True)
@@ -2573,7 +2621,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._show_pages(item)
             return
         token = self._chapter_token
-        self._show_chapter_status("正在加载章节…")
+        if not keep_cached:
+            self._show_chapter_status("正在加载章节…")
         self._update_controls()
 
         def run() -> None:
@@ -2609,8 +2658,17 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._show_pages(item)
 
     def _show_pages(self, item) -> None:
-        self._pages = list(item.manga_pages)
-        self._page_headers = dict(item.headers or {})
+        if self._cached_chapter is not None:
+            # 后台刷新期间可能已翻页,按此刻的位置接上新地址。
+            self._pending_page = self._page_index
+            self._resume_fraction = self._resume_fraction or self._active_view().page_fraction()
+            self._cached_chapter = None
+        remember_chapter(self.session, self.current_index, list(map(page_cache_key, item.manga_pages)))
+        self._display_pages(list(item.manga_pages), dict(item.headers or {}))
+
+    def _display_pages(self, pages: list[str], headers: dict[str, str]) -> None:
+        self._pages = pages
+        self._page_headers = headers
         self._page_count = len(self._pages)
         # _LAST_PAGE = 接在末页(往回翻越过章首);续读页越界(章节更新后页数变少)也落在末页。
         page = self._page_count - 1 if self._pending_page < 0 else min(self._pending_page, self._page_count - 1)
@@ -2932,6 +2990,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.page_slider.update()
 
     def _handle_page_loaded(self, _token: int, url: str, image: QImage | None) -> None:
+        if is_cache_reference(url) and (self._cached_chapter is None or image is None):
+            return
         if image is None:
             self._failed_pages.add(url)
         else:
@@ -3013,6 +3073,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
 
     def _retry_current_page(self) -> None:
         self._cancel_page_retry()
+        if self._cached_chapter is not None:
+            # 仍在读缓存说明失败的是章节解析,重试时保留已显示的页。
+            if self.session is not None and not self.session.is_placeholder:
+                self._active_view().set_status("正在重新加载章节…")
+                self._load_chapter(self.current_index, keep_cached=True)
+            return
         current_url = self._current_page_url()
         if current_url is not None:
             self._page_retry_attempts.pop(current_url, None)
@@ -3176,6 +3242,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._mark_chapter(self.current_index, False)
         self.current_index = target
         item = session.playlist[target]
+        remember_chapter(session, target, list(map(page_cache_key, item.manga_pages)))
         self._pages = list(item.manga_pages)
         self._page_headers = dict(item.headers or {})
         self._page_count = len(self._pages)
@@ -3214,7 +3281,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         链下去每读一章要多打好几次解析请求。下一章还没解析过就先在后台解析,解析完由 _handle_chapter_prefetched 接着补。
         """
         session = self.session
-        if session is None or not self._pages:
+        if session is None or not self._pages or self._cached_chapter is not None:
             return
         seamless = self.layout_combo.currentData() == _MODE_SEAMLESS
         self.continuous_view.can_scroll_back = seamless and self.current_index > 0

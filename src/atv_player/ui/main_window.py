@@ -5977,6 +5977,13 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if placeholder_request is None:
             return
         self._open_player_immediately(placeholder_request, restore_paused_state=True)
+        if self.manga_window is not None and is_manga_vod(placeholder_request.vod):
+            record = self._find_restorable_history_record(
+                playback_id=placeholder_request.source_vod_id,
+                clicked_id=placeholder_request.source_clicked_vod_id,
+            )
+            if record is not None and record.no_sync:
+                self.manga_window.resume_cached_chapter(record)
 
     def _discard_restore_placeholder_and_return_to_main(self) -> None:
         placeholder_window = self._playback_placeholder_window()
@@ -7162,6 +7169,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             source_key=record.source_key,
         )
         self._open_player_immediately(placeholder)
+        if record.no_sync and self.manga_window is not None:
+            self.manga_window.resume_cached_chapter(record)
 
     def open_favorite_detail(self, record: FavoriteRecord) -> None:
         if record.source_kind == "direct_parse":

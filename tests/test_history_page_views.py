@@ -451,7 +451,7 @@ def test_history_page_keeps_selection_when_switching_views(qtbot) -> None:
 
 
 @pytest.mark.parametrize("mode", [HISTORY_VIEW_LIST, HISTORY_VIEW_CARD])
-def test_history_page_double_click_opens_record(qtbot, mode: str) -> None:
+def test_history_page_single_click_opens_record_once(qtbot, mode: str) -> None:
     page = HistoryPage(Controller(), view_mode=mode)
     qtbot.addWidget(page)
     _show_page(qtbot, page)
@@ -462,11 +462,32 @@ def test_history_page_double_click_opens_record(qtbot, mode: str) -> None:
 
     center = _wait_item_laid_out(qtbot, page, 1)
     QTest.mouseClick(page.record_list.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center)
-    assert opened == []
+    assert opened == [records[1]]
     assert page._selected_rows() == [1]
 
     QTest.mouseDClick(page.record_list.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center)
     assert opened == [records[1]]
+
+
+@pytest.mark.parametrize("mode", [HISTORY_VIEW_LIST, HISTORY_VIEW_CARD])
+def test_history_page_multiselect_does_not_open_records(qtbot, mode: str) -> None:
+    page = HistoryPage(Controller(), view_mode=mode)
+    qtbot.addWidget(page)
+    _show_page(qtbot, page)
+    records = [_record(id=index, key=f"k{index}") for index in range(3)]
+    page._render_records(records, 3, page=1)
+    opened: list[HistoryRecord] = []
+    page.open_detail_requested.connect(opened.append)
+
+    viewport = page.record_list.viewport()
+    first = _wait_item_laid_out(qtbot, page, 0)
+    last = _wait_item_laid_out(qtbot, page, 2)
+    QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, first)
+    assert page._selected_rows() == [0]
+    QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, last)
+    assert page._selected_rows() == [0, 1, 2]
+    assert page.delete_button.isEnabled()
+    assert opened == []
 
 
 @pytest.mark.parametrize("mode", [HISTORY_VIEW_LIST, HISTORY_VIEW_CARD])

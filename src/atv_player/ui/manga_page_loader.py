@@ -10,6 +10,7 @@ import heapq
 import itertools
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -60,9 +61,18 @@ def manga_page_cache_dir() -> Path:
     return cache_dir
 
 
+def page_cache_key(image_url: str) -> str:
+    if is_cache_reference(image_url):
+        return image_url
+    return "cache:" + sha256(str(image_url or "").strip().encode("utf-8")).hexdigest()
+
+
+def is_cache_reference(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"cache:[0-9a-f]{64}", value) is not None
+
+
 def manga_page_cache_path(image_url: str) -> Path:
-    digest = sha256(str(image_url or "").strip().encode("utf-8")).hexdigest()
-    return manga_page_cache_dir() / f"{digest}.img"
+    return manga_page_cache_dir() / (page_cache_key(image_url).removeprefix("cache:") + ".img")
 
 
 def prune_manga_page_cache(
@@ -233,8 +243,15 @@ class MangaPageLoader(QObject):
             self._memory_bytes = 0
 
     def cached_image(self, image_url: str) -> QImage | None:
+        key = page_cache_key(image_url)
         with self._lock:
-            return self._memory.get(image_url)
+            return self._memory.get(key)
+
+    def has_cached_page(self, key: str) -> bool:
+        try:
+            return self.cached_image(key) is not None or self._cache_path(key).is_file()
+        except OSError:
+            return False
 
     def cached_bytes(self, image_url: str) -> bytes | None:
         """磁盘缓存里的原始字节(只读缓存,不走网络);没有就返回 None。"""
@@ -275,10 +292,17 @@ class MangaPageLoader(QObject):
         self.loaded.emit(token, image_url, image)
 
     def load(self, image_url: str, headers: dict[str, str] | None = None) -> QImage | None:
-        cached = self._memory_get(image_url)
+        key = page_cache_key(image_url)
+        cached = self._memory_get(key)
         if cached is not None:
             return cached
         data = self._read_disk(image_url)
+        if is_cache_reference(image_url):
+            # 只读本地缓存。缺页、坏图等真实章节带回新地址和请求头后再补。
+            image = _decode_image_from_bytes(data) if data else None
+            if image is not None:
+                self._memory_put(key, image)
+            return image
         cacheable = False
         if data is None:
             data = self._download(image_url, headers)
@@ -298,7 +322,7 @@ class MangaPageLoader(QObject):
             return None
         if cacheable:
             self._write_disk(image_url, data)
-        self._memory_put(image_url, image)
+        self._memory_put(key, image)
         return image
 
     def _download(self, image_url: str, headers: dict[str, str] | None) -> bytes | None:
@@ -351,10 +375,9 @@ class MangaPageLoader(QObject):
                 evicted_key, _ = self._memory.popitem(last=False)
                 self._memory_bytes -= self._memory_sizes.pop(evicted_key)
 
-    def _cache_path(self, image_url: str) -> Path | None:
+    def _cache_path(self, image_url: str) -> Path:
         if self._cache_dir is not None:
-            digest = sha256(str(image_url or "").strip().encode("utf-8")).hexdigest()
-            return self._cache_dir / f"{digest}.img"
+            return self._cache_dir / (page_cache_key(image_url).removeprefix("cache:") + ".img")
         return manga_page_cache_path(image_url)
 
     def _read_disk(self, image_url: str) -> bytes | None:
