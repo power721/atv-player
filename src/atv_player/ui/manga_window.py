@@ -427,7 +427,8 @@ class _ReaderSurface(QWidget):
         self._content_layout.addWidget(self._status_label)
         self._scroll.setWidget(self._content)
         self._viewport = self._scroll.viewport()
-        self.screen_boundary = QWidget(self._viewport)
+        # 放在滚动区域外，滚动视口时不会把旧边界一起拷贝到新位置。
+        self.screen_boundary = QWidget(self)
         self.screen_boundary.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.screen_boundary.setStyleSheet("background: rgba(255, 183, 46, 190)")
         self.screen_boundary.hide()
@@ -601,6 +602,7 @@ class _ReaderSurface(QWidget):
         if watched is self._viewport:
             event_type = event.type()
             if event_type == QEvent.Type.Resize:
+                self.screen_boundary.hide()
                 self._relayout_timer.start()
                 self._place_notice()
                 self._dim_overlay.setGeometry(self._viewport.rect())
@@ -673,7 +675,8 @@ class _ReaderSurface(QWidget):
     def _show_screen_boundary(self, delta: int) -> None:
         # 向下翻时标记上一屏的底边，向上翻时标记顶边。末屏可能只滚动很短距离。
         y = self.viewport_height() - delta if delta > 0 else -delta
-        self.screen_boundary.setGeometry(0, y - 1, self._viewport.width(), 2)
+        edge = self._viewport.mapTo(self, QPoint(0, y - 1))
+        self.screen_boundary.setGeometry(edge.x(), edge.y(), self._viewport.width(), 2)
         self.screen_boundary.show()
         self.screen_boundary.raise_()
         self._boundary_timer.start(850)
@@ -1830,14 +1833,13 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.mini_progress.setAccessibleName("本章阅读进度")
         self.mini_progress.setTextVisible(False)
         self.mini_progress.hide()
-        self.turn_countdown = QProgressBar(self.view_stack)
+        self.turn_countdown = QLabel(self.view_stack)
         self.turn_countdown.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.turn_countdown.setAccessibleName("距下次翻屏剩余时间")
-        self.turn_countdown.setRange(0, 1000)
-        self.turn_countdown.setTextVisible(False)
+        self.turn_countdown.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.turn_countdown.setStyleSheet(
-            "QProgressBar { border: none; background: rgba(0,0,0,90); }"
-            "QProgressBar::chunk { background: #ffb72e; }"
+            "color: white; background: rgba(0, 0, 0, 155);"
+            "border: none; border-radius: 10px; padding: 3px 8px; font-size: 12px;"
         )
         self.turn_countdown.hide()
         self.position_toast = QLabel("", self.view_stack)
@@ -2722,6 +2724,16 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         last = view.page_at(top + view.viewport_height() - 1)
         return any(view._states[i] != "ready" for i in range(view.page_at(top), last + 1))
 
+    def _position_turn_countdown(self) -> None:
+        badge = self.turn_countdown
+        size = badge.sizeHint()
+        badge.setGeometry(
+            max(0, self.view_stack.width() - size.width() - 24),
+            max(0, self.view_stack.height() - size.height() - 14),
+            size.width(),
+            size.height(),
+        )
+
     def _auto_scroll_tick(self) -> None:
         if not self._pages or self._waiting_for_visible_pages():
             self.turn_countdown.hide()
@@ -2740,10 +2752,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 if not view.screen_boundary.isHidden():
                     self.turn_countdown.hide()
                     return
-                self.turn_countdown.setGeometry(0, 0, self.view_stack.width(), 3)
-                self.turn_countdown.setValue(round(1000 * (1 - elapsed / duration)))
-                self.turn_countdown.show()
-                self.turn_countdown.raise_()
+                label = f"{math.ceil(duration - elapsed)} 秒"
+                if self.turn_countdown.isHidden() or self.turn_countdown.text() != label:
+                    self.turn_countdown.setText(label)
+                    self._position_turn_countdown()
+                    self.turn_countdown.show()
+                    self.turn_countdown.raise_()
                 return
             self.turn_countdown.hide()
             # 与空格翻屏相同,保留一成重叠。页底最后一屏也要读完才换页。
@@ -3608,7 +3622,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return True
         if watched is getattr(self, "view_stack", None) and event.type() == QEvent.Type.Resize:
             self._position_toast()
-            self.turn_countdown.resize(self.view_stack.width(), 3)
+            self._position_turn_countdown()
             self._update_mini_progress()
         return super().eventFilter(watched, event)
 

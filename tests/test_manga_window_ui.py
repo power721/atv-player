@@ -3537,6 +3537,19 @@ def test_auto_read_holds_on_long_press_and_deactivation(qtbot, monkeypatch) -> N
     assert view._tap_timer.isActive()
 
 
+def _yellow_bands(window: MangaWindow) -> int:
+    # 实际渲染后检查纯色测试图中黄线的条数，连续像素行算一条。
+    frame = window.view_stack.grab().toImage()
+    bands = 0
+    previous = False
+    for y in range(frame.height()):
+        color = frame.pixelColor(frame.width() // 8, y)  # 避开顶部居中的操作提示
+        yellow = color.red() > 170 and color.green() > 115 and color.blue() < 110
+        bands += int(yellow and not previous)
+        previous = yellow
+    return bands
+
+
 def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
     window, loader, _ = open_window(qtbot, make_session(resolved=("c1",)))
     loader.deliver(pages_of("c1")[0], make_image(400, 2400))
@@ -3548,14 +3561,18 @@ def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
     monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
     window.toggle_auto_scroll()
     window._auto_scroll_tick()
-    assert window.turn_countdown.value() == 1000
+    assert window.turn_countdown.text() == "7 秒"
+    assert window.turn_countdown.width() < 100
+    assert window.turn_countdown.geometry().center().x() > window.view_stack.width() // 2
+    assert _yellow_bands(window) == 0
     now += window._screen_seconds(window._auto_scroll_speed_choice) / 2
     window._auto_scroll_tick()
-    assert window.turn_countdown.value() == 500
+    assert window.turn_countdown.text() == "4 秒"
     now += 5
     window._auto_scroll_tick()
     assert not view.screen_boundary.isHidden()
     assert view.screen_boundary.y() == view.viewport_height() - 101
+    assert _yellow_bands(window) == 1
     now += 0.1
     window._auto_scroll_tick()
     assert window.turn_countdown.isHidden()
@@ -3563,7 +3580,8 @@ def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
     now += 0.9
     window._auto_scroll_tick()
     assert not window.turn_countdown.isHidden()
-    assert window.turn_countdown.value() == 850
+    assert window.turn_countdown.text() == "6 秒"
+    assert _yellow_bands(window) == 0
     window.toggle_auto_scroll()
     assert window.turn_countdown.isHidden()
     bar.setValue(bar.maximum())
@@ -3594,3 +3612,25 @@ def test_auto_read_holds_on_image_tile_without_triggering_tap(qtbot, monkeypatch
         assert not view._tap_timer.isActive()
         assert view._press_pos is None
         window.toggle_auto_scroll()
+
+
+def test_continuous_turns_render_only_one_boundary(qtbot, monkeypatch) -> None:
+    loader = FakePageLoader()
+    window, view = open_continuous_window(qtbot, loader, make_session(resolved=("c1",)))
+    for url in pages_of("c1"):
+        loader.deliver(url, make_image(400, 2400))
+    qtbot.waitUntil(lambda: view._states[0] == "ready" and view._states[1] == "ready")
+    QApplication.processEvents()
+    now = 100.0
+    monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
+    window.toggle_auto_scroll()
+    window._auto_scroll_tick()
+    assert _yellow_bands(window) == 0
+    for _ in range(3):
+        now += 7
+        window._auto_scroll_tick()
+        assert _yellow_bands(window) == 1
+    qtbot.waitUntil(view.screen_boundary.isHidden, timeout=2000)
+    window._auto_scroll_tick()
+    assert _yellow_bands(window) == 0
+    assert window.turn_countdown.isVisible()
