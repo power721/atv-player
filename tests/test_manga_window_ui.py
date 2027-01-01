@@ -3199,3 +3199,41 @@ def test_seamless_prefetch_async_uses_next_chapter_headers_and_stops_on_switch(q
     window.layout_combo.setCurrentIndex(window.layout_combo.findData("continuous"))
     assert view._urls == pages_of("c1")
     assert window.current_index == 0
+
+
+def test_auto_scroll_waits_for_replacement_instead_of_skipping_a_slow_page(qtbot) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",), pages=3))
+    first, second, _ = pages_of("c1", 3)
+    loader.deliver(first, make_image(400, 2400))
+    bar = window.page_view._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 0)
+    bar.setValue(bar.maximum())
+    window.toggle_auto_scroll()
+    window._auto_scroll_tick()
+    assert window._page_index == 1
+    window._auto_scroll_tick()
+    assert window._page_index == 1
+    loader.deliver(second, None)
+    window._auto_scroll_tick()
+    assert window._page_index == 1
+    loader.deliver(second, make_image(400, 2400))
+    qtbot.waitUntil(lambda: 0 < bar.value() < bar.maximum())
+    assert window._auto_scroll_timer.isActive()
+
+
+def test_auto_scroll_waits_for_visible_continuous_pages_only(qtbot) -> None:
+    loader = FakePageLoader()
+    session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), pages=3)
+    window, view = open_continuous_window(qtbot, loader, session)
+    first, second, _ = pages_of("c1", 3)
+    loader.deliver(first, make_image(400, 2400))
+    qtbot.wait(150)
+    bar = view._scroll.verticalScrollBar()
+    bar.setValue(view._top(1) - 100)
+    before = bar.value()
+    window.toggle_auto_scroll()
+    window._auto_scroll_tick()
+    assert bar.value() == before
+    loader.deliver(second, make_image(400, 2400))
+    qtbot.waitUntil(lambda: bar.value() > before)
+    assert window._page_index == 0

@@ -2430,15 +2430,28 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if app is not None:
             app.removeEventFilter(self._auto_scroll_filter)
 
+    def _waiting_for_visible_pages(self) -> bool:
+        if not self._continuous():
+            return self.page_view._image is None or not self.page_view._notice.isHidden()
+        view = self.continuous_view
+        if not view._width or not view._urls:
+            return True
+        top = view._scroll.verticalScrollBar().value()
+        last = view.page_at(top + view.viewport_height() - 1)
+        return any(view._states[i] != "ready" for i in range(view.page_at(top), last + 1))
+
     def _auto_scroll_tick(self) -> None:
-        if not self._pages:
-            return  # 跨章加载中:下一章的页到了接着滚
+        if not self._pages or self._waiting_for_visible_pages():
+            # 保留自动滚动开关,等待时间不计入短页的阅读时间。
+            self._auto_scroll_dwell_since = None
+            self._auto_scroll_carry = 0.0
+            return
         speed = self._auto_scroll_speed()
         self._auto_scroll_carry += speed * _AUTO_SCROLL_INTERVAL_MS / 1000
         step = math.floor(self._auto_scroll_carry)
         self._auto_scroll_carry -= step
         view = self._active_view()
-        if step > 0 and view.scroll_by(step):
+        if step <= 0 or view.scroll_by(step):
             return
         if view.whole_content_in_view():
             # 整页(整章)本来就看得全、没得滚:停满"滚过一屏"的时间再翻,不能一帧一张。
