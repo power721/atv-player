@@ -2337,9 +2337,6 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         session = self.session
         if not session or not self._pages or self._page_index != self._page_count - 1:
             return
-        key = chapter_key(session, self.current_index)
-        if key in self._read_chapters:
-            return
         view = self._active_view()
         scrollbar = view._scroll.verticalScrollBar()
         if self._resume_fraction:
@@ -2351,8 +2348,15 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 return
         elif scrollbar.value() < scrollbar.maximum() or view._image is None or not view._notice.isHidden():
             return
-        self._read_chapters.update(read_chapters(session, finished=key))
-        self._mark_chapter(self.current_index, True)
+        self._record_chapter_read()
+
+    def _record_chapter_read(self) -> None:
+        session = self.session
+        if not session or not self._pages:
+            return
+        key = chapter_key(session, self.current_index)
+        if key not in self._read_chapters:
+            self._read_chapters.update(read_chapters(session, finished=key))
 
     def _mark_chapter(self, index: int, reading: bool) -> None:
         # 方向键只移动列表选中行,阅读标记跟着实际打开的章节走。
@@ -2418,8 +2422,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         ):
             return
         if row != self.current_index or not self._pages:
-            self._remember_jump()
-            self._load_chapter(row, 0)
+            self._jump_to_chapter(row)
 
     def _on_volume_changed(self, index: int) -> None:
         session = self.session
@@ -2697,6 +2700,19 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self._remember_jump()
             self._set_page(index)
 
+    def _jump_to_chapter(self, target: int) -> None:
+        self._remember_jump()
+        # 正文后可能还有广告或预告。主动进入相邻下一章时允许跳过尾页，
+        # 但仅预取到图片、首页尚未显示就切走时不算读过。
+        if target == self.current_index + 1 and self._pages:
+            if self._continuous():
+                first_shown = 0 in self.continuous_view._tiled
+            else:
+                first_shown = self.page_view._image is not None and self.page_view._notice.isHidden()
+            if self._page_index > 0 or first_shown:
+                self._record_chapter_read()
+        self._load_chapter(target, 0)
+
     def _turn_chapter(self, direction: int, *, manual: bool = True) -> bool:
         """上一章/下一章。已在首章或末章(或还没有会话)时返回 False。"""
         session = self.session
@@ -2706,8 +2722,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if not 0 <= target < len(session.playlist):
             return False
         if manual:
-            self._remember_jump()
-        self._load_chapter(target, 0)
+            self._jump_to_chapter(target)
+        else:
+            self._load_chapter(target, 0)
         return True
 
     def _step_chapter(self, direction: int) -> None:

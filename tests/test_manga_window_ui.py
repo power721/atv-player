@@ -3008,7 +3008,46 @@ def test_manga_resume_fraction_survives_delayed_image_in_both_layouts(qtbot) -> 
         window.close()
 
 
-def test_read_chapter_marker_requires_reaching_end_and_survives_reopening(qtbot) -> None:
+def test_manual_next_chapter_marks_read_even_when_skipping_trailing_ads(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"), pages=10)
+    window, loader, _ = open_window(qtbot, session)
+    window._turn_page_to(7)
+    loader.deliver(pages_of("c1", 10)[7], make_image(400, 2400))
+    window.next_chapter_button.click()
+    assert window.chapter_list.item(0).toolTip() == "已读"
+    assert window.chapter_list.item(1).toolTip() == "当前阅读章节"
+
+    reopened, _, _ = open_window(qtbot, make_session(resolved=("c2",), start_index=1))
+    assert reopened.chapter_list.item(0).toolTip() == "已读"
+
+
+def test_next_chapter_from_reversed_list_marks_read_without_scrolling_to_bottom(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"))
+    loader = FakePageLoader()
+    window, view = open_continuous_window(qtbot, loader, session)
+    loader.deliver(pages_of("c1")[0], make_image(400, 2400))
+    qtbot.waitUntil(lambda: 0 in view._tiled)
+    window.reverse_chapters.click()
+    window._on_chapter_clicked(window.chapter_list.item(1))
+    assert window.current_index == 1
+    assert window.chapter_list.item(2).toolTip() == "已读"
+
+
+def test_read_marker_ignores_unrelated_jumps_and_undo(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"))
+    window, loader, _ = open_window(qtbot, session)
+    loader.deliver(pages_of("c1")[0], make_image(400, 2400))
+    window._on_chapter_clicked(window.chapter_list.item(2))
+    assert window.chapter_list.item(0).toolTip() == ""
+    loader.deliver(pages_of("c3")[0], make_image(400, 2400))
+    window.prev_chapter_button.click()
+    assert window.chapter_list.item(2).toolTip() == ""
+    loader.deliver(pages_of("c2")[0], make_image(400, 2400))
+    window._undo_jump()
+    assert window.chapter_list.item(1).toolTip() == ""
+
+
+def test_read_chapter_marker_ignores_prefetch_and_survives_reopening(qtbot) -> None:
     session = make_session(resolved=("c1", "c2", "c3"))
     window, loader, _ = open_window(qtbot, session)
     loader.deliver(pages_of("c1")[1], make_image(400, 2400))
