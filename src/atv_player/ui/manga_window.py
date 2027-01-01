@@ -2732,6 +2732,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             duration = self._screen_seconds(self._auto_scroll_speed_choice)
             elapsed = now - self._auto_scroll_dwell_since
             if elapsed < duration:
+                # 阅读边界消失后再显示剩余时间，计时仍从翻屏时开始。
+                if not view.screen_boundary.isHidden():
+                    self.turn_countdown.hide()
+                    return
                 self.turn_countdown.setGeometry(0, 0, self.view_stack.width(), 3)
                 self.turn_countdown.setValue(round(1000 * (1 - elapsed / duration)))
                 self.turn_countdown.show()

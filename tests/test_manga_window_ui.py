@@ -3556,9 +3556,17 @@ def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
     window._auto_scroll_tick()
     assert not view.screen_boundary.isHidden()
     assert view.screen_boundary.y() == view.viewport_height() - 101
+    now += 0.1
     window._auto_scroll_tick()
+    assert window.turn_countdown.isHidden()
+    qtbot.waitUntil(view.screen_boundary.isHidden, timeout=2000)
+    now += 0.9
+    window._auto_scroll_tick()
+    assert not window.turn_countdown.isHidden()
+    assert window.turn_countdown.value() == 850
     window.toggle_auto_scroll()
     assert window.turn_countdown.isHidden()
-    view.scroll_by_screen(-1)
+    bar.setValue(bar.maximum())
+    assert view.scroll_by_screen(-1)
     assert view.screen_boundary.y() == round(view.viewport_height() * 0.9) - 1
     qtbot.waitUntil(view.screen_boundary.isHidden, timeout=2000)
