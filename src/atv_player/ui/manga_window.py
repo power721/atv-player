@@ -1053,6 +1053,7 @@ class MangaContinuousView(_ReaderSurface):
     def _add_divider(self, title: str) -> None:
         divider = QLabel(title)
         divider.setTextFormat(Qt.TextFormat.PlainText)
+        divider.setToolTip(title)
         divider.setFixedHeight(_CHAPTER_SEPARATOR_HEIGHT)
         divider.setAlignment(Qt.AlignmentFlag.AlignCenter)
         divider.setStyleSheet(f"color: {self._palette.text}; font-weight: bold")
@@ -1828,6 +1829,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     # ── UI 搭建 ───────────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
+        self.windowTitleChanged.connect(self.title_bar().title_label.setToolTip)
         # 右上角"返回主窗口":打开阅读时主窗口是隐藏的,这是最直接的回去入口。
         self._icons_dir = Path(__file__).resolve().parent.parent / "icons"
         self.title_bar_return_button = QPushButton("", self.title_bar())
@@ -2520,8 +2522,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         finished = chapter_key(self.session, index) in self._read_chapters
         tokens = current_theme_manager().tokens_for(current_resolved_theme())
         item.setForeground(QColor(tokens.text_secondary if finished and not reading else tokens.text_primary))
-        item.setToolTip("当前阅读章节" if reading else "已读" if finished else "")
-        item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, item.toolTip())
+        status = "当前阅读章节" if reading else "已读" if finished else ""
+        item.setToolTip(f"{item.text()}\n{status}" if status else item.text())
+        item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, status)
 
     def _locate_current_chapter(self) -> None:
         self.chapter_search.clear()

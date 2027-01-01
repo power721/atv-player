@@ -490,6 +490,22 @@ def test_manga_window_shows_chapter_load_failure_and_recovers_on_another_chapter
     assert window.page_label.text() == "1 / 2"
 
 
+def test_chapter_tooltips_keep_full_titles_when_reading_status_changes(qtbot) -> None:
+    title = "第2话 " + "穿过山谷的列车" * 12
+    session = make_session(
+        chapters=(("c1", "第1话"), ("c2", title)), resolved=("c1", "c2")
+    )
+    window, _, _ = open_window(qtbot, session)
+    item = window.chapter_list.item(1)
+    assert item.toolTip() == title
+    assert item.data(Qt.ItemDataRole.AccessibleDescriptionRole) == ""
+
+    window.next_chapter_button.click()
+    assert item.toolTip() == f"{title}\n当前阅读章节"
+    assert item.data(Qt.ItemDataRole.AccessibleDescriptionRole) == "当前阅读章节"
+    assert title in window.title_bar().title_label.toolTip()
+
+
 def test_manga_window_chapter_list_opens_the_highlighted_chapter_with_enter(qtbot) -> None:
     gated = GatedPlaybackLoader()
     window, _loader, _controller = open_window(qtbot, make_session(playback_loader=gated))
@@ -3119,11 +3135,11 @@ def test_manual_next_chapter_marks_read_even_when_skipping_trailing_ads(qtbot) -
     window._turn_page_to(7)
     loader.deliver(pages_of("c1", 10)[7], make_image(400, 2400))
     window.next_chapter_button.click()
-    assert window.chapter_list.item(0).toolTip() == "已读"
-    assert window.chapter_list.item(1).toolTip() == "当前阅读章节"
+    assert window.chapter_list.item(0).toolTip() == "第1话\n已读"
+    assert window.chapter_list.item(1).toolTip() == "第2话\n当前阅读章节"
 
     reopened, _, _ = open_window(qtbot, make_session(resolved=("c2",), start_index=1))
-    assert reopened.chapter_list.item(0).toolTip() == "已读"
+    assert reopened.chapter_list.item(0).toolTip() == "第1话\n已读"
 
 
 def test_next_chapter_from_reversed_list_marks_read_without_scrolling_to_bottom(qtbot) -> None:
@@ -3135,7 +3151,7 @@ def test_next_chapter_from_reversed_list_marks_read_without_scrolling_to_bottom(
     window.reverse_chapters.click()
     window._on_chapter_clicked(window.chapter_list.item(1))
     assert window.current_index == 1
-    assert window.chapter_list.item(2).toolTip() == "已读"
+    assert window.chapter_list.item(2).toolTip() == "第1话\n已读"
 
 
 def test_read_marker_ignores_unrelated_jumps_and_undo(qtbot) -> None:
@@ -3143,13 +3159,13 @@ def test_read_marker_ignores_unrelated_jumps_and_undo(qtbot) -> None:
     window, loader, _ = open_window(qtbot, session)
     loader.deliver(pages_of("c1")[0], make_image(400, 2400))
     window._on_chapter_clicked(window.chapter_list.item(2))
-    assert window.chapter_list.item(0).toolTip() == ""
+    assert window.chapter_list.item(0).toolTip() == "第1话"
     loader.deliver(pages_of("c3")[0], make_image(400, 2400))
     window.prev_chapter_button.click()
-    assert window.chapter_list.item(2).toolTip() == ""
+    assert window.chapter_list.item(2).toolTip() == "第3话"
     loader.deliver(pages_of("c2")[0], make_image(400, 2400))
     window._undo_jump()
-    assert window.chapter_list.item(1).toolTip() == ""
+    assert window.chapter_list.item(1).toolTip() == "第2话"
 
 
 def test_read_chapter_marker_ignores_prefetch_and_survives_reopening(qtbot) -> None:
@@ -3157,17 +3173,17 @@ def test_read_chapter_marker_ignores_prefetch_and_survives_reopening(qtbot) -> N
     window, loader, _ = open_window(qtbot, session)
     loader.deliver(pages_of("c1")[1], make_image(400, 2400))
     window._turn_chapter(1)
-    assert window.chapter_list.item(0).toolTip() == ""
+    assert window.chapter_list.item(0).toolTip() == "第1话"
     window._jump_page(1)
     loader.deliver(pages_of("c2")[1], make_image(400, 2400))
     scrollbar = window.page_view._scroll.verticalScrollBar()
     qtbot.waitUntil(lambda: scrollbar.maximum() > 0)
     scrollbar.setValue(scrollbar.maximum())
     window._turn_chapter(1)
-    assert window.chapter_list.item(1).toolTip() == "已读"
+    assert window.chapter_list.item(1).toolTip() == "第2话\n已读"
     reopened, _, _ = open_window(qtbot, make_session(resolved=("c1", "c2")))
-    assert reopened.chapter_list.item(1).toolTip() == "已读"
-    assert reopened.chapter_list.item(2).toolTip() == ""
+    assert reopened.chapter_list.item(1).toolTip() == "第2话\n已读"
+    assert reopened.chapter_list.item(2).toolTip() == "第3话"
 
 
 def test_chapter_search_and_sort_keep_the_original_reading_order(qtbot) -> None:
@@ -3390,7 +3406,9 @@ def test_seamless_scroll_reuses_tiles_and_advances_chapter_local_progress(qtbot)
     qtbot.wait(200)
     qtbot.waitUntil(lambda: view._width == view._viewport.width() and not view._relayout_timer.isActive())
     assert view._urls == pages_of("c1") + pages_of("c2")
-    assert view._slot_layouts[2].itemAt(0).widget().text() == "第2话"
+    divider = view._slot_layouts[2].itemAt(0).widget()
+    assert divider.text() == "第2话"
+    assert divider.toolTip() == "第2话"
     bar.setValue(view._top(2) - 80)
     qtbot.waitUntil(lambda: 2 in view._tiled)
     first_tile = view._tiled[2][0]
@@ -3401,7 +3419,7 @@ def test_seamless_scroll_reuses_tiles_and_advances_chapter_local_progress(qtbot)
     assert view._tiled[0][0] is first_tile
     assert bar.value() == 120
     assert view._urls == pages_of("c2") + pages_of("c3")
-    assert window.chapter_list.item(0).toolTip() == "已读"
+    assert window.chapter_list.item(0).toolTip() == "第1话\n已读"
     assert window.page_label.text() == "1 / 2"
     assert controller.reports[-1] == ("m1", 1, 0, 2)
     bar.setValue(view._top(2) + 100)
@@ -3487,7 +3505,9 @@ def test_seamless_backward_wheel_keeps_the_current_image_and_allows_return(qtbot
     assert view._urls == pages_of("c1") + pages_of("c2")
     assert view._tiled[2][0] is original
     assert 0 < view._top(2) - bar.value() < view.viewport_height()
-    assert view._slot_layouts[2].itemAt(0).widget().text() == "第2话"
+    divider = view._slot_layouts[2].itemAt(0).widget()
+    assert divider.text() == "第2话"
+    assert divider.toolTip() == "第2话"
     assert controller.reports[-1] == ("m1", 0, 1, 2)
     bar.setValue(view._top(2) + 90)
     qtbot.waitUntil(lambda: window.current_index == 1)
