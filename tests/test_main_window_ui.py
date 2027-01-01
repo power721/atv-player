@@ -12700,3 +12700,39 @@ def test_main_window_does_not_backfill_youtube_metadata_enhancement(qtbot) -> No
 
     assert prepared.metadata_hydrator is None
     assert prepared.metadata_scrape_service is None
+
+
+def test_global_search_retries_only_failed_sources_while_another_is_pending(qtbot) -> None:
+    class FlakySource(SearchableController):
+        def search_items(self, keyword, page):
+            if not self.search_calls:
+                self.search_calls.append((keyword, page))
+                raise RuntimeError("offline")
+            return super().search_items(keyword, page)
+
+    flaky = FlakySource([_vod("重试成功")], total=1)
+    ok = SearchableController([_vod("正常")], total=1)
+    slow = AsyncKeywordSearchController({"电影": ([], 0)})
+    window = MainWindow(
+        FakeStaticController(), GlobalSearchHistoryController([]), FakePlayerController(), AppConfig(),
+        telegram_controller=flaky, emby_controller=ok, jellyfin_controller=slow,
+        feiniu_controller=SearchableController([]),
+    )
+    qtbot.addWidget(window)
+    window.show()
+    window.global_search_edit.setText("电影")
+    window.global_search_button.click()
+    qtbot.waitUntil(lambda: window.global_search_retry_button.isVisible() and window._global_search_pending_keys == {"jellyfin"})
+    status = window.global_search_status_label
+    assert "1 个失败" in status.text(), window._global_search_failed_keys
+    assert "搜索中" in status.text()
+    assert "电报影视" in window.global_search_retry_button.toolTip()
+    window.global_search_retry_button.click()
+    slow.release("电影")
+    qtbot.waitUntil(lambda: not window._global_search_in_progress)
+    assert "2 个来源有结果" in status.text()
+    assert window.global_search_retry_button.isHidden()
+    assert flaky.search_calls == [("电影", 1)] * 2
+    assert ok.search_calls == slow.search_calls == [("电影", 1)]
+    window._clear_global_search()
+    assert not status.text()

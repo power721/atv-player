@@ -1683,6 +1683,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.heat_recommendations_button = QPushButton("")
         self.global_search_clear_button = QPushButton("清空")
         self.global_search_status_label = QLabel("")
+        self.global_search_retry_button = QPushButton("重试失败来源")
+        self.global_search_retry_button.hide()
+        self.global_search_retry_button.clicked.connect(self._retry_failed_global_search)
         self._global_search_popup: GlobalSearchPopup | None = None
         self._heat_recommendations_dialog: HeatRecommendationsDialog | None = None
         self.startup_plugin_status_label = QLabel("")
@@ -1947,6 +1950,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._connect_async_signal(self._tv_sources_signals.loaded, self._handle_tv_sources_loaded)
         self._global_search_request_id = 0
         self._global_search_pending_keys: set[str] = set()
+        self._global_search_failed_keys: set[str] = set()
+        self._global_search_sources: dict[str, _TabDefinition] = {}
         self._global_search_results: dict[str, _GlobalSearchResult] = {}
         self._global_search_active = False
         self._global_search_in_progress = False
@@ -2152,7 +2157,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         container = QWidget()
         container_layout = QVBoxLayout(container)
         container_layout.addLayout(self.header_layout)
-        container_layout.addWidget(self.global_search_status_label)
+        search_status = QHBoxLayout()
+        search_status.addWidget(self.global_search_status_label, 1)
+        search_status.addWidget(self.global_search_retry_button)
+        container_layout.addLayout(search_status)
         self._home_stack = QStackedWidget()
         self._home_stack.addWidget(self.nav_tabs)
         container_layout.addWidget(self._home_stack)
@@ -5369,8 +5377,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._global_search_in_progress = True
         self._global_search_keyword = keyword
         self._global_search_results = {}
-        self._global_search_pending_keys = {definition.key for definition in searchable}
-        self.global_search_status_label.setText("搜索中...")
+        self._global_search_sources = {definition.key: definition for definition in searchable}
+        self._global_search_failed_keys.clear()
+        self._global_search_pending_keys = set(self._global_search_sources)
+        self._update_global_search_status()
         if self._home_stack.currentWidget() is not self.nav_tabs:
             self.nav_tabs.setNavigationVisible(True)
             self.nav_tabs.setVisible(True)
@@ -5456,20 +5466,49 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return
         initial_request = key in self._global_search_pending_keys
         if initial_request:
+            self._global_search_failed_keys.add(key)
             self._global_search_results.pop(key, None)
             self._refresh_visible_tabs()
             self._finish_global_search_result(key)
 
     def _finish_global_search_result(self, key: str) -> None:
         self._global_search_pending_keys.discard(key)
-        if self._global_search_pending_keys:
-            return
-        self._global_search_in_progress = False
-        if self.nav_tabs.count() > 0:
-            self.global_search_status_label.setText("")
-        else:
-            self.global_search_status_label.setText("无搜索结果")
+        self._global_search_in_progress = bool(self._global_search_pending_keys)
+        self._update_global_search_status()
         self._sync_global_search_action_state()
+
+    def _update_global_search_status(self) -> None:
+        total = len(self._global_search_sources)
+        pending = len(self._global_search_pending_keys)
+        failed = self._global_search_failed_keys
+        # 部分插件只返回页数，统一统计有结果的来源，避免将页数当成条目数。
+        parts = [f"已完成 {total - pending}/{total} 个来源"]
+        if self._global_search_results:
+            parts.append(f"{len(self._global_search_results)} 个来源有结果")
+        elif not pending and not failed:
+            parts.append("无搜索结果")
+        if pending:
+            parts.append(f"{pending} 个搜索中")
+        if failed:
+            parts.append(f"{len(failed)} 个失败")
+        self.global_search_status_label.setText(" · ".join(parts))
+        self.global_search_retry_button.setVisible(bool(failed))
+        failures = "、".join(
+            source.title for key, source in self._global_search_sources.items() if key in failed
+        )
+        self.global_search_retry_button.setToolTip(failures)
+
+    def _retry_failed_global_search(self) -> None:
+        if not self._global_search_active or not self._global_search_failed_keys:
+            return
+        # 只重新请求失败来源，保留同一次搜索尚未返回的请求和已翻页的结果。
+        retry = self._global_search_failed_keys
+        self._global_search_failed_keys = set()
+        self._global_search_pending_keys.update(retry)
+        self._global_search_in_progress = True
+        self._update_global_search_status()
+        for key in retry:
+            self._load_global_search_page(key, 1)
 
     def _clear_global_search(self) -> None:
         if not self._global_search_active and not self.global_search_edit.text().strip():
@@ -5481,6 +5520,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._global_search_keyword = ""
         self._global_search_results = {}
         self._global_search_pending_keys = set()
+        self._global_search_failed_keys.clear()
+        self._global_search_sources.clear()
+        self.global_search_retry_button.hide()
         self.global_search_edit.blockSignals(True)
         self.global_search_edit.clear()
         self.global_search_edit.blockSignals(False)
@@ -5545,7 +5587,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _load_global_search_page(self, key: str, page_number: int) -> None:
         if not self._global_search_active or not self._global_search_keyword:
             return
-        definition = next((item for item in self._all_tab_definitions() if item.key == key), None)
+        definition = self._global_search_sources.get(key)
         if definition is None:
             return
         request_id = self._global_search_request_id
