@@ -3307,3 +3307,40 @@ def test_max_reading_width_applies_to_both_layouts_and_is_saved(qtbot) -> None:
     assert reopened.continuous_view.max_reading_width == 600
     window._set_max_reading_width(0)
     assert window.continuous_view._width == window.continuous_view._viewport.width()
+
+
+def test_undo_slider_jump_restores_drag_start_after_multiple_pauses(qtbot) -> None:
+    window, loader, _ = open_window(qtbot, make_session(resolved=("c1",), pages=30))
+    loader.deliver(pages_of("c1", 30)[0], make_image(400, 2400))
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow)
+    qtbot.wait(150)
+    view = window.page_view
+    view._scroll.verticalScrollBar().setValue(250)
+    slider = window.page_slider
+    slider.setSliderDown(True)
+    slider.setValue(8)
+    qtbot.waitUntil(lambda: window._page_index == 8)
+    slider.setValue(20)
+    slider.setSliderDown(False)
+    assert window._page_index == 20
+    QTest.keyClick(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    qtbot.waitUntil(lambda: window._page_index == 0)
+    qtbot.waitUntil(lambda: view._scroll.verticalScrollBar().value() == 250)
+    assert window._undo_position is None
+
+
+def test_undo_chapter_jump_ignores_normal_reading_and_resets_for_new_work(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"), start_position=1)
+    window, _, _ = open_window(qtbot, session)
+    window._on_chapter_clicked(window.chapter_list.item(2))
+    window._jump_page(1)
+    _find_action(window._build_context_menu(), "撤销跳转 (Ctrl+Z)").trigger()
+    assert (window.current_index, window._page_index) == (0, 1)
+    window._jump_page(1)
+    assert window.current_index == 1
+    assert window._undo_position is None
+    window.next_chapter_button.click()
+    assert window._undo_position is not None
+    window.open_session(make_session(resolved=("c1",)))
+    assert window._undo_position is None

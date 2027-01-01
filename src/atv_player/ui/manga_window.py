@@ -1615,6 +1615,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._chapter_token = 0
         self._anchor_bottom = False
         self._resume_fraction = 0.0
+        self._undo_position: tuple[int, int, float] | None = None
+        self._slider_jump_started = False
         self._read_chapters: set[str] = set()
         # 阅读区外观与自动滚动速度(右键菜单里选);真实值在 _restore_reading_preferences 里从配置读出来。
         self._reader_background = _READER_DEFAULT_BACKGROUND
@@ -1973,6 +1975,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         # 键名写 "PgUp"/"PgDown":"PageUp"/"PageDown" 不是合法键名,会被静默解析成未知键,快捷键永远不触发。
         bindings = (
             ("Ctrl+F", self._focus_chapter_search),
+            ("Ctrl+Z", self._undo_jump),
             ("Left", lambda: self._jump_page(-1)),
             ("PgUp", lambda: self._step_chapter(-1)),
             ("Backspace", lambda: self._turn_page(-1)),
@@ -2165,6 +2168,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._flush_progress()
         self._chapter_token += 1
         self.session = session
+        self._undo_position = None
         self._read_chapters = read_chapters(session)
         self.current_index = 0
         self._pages = []
@@ -2373,6 +2377,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         ):
             return
         if row != self.current_index or not self._pages:
+            self._remember_jump()
             self._load_chapter(row, 0)
 
     def _on_volume_changed(self, index: int) -> None:
@@ -2383,6 +2388,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         self._flush_progress()
         self._pages = []
+        self._undo_position = None
         session.playlist_index = index
         session.playlist = session.playlists[index]
         # 同步分组坐标,续读才能回到同一卷(与播放窗口切线路的坐标口径一致)。
@@ -2398,6 +2404,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if session is None or not (0 <= index < len(session.playlist)):
             return
         self._slider_apply_timer.stop()
+        self._slider_jump_started = False
         self._active_view()._tap_timer.stop()
         self._cancel_page_retry()
         self._page_retry_attempts.clear()
@@ -2619,7 +2626,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if 0 <= target < self._page_count:
             self._set_page(target, bottom=direction < 0)
         elif direction > 0:
-            if not self._turn_chapter(1):
+            if not self._turn_chapter(1, manual=False):
                 self._show_position_toast("已经是最后一页")
         elif self.current_index > 0 and self.layout_combo.currentData() == _MODE_SEAMLESS:
             self._enter_previous_chapter(self.continuous_view.viewport_height())
@@ -2629,11 +2636,27 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         else:
             self._show_position_toast("已经是第一页")
 
+    def _remember_jump(self) -> None:
+        if self._pages:
+            fraction = self._resume_fraction or self._active_view().page_fraction()
+            self._undo_position = (self.current_index, self._page_index, fraction)
+
+    def _undo_jump(self) -> None:
+        if self._undo_position is None:
+            return
+        self._stop_auto_scroll()
+        chapter, page, fraction = self._undo_position
+        self._undo_position = None
+        self._load_chapter(chapter, page, fraction)
+        self._show_position_toast("已返回跳转前的位置")
+
     def _turn_page_to(self, index: int) -> None:
         if self._pages:
+            if index != self._page_index:
+                self._remember_jump()
             self._set_page(index)
 
-    def _turn_chapter(self, direction: int) -> bool:
+    def _turn_chapter(self, direction: int, *, manual: bool = True) -> bool:
         """上一章/下一章。已在首章或末章(或还没有会话)时返回 False。"""
         session = self.session
         if session is None:
@@ -2641,6 +2664,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         target = self.current_index + (1 if direction > 0 else -1)
         if not 0 <= target < len(session.playlist):
             return False
+        if manual:
+            self._remember_jump()
         self._load_chapter(target, 0)
         return True
 
@@ -2661,7 +2686,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._slider_apply_timer.stop()
         value = self.page_slider.value()
         if self._pages and value != self._page_index:
+            if not self._slider_jump_started:
+                self._remember_jump()
+            self._slider_jump_started = self.page_slider.isSliderDown()
             self._set_page(value)
+        if not self.page_slider.isSliderDown():
+            self._slider_jump_started = False
 
     def _set_page(self, index: int, *, report: bool = True, bottom: bool = False) -> None:
         if not self._pages:
@@ -3173,6 +3203,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             )
         )
         menu.addSeparator()
+        undo = menu.addAction("撤销跳转 (Ctrl+Z)", self._undo_jump)
+        undo.setEnabled(self._undo_position is not None)
         menu.addAction("放大 (+)", self.zoom_in_button.click)
         menu.addAction("缩小 (-)", self.zoom_out_button.click)
         menu.addAction("恢复缩放 (0)", self._change_zoom(self.page_view.reset_zoom))
