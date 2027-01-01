@@ -75,6 +75,7 @@ class PlayerSession:
     detail_resolver: Callable[[PlayItem], VodItem | None] | None = None
     resolved_vod_by_id: dict[str, VodItem] = field(default_factory=dict)
     use_local_history: bool = True
+    manga_page_fraction: float = 0.0
     playback_loader: Callable[[PlayItem], PlaybackLoadResult | None] | None = None
     async_playback_loader: bool = False
     detail_action_runner: Callable[[PlayItem, str], list[PlaybackDetailAction]] | None = None
@@ -555,6 +556,10 @@ class PlayerController:
             playlist=active_playlist,
             start_index=start_index,
             start_position_seconds=position_seconds,
+            manga_page_fraction=(
+                max(0, history.position) % self.MANGA_POSITION_UNIT_MS / self.MANGA_POSITION_UNIT_MS
+                if matched_history and history is not None and history.no_sync else 0.0
+            ),
             speed=speed,
             source_kind=source_kind,
             source_key=source_key,
@@ -744,10 +749,11 @@ class PlayerController:
         current_index: int,
         page_index: int,
         page_count: int,
+        page_fraction: float = 0.0,
     ) -> None:
         """漫画阅读进度:只落本地历史,不进多端同步,也不上报追剧进度。
 
-        position/duration 沿用历史记录的毫秒字段,但单位换成页(``页下标 * 1000``),
+        position/duration 沿用历史记录的毫秒字段,但每页占 1000 单位,余数表示页内位置,
         续读时 ``start_position_seconds`` 即页下标,记录页的进度条也直接可用。
         """
         if not (0 <= current_index < len(session.playlist)):
@@ -767,7 +773,8 @@ class PlayerController:
             session,
             current_item,
             history_episode,
-            position_ms=page_index * self.MANGA_POSITION_UNIT_MS,
+            position_ms=page_index * self.MANGA_POSITION_UNIT_MS
+            + min(self.MANGA_POSITION_UNIT_MS - 1, max(0, round(page_fraction * self.MANGA_POSITION_UNIT_MS))),
             speed=1.0,
             opening_seconds=0,
             ending_seconds=0,

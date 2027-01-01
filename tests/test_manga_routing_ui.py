@@ -108,7 +108,7 @@ class RecordingPlayerController(PlayerController):
         kwargs["restore_history"] = False
         return super().create_session(*args, **kwargs)
 
-    def report_manga_progress(self, session, current_index, page_index, page_count) -> None:
+    def report_manga_progress(self, session, current_index, page_index, page_count, page_fraction=0.0) -> None:
         self.manga_reports.append((session.vod.vod_id, current_index, page_index, page_count))
 
 

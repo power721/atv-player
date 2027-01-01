@@ -228,7 +228,7 @@ def test_create_session_resumes_manga_chapter_and_page_from_history() -> None:
         vod_remarks="第2话",
         episode=1,
         episode_url="c2@0@1",
-        position=3000,
+        position=3375,
         opening=0,
         ending=0,
         speed=1.0,
@@ -245,6 +245,11 @@ def test_create_session_resumes_manga_chapter_and_page_from_history() -> None:
 
     assert session.start_index == 1
     assert session.start_position_seconds == 3  # 即续读页下标
+    assert session.manga_page_fraction == 0.375
+    saved = []
+    session.playback_history_saver = saved.append
+    PlayerController(object()).report_manga_progress(session, 1, 3, 12, session.manga_page_fraction)
+    assert saved[0]["position"] == 3375
 
 
 # ── 本地历史库 ────────────────────────────────────────────────────────────

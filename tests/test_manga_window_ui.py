@@ -97,7 +97,8 @@ class RecordingController:
     def __init__(self) -> None:
         self.reports: list[tuple[str, int, int, int]] = []
 
-    def report_manga_progress(self, session, current_index, page_index, page_count) -> None:
+    def report_manga_progress(self, session, current_index, page_index, page_count, page_fraction=0.0) -> None:
+        self.last_fraction = page_fraction
         self.reports.append((session.vod.vod_id, current_index, page_index, page_count))
 
     _flatten_source_groups = PlayerController._flatten_source_groups
@@ -2980,3 +2981,25 @@ def test_reader_export_file_names_drop_unsafe_characters() -> None:
     assert manga_window_module._ensure_image_suffix("/x/page", "WebP 图片 (*.webp)") == "/x/page.webp"
     assert manga_window_module._ensure_image_suffix("/x/page", "") == "/x/page.png"
     assert manga_window_module._ensure_image_suffix("/x/page.jpg", "PNG 图片 (*.png)") == "/x/page.jpg"
+
+
+def test_manga_resume_fraction_survives_delayed_image_in_both_layouts(qtbot) -> None:
+    for layout in ("single", "continuous"):
+        session = make_session(chapters=(("c1", "第1话"),), resolved=("c1",), start_position=1)
+        session.manga_page_fraction = 0.4
+        loader = FakePageLoader()
+        controller = RecordingController()
+        window = MangaWindow(controller, AppConfig(manga_reading_layout=layout), page_loader=loader)
+        qtbot.addWidget(window)
+        window.show()
+        window.open_session(session)
+        assert controller.last_fraction == 0.4
+        view = window._active_view()
+        qtbot.wait(80)
+        loader.deliver(pages_of("c1")[1], make_image(400, 4000))
+        qtbot.waitUntil(lambda: abs(view.page_fraction() - 0.4) < 0.003)
+        view._scroll.verticalScrollBar().setValue(view._scroll.verticalScrollBar().value() + 150)
+        window._flush_progress()
+        assert controller.last_fraction > 0.4
+        assert controller.reports[-1][2] == 1
+        window.close()

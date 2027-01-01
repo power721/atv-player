@@ -674,6 +674,14 @@ class MangaPageView(_ReaderSurface):
         self._mode = mode
         self.relayout()
 
+    def page_fraction(self) -> float:
+        if self._image is None or not self._notice.isHidden():
+            return 0.0
+        return self._scroll.verticalScrollBar().value() / max(1, self._content.minimumHeight())
+
+    def restore_fraction(self, fraction: float) -> None:
+        self._scroll.verticalScrollBar().setValue(round(self._content.minimumHeight() * fraction))
+
     def is_strip(self) -> bool:
         return self._is_strip(self._image)
 
@@ -979,6 +987,16 @@ class MangaContinuousView(_ReaderSurface):
         if bottom:
             return max(top, top + self._heights[index] - self._viewport.height())
         return top
+
+    def page_fraction(self) -> float:
+        if not self._urls or self._sizes[self._current] is None:
+            return 0.0
+        offset = self._scroll.verticalScrollBar().value() - self._top(self._current)
+        return max(0, offset) / max(1, self._heights[self._current])
+
+    def restore_fraction(self, fraction: float) -> None:
+        self._pin = self._top(self._current) + round(self._heights[self._current] * fraction)
+        self._flush_scroll_adjustment()
 
     def step_page(self, direction: int) -> bool:
         """翻到本章上一页的末尾 / 下一页的开头。已在章首或章末返回 False,由宿主跨章。"""
@@ -1345,6 +1363,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._pending_page = 0
         self._chapter_token = 0
         self._anchor_bottom = False
+        self._resume_fraction = 0.0
         # 阅读区外观与自动滚动速度(右键菜单里选);真实值在 _restore_reading_preferences 里从配置读出来。
         self._reader_background = _READER_DEFAULT_BACKGROUND
         self._reader_brightness_level = 100
@@ -1423,6 +1442,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.page_view = MangaPageView()
         self.continuous_view = MangaContinuousView(page_loader=self._page_loader)
         for view in (self.page_view, self.continuous_view):
+            view._scroll.verticalScrollBar().valueChanged.connect(self._schedule_progress)
             view.page_turn_requested.connect(self._turn_page)
             view.chrome_toggle_requested.connect(self.toggle_chrome)
             view.retry_requested.connect(self._retry_current_page)
@@ -1882,7 +1902,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         start_index = min(max(0, int(session.start_index)), len(session.playlist) - 1)
         # start_position_seconds 在漫画会话里就是续读页下标(PlayerController.report_manga_progress)。
-        self._load_chapter(start_index, max(0, int(session.start_position_seconds)))
+        self._load_chapter(start_index, max(0, int(session.start_position_seconds)), session.manga_page_fraction)
 
     def _set_details(self, vod) -> None:
         rows = (
@@ -2011,7 +2031,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._render_chapters()
         self._load_chapter(0, 0)
 
-    def _load_chapter(self, index: int, page: int = 0) -> None:
+    def _load_chapter(self, index: int, page: int = 0, fraction: float = 0.0) -> None:
         session = self.session
         if session is None or not (0 <= index < len(session.playlist)):
             return
@@ -2022,6 +2042,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._mark_chapter(self.current_index, False)
         self.current_index = index
         self._pending_page = int(page)
+        self._resume_fraction = fraction
         # 章末预取可能正在后台解析这一章:认领它(取走登记),稍后复用结果,不重复请求源站。
         # 只认当前阅读上下文发起的预取,所以要在下面自增章节令牌之前比较。
         pending = self._chapter_prefetches.pop(index, None)
@@ -2080,12 +2101,17 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._page_count = len(self._pages)
         # _LAST_PAGE = 接在末页(往回翻越过章首);续读页越界(章节更新后页数变少)也落在末页。
         page = self._page_count - 1 if self._pending_page < 0 else min(self._pending_page, self._page_count - 1)
+        if page != self._pending_page:
+            self._resume_fraction = 0.0
+        self._page_index = page
         at_end = self._pending_page < 0
         if self._continuous():
             self.continuous_view.set_pages(
                 self._pages, self._page_headers, start=page, at_end=at_end, lookahead_count=self._active_lookahead_count
             )
         self._set_page(page, report=False, bottom=at_end)
+        if self._page_loader.cached_image(self._pages[page]) is not None:
+            self._queue_resume()
         self._report_progress()
         self._announce_position()
 
@@ -2260,6 +2286,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         index = min(max(0, int(index)), self._page_count - 1)
         moved = index != self._page_index
         if moved:
+            self._resume_fraction = 0.0
             self._cancel_page_retry()
         self._page_index = index
         # 这一页显示时停在哪头(往回翻落在末尾);图还没到时记着,等图到了再按它落位。
@@ -2308,6 +2335,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._refresh_prefetch_window()
         if self._continuous():
             self.continuous_view.page_loaded(url, image)
+            if image is not None and self._current_page_url() == url:
+                self._queue_resume()
             if image is None and self._current_page_url() == url:
                 self._schedule_page_retry(url)
             return
@@ -2317,6 +2346,20 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             self._schedule_page_retry(url)
             return
         self.page_view.set_image(image, bottom=self._anchor_bottom)
+        self._queue_resume()
+
+    def _queue_resume(self) -> None:
+        if not self._resume_fraction:
+            return
+        token = self._chapter_token
+
+        def restore() -> None:
+            if token == self._chapter_token and self._resume_fraction and self._pages:
+                self._active_view().restore_fraction(self._resume_fraction)
+                self._resume_fraction = 0.0
+
+        # 等图片和滚动区域都已排版,单页模式的页首定位也已执行。
+        QTimer.singleShot(0, self, restore)
 
     def _current_page_url(self) -> str | None:
         if not self._pages:
@@ -2442,6 +2485,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _handle_continuous_page_changed(self, index: int) -> None:
         # 连读靠滚动阅读:视口顶到了哪一页,那一页就是当前页(进度、滑块、跨章预取都跟着它走)。
         if index != self._page_index:
+            self._resume_fraction = 0.0
             self._cancel_page_retry()
         self._page_index = index
         self._prefetch_ahead()
@@ -2905,7 +2949,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if session is None or not self._pages or not (0 <= self.current_index < len(session.playlist)):
             return
         try:
-            self.controller.report_manga_progress(session, self.current_index, self._page_index, self._page_count)
+            fraction = self._resume_fraction or self._active_view().page_fraction()
+            self.controller.report_manga_progress(session, self.current_index, self._page_index, self._page_count, fraction)
         except Exception:  # noqa: BLE001 - 记录续读位置失败不该影响阅读
             logger.exception("Manga progress report failed vod_id=%s", getattr(getattr(session, "vod", None), "vod_id", ""))
 
