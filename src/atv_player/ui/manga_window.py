@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 
+from PIL import Image
 from PySide6.QtCore import (
     QEvent,
     QObject,
@@ -305,10 +306,34 @@ def _capped_width(image_width: int, image_height: int, target_width: int) -> int
     return max(1, round(image_width * scale))
 
 
-def _scaled_tiles(image: QImage, target_width: int) -> list[QImage]:
+def _white_border_rect(image: QImage) -> QRect:
+    """用小图估计四边的近白色留白,每侧最多裁去 15%,保留两像素采样余量。"""
+    width, height = image.width(), image.height()
+    if min(width, height) < 32:
+        return image.rect()
+    sw, sh = min(512, width), min(512, height)
+    sample = image.scaled(sw, sh, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    sample = sample.convertToFormat(QImage.Format.Format_RGBA8888)
+    pixels = Image.frombytes("RGBA", (sw, sh), bytes(sample.constBits()))
+    bounds = pixels.convert("L").point(lambda level: 255 if level < 246 else 0).getbbox()
+    if bounds is None:
+        return image.rect()
+    left, top, right, bottom = bounds
+
+    def margin(blank: int, length: int, samples: int) -> int:
+        return min(length * 15 // 100, max(0, blank - 2) * length // samples)
+
+    return image.rect().adjusted(
+        margin(left, width, sw), margin(top, height, sh),
+        -margin(sw - right, width, sw), -margin(sh - bottom, height, sh),
+    )
+
+
+def _scaled_tiles(image: QImage, target_width: int, region: QRect | None = None) -> list[QImage]:
     """把一页缩放到目标宽度,再按高度切块(各块不超过 _TILE_HEIGHT,避开窗口部件的高度上限)。"""
-    scale = target_width / max(1, image.width())
-    source_height = image.height()
+    region = region if region is not None else image.rect()
+    scale = target_width / max(1, region.width())
+    source_height = region.height()
     total_height = max(1, round(source_height * scale))
     tile_count = max(1, math.ceil(total_height / _TILE_HEIGHT))
     tiles: list[QImage] = []
@@ -317,11 +342,11 @@ def _scaled_tiles(image: QImage, target_width: int) -> list[QImage]:
         # 分块高度定在缩放后的坐标系里:各块严格不超过上限,合计恰为整页高度。
         tile_height = min(_TILE_HEIGHT, total_height - tile_index * _TILE_HEIGHT)
         bottom = source_height if tile_index == tile_count - 1 else min(source_height, round((tile_index + 1) * _TILE_HEIGHT / scale))
-        if tile_count == 1:
+        if tile_count == 1 and region == image.rect():
             # 只有一块时直接缩放原图,省掉一次整页拷贝(大页解码后有二三十 MB)。
             source = image
         else:
-            source = image.copy(QRect(0, top, image.width(), bottom - top))
+            source = image.copy(QRect(region.x(), region.y() + top, region.width(), bottom - top))
         tiles.append(
             source.scaled(target_width, tile_height, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
         )
@@ -351,6 +376,8 @@ class _ReaderSurface(QWidget):
         super().__init__(parent)
         self._zoom = 1.0
         self.max_reading_width = 0
+        self.crop_borders = False
+        self._crop_rects: dict[int, QRect] = {}
         self._magnified = False
         self._tap_timer = QTimer(self)
         self._tap_timer.setSingleShot(True)
@@ -422,6 +449,16 @@ class _ReaderSurface(QWidget):
     @property
     def zoom(self) -> float:
         return self._zoom
+
+    def _image_region(self, image: QImage) -> QRect:
+        if not self.crop_borders:
+            return image.rect()
+        key = image.cacheKey()
+        if key not in self._crop_rects:
+            if len(self._crop_rects) >= 128:
+                self._crop_rects.clear()
+            self._crop_rects[key] = _white_border_rect(image)
+        return self._crop_rects[key]
 
     def _reading_width(self) -> int:
         width = self._viewport.width()
@@ -808,8 +845,9 @@ class MangaPageView(_ReaderSurface):
             mode = _MODE_FIT_WIDTH if self._mode == _MODE_AUTO else self._mode
         else:
             mode = _MODE_FIT_WINDOW if self._mode == _MODE_AUTO else self._mode
-        source_width = max(1, image.width())
-        source_height = max(1, image.height())
+        region = self._image_region(image)
+        source_width = max(1, region.width())
+        source_height = max(1, region.height())
         if mode == _MODE_FIT_WIDTH:
             scale = available_width / source_width
         else:
@@ -826,11 +864,12 @@ class MangaPageView(_ReaderSurface):
     def _is_strip(self, image: QImage | None) -> bool:
         if image is None or image.width() <= 0:
             return False
-        return image.height() >= image.width() * _STRIP_ASPECT_RATIO
+        region = self._image_region(image)
+        return region.height() >= region.width() * _STRIP_ASPECT_RATIO
 
     def _build_tiles(self, image: QImage, target_width: int) -> None:
         self._clear_tiles()
-        for scaled in _scaled_tiles(image, target_width):
+        for scaled in _scaled_tiles(image, target_width, self._image_region(image)):
             tile = _tile_label(scaled)
             self._content_layout.addWidget(tile)
             self._tiles.append(tile)
@@ -1345,7 +1384,8 @@ class MangaContinuousView(_ReaderSurface):
     # ── 加载与渲染 ────────────────────────────────────────────────────────
 
     def _mark_ready(self, index: int, image: QImage) -> None:
-        self._sizes[index] = (max(1, image.width()), max(1, image.height()))
+        region = self._image_region(image)
+        self._sizes[index] = (max(1, region.width()), max(1, region.height()))
         self._states[index] = "ready"
 
     def _absorb_cached(self) -> None:
@@ -1433,7 +1473,7 @@ class MangaContinuousView(_ReaderSurface):
                 return
         size = self._sizes[index]
         page_width = _capped_width(size[0], size[1], self._page_width(index)) if size else self._width
-        tiles = [_tile_label(scaled) for scaled in _scaled_tiles(image, page_width)]
+        tiles = [_tile_label(scaled) for scaled in _scaled_tiles(image, page_width, self._image_region(image))]
         for tile in tiles:
             self._slot_layouts[index].addWidget(tile)
         self._tiled[index] = tiles
@@ -1930,6 +1970,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         width = prefs.get("max_width", 0)
         for view in (self.page_view, self.continuous_view):
             view.max_reading_width = width if width in _READING_WIDTHS else 0
+            view.crop_borders = prefs.get("crop_borders") is True
         layout = str(prefs.get("layout", getattr(self.config, "manga_reading_layout", _MODE_CONTINUOUS)))
         if layout not in {_LAYOUT_SINGLE, _MODE_CONTINUOUS, _MODE_SEAMLESS}:
             layout = _MODE_CONTINUOUS
@@ -2861,6 +2902,23 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self._set_page(self._page_index, report=False)
         self._save_reading_preferences()
 
+    def _set_crop_borders(self, enabled: bool) -> None:
+        fraction = self._active_view().page_fraction()
+        self.page_view.crop_borders = enabled
+        self.continuous_view.crop_borders = enabled
+        self.page_view._tiles_key = None
+        if self._continuous() and self._pages:
+            view = self.continuous_view
+            for index in list(view._tiled):
+                view._release(index)
+            view._sizes = [None] * len(view._urls)
+            view.relayout()
+        else:
+            self.page_view.relayout()
+        if fraction:
+            self._active_view().restore_fraction(fraction)
+        self._save_reading_preferences()
+
     def _set_max_reading_width(self, width: int) -> None:
         # 限制适应宽度时的基准尺寸,手动缩放仍可放大查看细节。
         fraction = self.page_view.page_fraction()
@@ -2887,6 +2945,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 "zoom": self.page_view.zoom,
                 "mini_progress": self._mini_progress_enabled,
                 "max_width": self.page_view.max_reading_width,
+                "crop_borders": self.page_view.crop_borders,
             })
         elif self.config is not None:
             self.config.manga_reading_layout = layout
@@ -3203,6 +3262,10 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             )
         )
         menu.addSeparator()
+        crop = menu.addAction("自动裁剪白边")
+        crop.setCheckable(True)
+        crop.setChecked(self.page_view.crop_borders)
+        crop.toggled.connect(self._set_crop_borders)
         undo = menu.addAction("撤销跳转 (Ctrl+Z)", self._undo_jump)
         undo.setEnabled(self._undo_position is not None)
         menu.addAction("放大 (+)", self.zoom_in_button.click)

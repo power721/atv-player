@@ -3344,3 +3344,35 @@ def test_undo_chapter_jump_ignores_normal_reading_and_resets_for_new_work(qtbot)
     assert window._undo_position is not None
     window.open_session(make_session(resolved=("c1",)))
     assert window._undo_position is None
+
+
+def test_white_border_detection_preserves_blank_pages_and_limits_aggressive_cuts() -> None:
+    image = make_image(200, 400)
+    assert manga_window_module._white_border_rect(image) == image.rect()
+    image.setPixelColor(100, 200, QColor("black"))
+    rect = manga_window_module._white_border_rect(image)
+    assert (rect.width(), rect.height()) == (140, 280)
+    image.fill(Qt.GlobalColor.black)
+    assert manga_window_module._white_border_rect(image) == image.rect()
+
+
+def test_crop_white_borders_is_optional_persisted_and_preserves_original_for_export(qtbot) -> None:
+    session = make_session(resolved=("c1",))
+    window, loader, _ = open_window(qtbot, session)
+    image = make_image(200, 400)
+    painter = manga_window_module.QPainter(image)
+    painter.fillRect(20, 20, 160, 360, QColor("black"))
+    painter.end()
+    loader.deliver(pages_of("c1")[0], image)
+    assert window.page_view._image_region(image) == image.rect()
+    _find_action(window._build_context_menu(), "自动裁剪白边").trigger()
+    rect = window.page_view._image_region(image)
+    assert (rect.x(), rect.y(), rect.width(), rect.height()) == (18, 18, 164, 364)
+    assert window._page_image_for_export(0).rect() == image.rect()
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData("continuous"))
+    assert window.continuous_view._sizes[0] == (164, 364)
+    reopened, _, _ = open_window(qtbot, session)
+    assert reopened.continuous_view.crop_borders
+    window._set_crop_borders(False)
+    assert window.continuous_view._sizes[0] == (200, 400)
+    assert loader.requests.count(pages_of("c1")[0]) == 1
