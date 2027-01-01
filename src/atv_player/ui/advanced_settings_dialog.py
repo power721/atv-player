@@ -588,7 +588,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.subtitle_opensubtitles_api_key_edit.setText(
             config.subtitle_opensubtitles_api_key
         )
-        self.danmaku_line_count_spinbox.setValue(config.preferred_danmaku_line_count)
+        self.danmaku_line_count_spinbox.setValue(config.default_danmaku_line_count)
         self.danmaku_blocked_words_edit.setPlainText("\n".join(config.danmaku_blocked_words))
         self.danmaku_duplicate_window_spinbox.setValue(config.danmaku_duplicate_window_minutes)
         self.danmaku_convert_top_bottom_checkbox.setChecked(config.danmaku_convert_top_bottom_to_scroll)
@@ -1737,7 +1737,10 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             for provider_id, checkbox in self.metadata_source_checkboxes.items()
             if not checkbox.isChecked()
         ]
-        self._config.preferred_danmaku_line_count = self.danmaku_line_count_spinbox.value()
+        default_lines = self.danmaku_line_count_spinbox.value()
+        if default_lines != self._config.default_danmaku_line_count:
+            self._config.default_danmaku_line_count = default_lines
+            self._config.preferred_danmaku_line_count = default_lines
         words = [line.strip() for line in self.danmaku_blocked_words_edit.toPlainText().splitlines()]
         self._config.danmaku_blocked_words = list(dict.fromkeys(word for word in words if word))
         self._config.danmaku_duplicate_window_minutes = self.danmaku_duplicate_window_spinbox.value()

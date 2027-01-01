@@ -3880,7 +3880,7 @@ def test_player_window_saves_and_resets_danmaku_readability_settings(qtbot) -> N
 
 
 def test_player_window_danmaku_toggle_preserves_default_line_count(qtbot, monkeypatch) -> None:
-    config = AppConfig(preferred_danmaku_line_count=4)
+    config = AppConfig(default_danmaku_line_count=4, preferred_danmaku_line_count=4)
     window = PlayerWindow(FakePlayerController(), config=config)
     qtbot.addWidget(window)
     monkeypatch.setattr(window, "_current_play_item_danmaku_xml", lambda: "<i/>")
@@ -20571,7 +20571,8 @@ def test_player_window_uses_saved_off_danmaku_preference_on_open_session(qtbot) 
     assert window.danmaku_combo.currentText() == "关闭"
 
 
-def test_player_window_uses_saved_danmaku_line_count_on_open_session(qtbot) -> None:
+@pytest.mark.parametrize(("line_count", "label"), [(3, "弹幕"), (8, "8行")])
+def test_player_window_uses_saved_danmaku_line_count_on_open_session(qtbot, line_count, label) -> None:
     class FakeVideo:
         def __init__(self) -> None:
             self.loaded_danmaku_paths: list[str] = []
@@ -20622,7 +20623,7 @@ def test_player_window_uses_saved_danmaku_line_count_on_open_session(qtbot) -> N
     )
     window = PlayerWindow(
         FakePlayerController(),
-        config=AppConfig(preferred_danmaku_enabled=True, preferred_danmaku_line_count=8),
+        config=AppConfig(default_danmaku_line_count=3, preferred_danmaku_line_count=line_count),
     )
     qtbot.addWidget(window)
     window.video = FakeVideo()
@@ -20630,7 +20631,17 @@ def test_player_window_uses_saved_danmaku_line_count_on_open_session(qtbot) -> N
     window.open_session(session)
 
     assert len(window.video.loaded_danmaku_paths) == 1
-    assert window.danmaku_combo.currentText() == "8行"
+    assert window.danmaku_combo.currentText() == label
+    assert window._danmaku_line_count == line_count
+
+    window.danmaku_combo.setCurrentText("1行")
+    assert window.danmaku_combo.currentText() == "1行"
+    assert window._danmaku_line_count == 1
+    window.danmaku_combo.setCurrentText("弹幕")
+    assert window._danmaku_line_count == 3
+    assert window.config.preferred_danmaku_line_count == 3
+    window.danmaku_combo.setCurrentText("3行")
+    assert window.danmaku_combo.currentText() == "弹幕"
 
 
 def test_player_window_defaults_invalid_saved_danmaku_line_count_on_open_session(qtbot) -> None:
@@ -21863,7 +21874,8 @@ def test_player_window_loads_danmaku_after_async_resolution_completes(qtbot) -> 
     assert window.danmaku_combo.currentText() == "弹幕"
 
 
-def test_player_window_applies_saved_danmaku_line_count_after_async_resolution(qtbot) -> None:
+@pytest.mark.parametrize(("default_lines", "label"), [(1, "3行"), (3, "弹幕")])
+def test_player_window_applies_saved_danmaku_line_count_after_async_resolution(qtbot, default_lines, label) -> None:
     class FakeVideo:
         def __init__(self) -> None:
             self.loaded_danmaku_paths: list[str] = []
@@ -21917,7 +21929,7 @@ def test_player_window_applies_saved_danmaku_line_count_after_async_resolution(q
     )
     window = PlayerWindow(
         FakePlayerController(),
-        config=AppConfig(preferred_danmaku_enabled=True, preferred_danmaku_line_count=3),
+        config=AppConfig(default_danmaku_line_count=default_lines, preferred_danmaku_line_count=3),
     )
     qtbot.addWidget(window)
     window.video = FakeVideo()
@@ -21928,7 +21940,8 @@ def test_player_window_applies_saved_danmaku_line_count_after_async_resolution(q
     session.playlist[0].danmaku_pending = False
 
     _spin_until(lambda: len(window.video.loaded_danmaku_paths) == 1)
-    assert window.danmaku_combo.currentText() == "3行"
+    assert window.danmaku_combo.currentText() == label
+    assert window._danmaku_line_count == 3
 
 
 def test_player_window_auto_loads_cached_danmaku_after_restart_with_manual_override(qtbot, monkeypatch, tmp_path) -> None:

@@ -23,6 +23,14 @@ def _default_network_proxy_bypass_rules() -> list[str]:
     ]
 
 
+def normalize_danmaku_line_count(value: object) -> int:
+    try:
+        normalized = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return max(1, min(normalized, 10))
+
+
 @dataclass(slots=True)
 class AppConfig:
     base_url: str = "http://127.0.0.1:4567"
@@ -121,6 +129,7 @@ class AppConfig:
     player_related_expanded: bool | None = None
     preferred_parse_key: str = ""
     preferred_danmaku_enabled: bool = True
+    default_danmaku_line_count: int = 1
     preferred_danmaku_line_count: int = 1
     preferred_danmaku_render_mode: str = "static"
     preferred_danmaku_color_mode: str = "source"

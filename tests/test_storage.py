@@ -1874,6 +1874,17 @@ def test_settings_repository_migrates_missing_global_search_hot_source_column(tm
     assert repo.load_config().global_search_hot_source == "360"
 
 
+def test_settings_repository_migrates_saved_danmaku_line_count_to_default(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.db"
+    repo = SettingsRepository(db_path)
+    repo.save_config(AppConfig(preferred_danmaku_line_count=3))
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("ALTER TABLE app_config DROP COLUMN default_danmaku_line_count")
+
+    migrated = SettingsRepository(db_path).load_config()
+    assert migrated.default_danmaku_line_count == migrated.preferred_danmaku_line_count == 3
+
+
 def test_settings_repository_round_trip_persists_preferred_danmaku_fields(tmp_path: Path) -> None:
     db_path = tmp_path / "app.db"
     repo = SettingsRepository(db_path)
@@ -1884,6 +1895,7 @@ def test_settings_repository_round_trip_persists_preferred_danmaku_fields(tmp_pa
         token="token-123",
         vod_token="vod-123",
         preferred_danmaku_enabled=False,
+        default_danmaku_line_count=3,
         preferred_danmaku_line_count=4,
     )
 
@@ -1891,6 +1903,7 @@ def test_settings_repository_round_trip_persists_preferred_danmaku_fields(tmp_pa
     saved = repo.load_config()
 
     assert saved.preferred_danmaku_enabled is False
+    assert saved.default_danmaku_line_count == 3
     assert saved.preferred_danmaku_line_count == 4
     assert saved == config
 

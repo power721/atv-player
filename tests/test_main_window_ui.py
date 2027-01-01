@@ -8472,10 +8472,14 @@ def test_advanced_settings_dialog_saves_default_danmaku_line_count(qtbot) -> Non
     dialog.save_button.click()
 
     assert saved == [6]
+    assert config.default_danmaku_line_count == 6
     assert config.preferred_danmaku_enabled is False
+    config.preferred_danmaku_line_count = 2
     reopened = AdvancedSettingsDialog(config, save_config=lambda: None)
     qtbot.addWidget(reopened)
     assert reopened.danmaku_line_count_spinbox.value() == 6
+    reopened.save_button.click()
+    assert config.preferred_danmaku_line_count == 2
 
 
 def test_advanced_settings_dialog_populates_danmaku_cleaning(qtbot) -> None:

@@ -10,7 +10,7 @@ import uuid
 
 from atv_player.bilibili_sponsor import DEFAULT_SPONSOR_SERVER, normalize_server
 from atv_player.metadata.tmdb_pool import canonicalize_mirror_value
-from atv_player.models import AppConfig, AppIdentity
+from atv_player.models import AppConfig, AppIdentity, normalize_danmaku_line_count
 from atv_player.source_preferences import (
     VALID_DANMAKU_PROVIDER_IDS,
     VALID_METADATA_PROVIDER_IDS,
@@ -56,14 +56,6 @@ _DEFAULT_NETWORK_PROXY_BYPASS_RULES = [
     "192.168.0.0/16",
     ".local",
 ]
-
-
-def _normalize_danmaku_line_count(value: object) -> int:
-    try:
-        normalized = int(value)
-    except (TypeError, ValueError):
-        return 1
-    return max(1, min(normalized, 10))
 
 
 def _normalize_danmaku_blocked_words(value: object) -> list[str]:
@@ -630,6 +622,7 @@ class SettingsRepository:
                     player_related_expanded INTEGER,
                     preferred_parse_key TEXT NOT NULL DEFAULT '',
                     preferred_danmaku_enabled INTEGER NOT NULL DEFAULT 1,
+                    default_danmaku_line_count INTEGER NOT NULL DEFAULT 1,
                     preferred_danmaku_line_count INTEGER NOT NULL DEFAULT 1,
                     preferred_danmaku_render_mode TEXT NOT NULL DEFAULT 'static',
                     preferred_danmaku_color_mode TEXT NOT NULL DEFAULT 'source',
@@ -996,6 +989,11 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN preferred_danmaku_line_count INTEGER NOT NULL DEFAULT 1"
                 )
+            if "default_danmaku_line_count" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN default_danmaku_line_count INTEGER NOT NULL DEFAULT 1"
+                )
+                conn.execute("UPDATE app_config SET default_danmaku_line_count = preferred_danmaku_line_count")
             if "preferred_danmaku_render_mode" not in columns:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN preferred_danmaku_render_mode TEXT NOT NULL DEFAULT 'static'"
@@ -1244,6 +1242,7 @@ class SettingsRepository:
                     player_related_expanded,
                     preferred_parse_key,
                     preferred_danmaku_enabled,
+                    default_danmaku_line_count,
                     preferred_danmaku_line_count,
                     preferred_danmaku_render_mode,
                     preferred_danmaku_color_mode,
@@ -1281,7 +1280,7 @@ class SettingsRepository:
                 )
                     VALUES (
                     1, 'http://127.0.0.1:4567', '', '', '', 'system', 1, 1, 1, '[]', '[]', 0, 0, '[]', '', '', '', '', 'direct', '', '["localhost","127.0.0.1","::1","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",".local"]', '', 1080, 'vp9', '', '', '', '', 'builtin', '', '', 0, '', 'auto', 512, 1, 2048, 'auto-safe', 15, 20, '', '', 0, 1, 1, 0, 2, 'smart', 1, 1, '/', 'main', 'browse', '', '', '', '', '',
-                    0, 100, 0, 0, 1, 0, 0, 1, NULL, '', 1, 1, 'static', 'source', '#FFFFFF', 'top', 1.0, 32, 85, 'strong',
+                    0, 100, 0, 0, 1, 0, 0, 1, NULL, '', 1, 1, 1, 'static', 'source', '#FFFFFF', 'top', 1.0, 32, 85, 'strong',
                     NULL, NULL, NULL, NULL, NULL, 'douban', '', '', '', '[]', '360', 0, '', '', '', 30, 1, 1, 1, 1, 'poster', 1, 0, 0, 'browse'
                 )
                 ON CONFLICT(id) DO NOTHING
@@ -1412,6 +1411,7 @@ class SettingsRepository:
                     player_related_expanded,
                     preferred_parse_key,
                     preferred_danmaku_enabled,
+                    default_danmaku_line_count,
                     preferred_danmaku_line_count,
                     preferred_danmaku_render_mode,
                     preferred_danmaku_color_mode,
@@ -1541,6 +1541,7 @@ class SettingsRepository:
             player_related_expanded,
             preferred_parse_key,
             preferred_danmaku_enabled,
+            default_danmaku_line_count,
             preferred_danmaku_line_count,
             preferred_danmaku_render_mode,
             preferred_danmaku_color_mode,
@@ -1706,7 +1707,8 @@ class SettingsRepository:
             ),
             preferred_parse_key=preferred_parse_key,
             preferred_danmaku_enabled=bool(preferred_danmaku_enabled),
-            preferred_danmaku_line_count=_normalize_danmaku_line_count(preferred_danmaku_line_count),
+            default_danmaku_line_count=normalize_danmaku_line_count(default_danmaku_line_count),
+            preferred_danmaku_line_count=normalize_danmaku_line_count(preferred_danmaku_line_count),
             preferred_danmaku_render_mode=_normalize_danmaku_render_mode(preferred_danmaku_render_mode),
             preferred_danmaku_color_mode=_normalize_danmaku_color_mode(preferred_danmaku_color_mode),
             preferred_danmaku_uniform_color=_normalize_danmaku_uniform_color(preferred_danmaku_uniform_color),
@@ -1852,6 +1854,7 @@ class SettingsRepository:
                     player_related_expanded = ?,
                     preferred_parse_key = ?,
                     preferred_danmaku_enabled = ?,
+                    default_danmaku_line_count = ?,
                     preferred_danmaku_line_count = ?,
                     preferred_danmaku_render_mode = ?,
                     preferred_danmaku_color_mode = ?,
@@ -2008,7 +2011,8 @@ class SettingsRepository:
                     ),
                     config.preferred_parse_key,
                     int(config.preferred_danmaku_enabled),
-                    _normalize_danmaku_line_count(config.preferred_danmaku_line_count),
+                    normalize_danmaku_line_count(config.default_danmaku_line_count),
+                    normalize_danmaku_line_count(config.preferred_danmaku_line_count),
                     _normalize_danmaku_render_mode(config.preferred_danmaku_render_mode),
                     _normalize_danmaku_color_mode(config.preferred_danmaku_color_mode),
                     _normalize_danmaku_uniform_color(config.preferred_danmaku_uniform_color),

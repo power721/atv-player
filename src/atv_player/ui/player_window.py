@@ -153,6 +153,7 @@ from atv_player.models import (
     VodItem,
     VodRelatedEntry,
     YtdlpAudioTrackOption,
+    normalize_danmaku_line_count,
 )
 from atv_player.episode_titles import normalize_episode_title_text, playlist_has_title_variants, playlist_item_display_title
 from atv_player.log_store import AppLogEvent
@@ -9307,14 +9308,11 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return True
         return bool(getattr(self.config, "preferred_danmaku_enabled", True))
 
+    def _default_danmaku_line_count(self) -> int:
+        return normalize_danmaku_line_count(getattr(self.config, "default_danmaku_line_count", 1))
+
     def _preferred_danmaku_line_count(self) -> int:
-        if self.config is None:
-            return 1
-        try:
-            value = int(getattr(self.config, "preferred_danmaku_line_count", 1))
-        except (TypeError, ValueError):
-            return 1
-        return max(1, min(value, 10))
+        return normalize_danmaku_line_count(getattr(self.config, "preferred_danmaku_line_count", 1))
 
     def _preferred_danmaku_render_mode(self) -> str:
         if self.config is None:
@@ -9388,12 +9386,14 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         if self._mini_player_suppresses_danmaku() or not self._preferred_danmaku_enabled():
             return 1
         line_count = self._preferred_danmaku_line_count()
-        return 0 if line_count == 1 else line_count + 1
+        return 0 if line_count == self._default_danmaku_line_count() else line_count + 1
 
     def _danmaku_line_count_from_combo_index(self, index: int) -> int:
-        if index in (0, 1):
+        if index == 0:
+            return self._default_danmaku_line_count()
+        if index == 1:
             return self._preferred_danmaku_line_count()
-        return max(1, min(index - 1, 10))
+        return normalize_danmaku_line_count(index - 1)
 
     def _refresh_danmaku_combo_from_preferences(self) -> None:
         if self._danmaku_combo_live:
@@ -9424,7 +9424,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _save_danmaku_line_count(self, value: int) -> None:
         if self.config is None:
             return
-        normalized = max(1, min(int(value), 10))
+        normalized = normalize_danmaku_line_count(value)
         if self.config.preferred_danmaku_line_count == normalized:
             return
         self.config.preferred_danmaku_line_count = normalized
@@ -11046,6 +11046,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         line_count = self._danmaku_line_count_from_combo_index(index)
         self._mini_danmaku_suppressed = False
+        if index != 0 and line_count == self._default_danmaku_line_count():
+            self._refresh_danmaku_combo_from_preferences()
         try:
             self._enable_danmaku(line_count)
         except Exception as exc:
@@ -12256,7 +12258,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.config.preferred_danmaku_color_mode = "source"
         self.config.preferred_danmaku_uniform_color = "#FFFFFF"
         self.config.preferred_danmaku_position_preset = "top"
-        self.config.preferred_danmaku_line_count = 1
+        self.config.preferred_danmaku_line_count = self._default_danmaku_line_count()
         self.config.preferred_danmaku_scroll_speed = 1.0
         self.config.preferred_danmaku_font_size = 32
         self.config.preferred_danmaku_opacity = 85
