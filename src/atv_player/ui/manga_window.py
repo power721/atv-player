@@ -801,6 +801,7 @@ class MangaContinuousView(_ReaderSurface):
     """
 
     current_page_changed = Signal(int)
+    scroll_before_start = Signal(int)
 
     def __init__(self, parent: QWidget | None = None, *, page_loader=None) -> None:
         super().__init__(parent)
@@ -808,6 +809,7 @@ class MangaContinuousView(_ReaderSurface):
         # 否则 Qt 会把短于滚动区 minimumSize 的整列整体居中,顶部产生大块黑屏。
         self._content_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._loader = page_loader
+        self.can_scroll_back = False
         self._next_start: int | None = None
         self._next_headers: dict[str, str] = {}
         self._urls: list[str] = []
@@ -904,12 +906,18 @@ class MangaContinuousView(_ReaderSurface):
         self._next_start = len(self._urls)
         self._next_headers = dict(headers or {})
         self._append_slots(urls)
+        self._add_divider(title)
+        self._layout_appended_chapter()
+
+    def _add_divider(self, title: str) -> None:
         divider = QLabel(title)
         divider.setTextFormat(Qt.TextFormat.PlainText)
         divider.setFixedHeight(_CHAPTER_SEPARATOR_HEIGHT)
         divider.setAlignment(Qt.AlignmentFlag.AlignCenter)
         divider.setStyleSheet(f"color: {self._palette.text}; font-weight: bold")
-        self._slot_layouts[self._next_start].addWidget(divider)
+        self._slot_layouts[self._next_start].insertWidget(0, divider)
+
+    def _layout_appended_chapter(self) -> None:
         # 只排新增的页,避免全列重排把读者拉回上一个落点。
         if self._width <= 0:
             return
@@ -921,6 +929,55 @@ class MangaContinuousView(_ReaderSurface):
         finally:
             self._relayouting = False
         self._render_pass()
+
+    def _handle_edge_wheel(self, event: QWheelEvent) -> bool:
+        if self.can_scroll_back and self._urls and self._scroll.verticalScrollBar().value() == 0:
+            delta = event.angleDelta().y()
+            if delta > 0 or event.pixelDelta().y() > 0:
+                pixels = event.pixelDelta().y() or round(delta * _SCROLL_STEP_PIXELS / 120)
+                self.scroll_before_start.emit(max(1, pixels))
+                return True
+        return super()._handle_edge_wheel(event)
+
+    def enter_previous_chapter(self, urls, headers, title: str, distance: int) -> None:
+        """向上跨章时保留当前章的槽位和位图,把前一章插入列首。"""
+        start = self._next_start or len(self._urls)
+        count = len(urls)
+        self._relayouting = True
+        try:
+            for slot in self._slots[start:]:
+                self._content_layout.removeWidget(slot)
+                slot.hide()
+                slot.deleteLater()
+            columns = (self._slots, self._slot_layouts, self._urls, self._sizes, self._heights, self._states)
+            for items in columns:
+                del items[start:]
+            self._append_slots(urls)
+            for items in columns:
+                items[:] = items[start:] + items[:start]
+            for i, slot in enumerate(self._slots[:count]):
+                self._content_layout.insertWidget(i + 1, slot)  # 第 0 项是状态文字
+            self._indices_of.clear()
+            for i, url in enumerate(self._urls):
+                self._indices_of.setdefault(url, []).append(i)
+            self._tiled = {i + count: tiles for i, tiles in self._tiled.items() if i < start}
+            self._next_start = count
+            self._next_headers, self._headers = self._headers, dict(headers or {})
+            self._add_divider(title)
+            self._absorb_cached()
+            for i in range(count + 1):
+                self._set_slot_height(i, self._height_for(i))
+            self._pin = None
+            self._pending_shift = 0
+            self._edge_state = None
+            y = max(0, self._top(count) - distance)
+            self._current = self._page_at(y)
+            self._landing = (self._current, False)
+            self._set_scroll_value(y)
+        finally:
+            self._relayouting = False
+        self._render_pass()
+        self._sync_notice()
 
     def enter_next_chapter(self) -> bool:
         """保留已排好的下一章和视口相对位置,只移除上章和分隔标题。"""
@@ -1571,6 +1628,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             view.retry_requested.connect(self._retry_current_page)
             view.context_menu_requested.connect(self._show_context_menu)
         self.continuous_view.current_page_changed.connect(self._handle_continuous_page_changed)
+        self.continuous_view.scroll_before_start.connect(self._enter_previous_chapter)
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.page_view)
         self.view_stack.addWidget(self.continuous_view)
@@ -2487,6 +2545,8 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         elif direction > 0:
             if not self._turn_chapter(1):
                 self._show_position_toast("已经是最后一页")
+        elif self.current_index > 0 and self.layout_combo.currentData() == _MODE_SEAMLESS:
+            self._enter_previous_chapter(self.continuous_view.viewport_height())
         elif self.current_index > 0:
             # 往回翻越过章首:接在上一章的末页,而不是把读者丢回上一章开头。
             self._load_chapter(self.current_index - 1, _LAST_PAGE)
@@ -2745,6 +2805,18 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._auto_scroll_carry = 0.0
         self._save_reading_preferences()
 
+    def _enter_previous_chapter(self, distance: int) -> None:
+        if not self.session or self.current_index <= 0 or self.layout_combo.currentData() != _MODE_SEAMLESS:
+            return
+        target = self.current_index - 1
+        item = self.session.playlist[target]
+        if not item.manga_pages:
+            self._load_chapter(target, _LAST_PAGE)
+            return
+        title = self._chapter_items[self.current_index].text()
+        self.continuous_view.enter_previous_chapter(item.manga_pages, item.headers, title, distance)
+        self._activate_joined_chapter(target)
+
     def _enter_next_chapter(self) -> None:
         session = self.session
         view = self.continuous_view
@@ -2755,8 +2827,12 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         self._page_index = self._page_count - 1
         self._remember_finished_chapter()
-        if not view.enter_next_chapter():
-            return
+        if view.enter_next_chapter():
+            self._activate_joined_chapter(target)
+
+    def _activate_joined_chapter(self, target: int) -> None:
+        session = self.session
+        view = self.continuous_view
         self._cancel_page_retry()
         self._page_retry_attempts.clear()
         self._resume_fraction = 0.0
@@ -2799,12 +2875,20 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         """按预取范围备好后续图,本章不够时从下一章开头补齐。
 
         本章之内的那部分由阅读区自己预取(单页: _set_page;连读: MangaContinuousView)。
-        只看下一章:它也不够时就预取到它的末页为止,不去解析更后面的章——短章节的源每章都补不满,
+        跨章连读在章首另备上一章末页。向前只看下一章,不去解析更后面的章——短章节的源每章都补不满,
         链下去每读一章要多打好几次解析请求。下一章还没解析过就先在后台解析,解析完由 _handle_chapter_prefetched 接着补。
         """
         session = self.session
         if session is None or not self._pages:
             return
+        seamless = self.layout_combo.currentData() == _MODE_SEAMLESS
+        self.continuous_view.can_scroll_back = seamless and self.current_index > 0
+        if seamless and self.current_index > 0 and self._page_index == 0:
+            previous = session.playlist[self.current_index - 1]
+            if previous.manga_pages:
+                self._request_image(previous.manga_pages[-1], previous.headers, prefetch=True)
+            else:
+                self._prefetch_chapter(self.current_index - 1)
         wanted = self._active_lookahead_count - (self._page_count - 1 - self._page_index)
         if wanted <= 0:
             return
@@ -2843,7 +2927,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._prefetch_ahead()
 
     def _prefetch_chapter(self, index: int) -> None:
-        """后台解析下一章的图片列表,预取它开头的页要用。已在途、本章内解析失败过、或没有加载器时不动。"""
+        """后台解析相邻章的图片列表,预取它开头的页要用。已在途、本章内解析失败过、或没有加载器时不动。"""
         session = self.session
         if session is None or not (0 <= index < len(session.playlist)):
             return

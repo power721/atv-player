@@ -3237,3 +3237,28 @@ def test_auto_scroll_waits_for_visible_continuous_pages_only(qtbot) -> None:
     loader.deliver(second, make_image(400, 2400))
     qtbot.waitUntil(lambda: bar.value() > before)
     assert window._page_index == 0
+
+
+def test_seamless_backward_wheel_keeps_the_current_image_and_allows_return(qtbot) -> None:
+    session = make_session(resolved=("c1", "c2", "c3"), start_index=1)
+    window, loader, controller = open_window(qtbot, session)
+    for chapter in ("c1", "c2", "c3"):
+        for url in pages_of(chapter):
+            loader.images[url] = make_image(400, 1400)
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData("seamless"))
+    view = window.continuous_view
+    qtbot.wait(200)
+    original = view._tiled[0][0]
+    bar = view._scroll.verticalScrollBar()
+    _wheel(view, 80, 80, 120)
+    qtbot.waitUntil(lambda: window.current_index == 0)
+    assert view._urls == pages_of("c1") + pages_of("c2")
+    assert view._tiled[2][0] is original
+    assert 0 < view._top(2) - bar.value() < view.viewport_height()
+    assert view._slot_layouts[2].itemAt(0).widget().text() == "第2话"
+    assert controller.reports[-1] == ("m1", 0, 1, 2)
+    bar.setValue(view._top(2) + 90)
+    qtbot.waitUntil(lambda: window.current_index == 1)
+    assert view._tiled[0][0] is original
+    assert view._urls == pages_of("c2") + pages_of("c3")
+    assert (window._page_index, bar.value()) == (0, 50)
