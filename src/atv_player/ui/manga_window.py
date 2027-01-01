@@ -428,9 +428,16 @@ class _ReaderSurface(QWidget):
         self._scroll.setWidget(self._content)
         self._viewport = self._scroll.viewport()
         # 放在滚动区域外，滚动视口时不会把旧边界一起拷贝到新位置。
-        self.screen_boundary = QWidget(self)
+        self.screen_boundary = QLabel("▶", self)
+        self.screen_boundary.setAccessibleName("上一屏阅读位置")
+        self.screen_boundary.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.screen_boundary.setFixedSize(17, 19)
         self.screen_boundary.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.screen_boundary.setStyleSheet("background: rgba(255, 183, 46, 190)")
+        self.screen_boundary.setStyleSheet(
+            "color: white; background: rgba(32, 32, 32, 170); border: none;"
+            "border-top-right-radius: 5px; border-bottom-right-radius: 5px;"
+            "padding: 0; font-size: 11px;"
+        )
         self.screen_boundary.hide()
         self._boundary_timer = QTimer(self, singleShot=True)
         self._boundary_timer.timeout.connect(self.screen_boundary.hide)
@@ -675,8 +682,9 @@ class _ReaderSurface(QWidget):
     def _show_screen_boundary(self, delta: int) -> None:
         # 向下翻时标记上一屏的底边，向上翻时标记顶边。末屏可能只滚动很短距离。
         y = self.viewport_height() - delta if delta > 0 else -delta
-        edge = self._viewport.mapTo(self, QPoint(0, y - 1))
-        self.screen_boundary.setGeometry(edge.x(), edge.y(), self._viewport.width(), 2)
+        height = self.screen_boundary.height()
+        top = max(0, min(y - height // 2, self.viewport_height() - height))
+        self.screen_boundary.move(self._viewport.mapTo(self, QPoint(0, top)))
         self.screen_boundary.show()
         self.screen_boundary.raise_()
         self._boundary_timer.start(850)

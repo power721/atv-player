@@ -3537,17 +3537,19 @@ def test_auto_read_holds_on_long_press_and_deactivation(qtbot, monkeypatch) -> N
     assert view._tap_timer.isActive()
 
 
-def _yellow_bands(window: MangaWindow) -> int:
-    # 实际渲染后检查纯色测试图中黄线的条数，连续像素行算一条。
-    frame = window.view_stack.grab().toImage()
-    bands = 0
-    previous = False
-    for y in range(frame.height()):
-        color = frame.pixelColor(frame.width() // 8, y)  # 避开顶部居中的操作提示
-        yellow = color.red() > 170 and color.green() > 115 and color.blue() < 110
-        bands += int(yellow and not previous)
-        previous = yellow
-    return bands
+def _assert_no_yellow_overlay(window: MangaWindow) -> None:
+    # 在整个阅读区找水平黄线。文字抗锯齿会产生零散的彩色像素。
+    from PIL import ImageChops
+    from PIL.ImageQt import fromqimage
+
+    frame = fromqimage(window.view_stack.grab().toImage()).convert("RGB")
+    red, green, blue = frame.split()
+    yellow = ImageChops.darker(
+        red.point(lambda x: 255 if x > 170 else 0),
+        green.point(lambda x: 255 if x > 115 else 0),
+    )
+    mask = ImageChops.darker(yellow, blue.point(lambda x: 255 if x < 110 else 0))
+    assert bytes([255]) * 8 not in mask.tobytes()
 
 
 def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
@@ -3564,15 +3566,16 @@ def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
     assert window.turn_countdown.text() == "7 秒"
     assert window.turn_countdown.width() < 100
     assert window.turn_countdown.geometry().center().x() > window.view_stack.width() // 2
-    assert _yellow_bands(window) == 0
+    _assert_no_yellow_overlay(window)
     now += window._screen_seconds(window._auto_scroll_speed_choice) / 2
     window._auto_scroll_tick()
     assert window.turn_countdown.text() == "4 秒"
     now += 5
     window._auto_scroll_tick()
     assert not view.screen_boundary.isHidden()
-    assert view.screen_boundary.y() == view.viewport_height() - 101
-    assert _yellow_bands(window) == 1
+    _assert_no_yellow_overlay(window)
+    assert view.screen_boundary.width() <= 24
+    assert view.screen_boundary.geometry().center().y() == view.viewport_height() - 100
     now += 0.1
     window._auto_scroll_tick()
     assert window.turn_countdown.isHidden()
@@ -3581,12 +3584,13 @@ def test_turn_countdown_and_partial_screen_boundary(qtbot, monkeypatch) -> None:
     window._auto_scroll_tick()
     assert not window.turn_countdown.isHidden()
     assert window.turn_countdown.text() == "6 秒"
-    assert _yellow_bands(window) == 0
+    _assert_no_yellow_overlay(window)
     window.toggle_auto_scroll()
     assert window.turn_countdown.isHidden()
     bar.setValue(bar.maximum())
     assert view.scroll_by_screen(-1)
-    assert view.screen_boundary.y() == round(view.viewport_height() * 0.9) - 1
+    assert view.screen_boundary.geometry().center().y() == round(view.viewport_height() * 0.9)
+    _assert_no_yellow_overlay(window)
     qtbot.waitUntil(view.screen_boundary.isHidden, timeout=2000)
 
 
@@ -3614,7 +3618,7 @@ def test_auto_read_holds_on_image_tile_without_triggering_tap(qtbot, monkeypatch
         window.toggle_auto_scroll()
 
 
-def test_continuous_turns_render_only_one_boundary(qtbot, monkeypatch) -> None:
+def test_continuous_turns_show_only_a_small_side_marker(qtbot, monkeypatch) -> None:
     loader = FakePageLoader()
     window, view = open_continuous_window(qtbot, loader, make_session(resolved=("c1",)))
     for url in pages_of("c1"):
@@ -3625,12 +3629,14 @@ def test_continuous_turns_render_only_one_boundary(qtbot, monkeypatch) -> None:
     monkeypatch.setattr(manga_window_module, "monotonic", lambda: now)
     window.toggle_auto_scroll()
     window._auto_scroll_tick()
-    assert _yellow_bands(window) == 0
+    _assert_no_yellow_overlay(window)
     for _ in range(3):
         now += 7
         window._auto_scroll_tick()
-        assert _yellow_bands(window) == 1
+        _assert_no_yellow_overlay(window)
+        assert view.screen_boundary.isVisible()
+        assert view.screen_boundary.geometry().right() < 24
     qtbot.waitUntil(view.screen_boundary.isHidden, timeout=2000)
     window._auto_scroll_tick()
-    assert _yellow_bands(window) == 0
+    _assert_no_yellow_overlay(window)
     assert window.turn_countdown.isVisible()
