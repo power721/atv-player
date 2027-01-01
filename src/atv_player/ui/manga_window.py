@@ -185,6 +185,7 @@ _TILE_HEIGHT = 4096
 _MAX_SCALED_PIXELS = 40_000_000
 _ZOOM_MIN = 0.25
 _ZOOM_MAX = 4.0
+_READING_WIDTHS = (0, 600, 800, 1000, 1200, 1600)
 _ZOOM_STEP = 1.25
 _SCROLL_STEP_PIXELS = 120
 # 条漫滚到头后继续滚动翻页:连发的小步滚动(触控板惯性、高速连滚)须在边缘停留满该时长
@@ -349,6 +350,7 @@ class _ReaderSurface(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._zoom = 1.0
+        self.max_reading_width = 0
         self._magnified = False
         self._tap_timer = QTimer(self)
         self._tap_timer.setSingleShot(True)
@@ -420,6 +422,10 @@ class _ReaderSurface(QWidget):
     @property
     def zoom(self) -> float:
         return self._zoom
+
+    def _reading_width(self) -> int:
+        width = self._viewport.width()
+        return min(width, self.max_reading_width) if self.max_reading_width else width
 
     def _display_zoom(self) -> float:
         return self._zoom * (2 if self._magnified else 1)
@@ -796,7 +802,7 @@ class MangaPageView(_ReaderSurface):
         if viewport.width() <= 0 or viewport.height() <= 0:
             return  # 窗口还没显示出来,等首次 Resize 再排
         # 竖滚动条常驻,视口宽度是稳定的,不必为"滚动条可能出现"预留。
-        available_width = viewport.width()
+        available_width = self._reading_width()
         available_height = viewport.height()
         if self._is_strip(image):
             mode = _MODE_FIT_WIDTH if self._mode == _MODE_AUTO else self._mode
@@ -1228,7 +1234,7 @@ class MangaContinuousView(_ReaderSurface):
             return  # 窗口还没显示出来,等首次 Resize 再排
         scrollbar = self._scroll.verticalScrollBar()
         # 连读列宽跟随视口与缩放倍率,具体图片宽度由 _page_width 按所选缩放模式决定。
-        width = max(1, round(viewport.width() * self._display_zoom()))
+        width = max(1, round(self._reading_width() * self._display_zoom()))
         ratio = width / self._width if self._width else None
         anchor_index = self._page_at(scrollbar.value()) if self._heights else 0
         old_page_top = self._top(anchor_index) if self._heights else 0
@@ -1919,6 +1925,9 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _restore_reading_preferences(self) -> None:
         prefs = reading_preferences(self.session)
         self._mini_progress_enabled = bool(prefs.get("mini_progress", True))
+        width = prefs.get("max_width", 0)
+        for view in (self.page_view, self.continuous_view):
+            view.max_reading_width = width if width in _READING_WIDTHS else 0
         layout = str(prefs.get("layout", getattr(self.config, "manga_reading_layout", _MODE_CONTINUOUS)))
         if layout not in {_LAYOUT_SINGLE, _MODE_CONTINUOUS, _MODE_SEAMLESS}:
             layout = _MODE_CONTINUOUS
@@ -2822,6 +2831,16 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 self._set_page(self._page_index, report=False)
         self._save_reading_preferences()
 
+    def _set_max_reading_width(self, width: int) -> None:
+        # 限制适应宽度时的基准尺寸,手动缩放仍可放大查看细节。
+        fraction = self.page_view.page_fraction()
+        for view in (self.page_view, self.continuous_view):
+            view.max_reading_width = width
+            view.relayout()
+        if not self._continuous():
+            self.page_view.restore_fraction(fraction)
+        self._save_reading_preferences()
+
     def _apply_scale_mode(self) -> None:
         mode = str(self.scale_combo.currentData())
         self.page_view.set_mode(mode)
@@ -2837,6 +2856,7 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 "scale": scale,
                 "zoom": self.page_view.zoom,
                 "mini_progress": self._mini_progress_enabled,
+                "max_width": self.page_view.max_reading_width,
             })
         elif self.config is not None:
             self.config.manga_reading_layout = layout
@@ -3129,6 +3149,15 @@ class MangaWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         menu = QMenu(self)
         menu.addMenu(self._build_choice_menu("阅读布局", menu, self.layout_combo))
         menu.addMenu(self._build_choice_menu("图片缩放", menu, self.scale_combo))
+        menu.addMenu(
+            self._build_radio_menu(
+                "最大阅读宽度",
+                menu,
+                ((f"{width} 像素" if width else "不限制", width) for width in _READING_WIDTHS),
+                self.page_view.max_reading_width,
+                self._set_max_reading_width,
+            )
+        )
         menu.addMenu(
             self._build_radio_menu(
                 "阅读背景", menu, _READER_BACKGROUND_LABELS, self._reader_background, self._set_reader_background

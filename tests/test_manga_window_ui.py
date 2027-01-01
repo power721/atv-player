@@ -1350,6 +1350,7 @@ def test_manga_window_context_menu_mirrors_the_controls_and_toggles_chrome(qtbot
     assert [action.text() for action in menu.actions() if action.menu() is not None] == [
         "阅读布局",
         "图片缩放",
+        "最大阅读宽度",
         "阅读背景",
         "亮度",
         "自动滚动速度",
@@ -3288,3 +3289,21 @@ def test_double_click_magnifies_at_pointer_without_turning_or_changing_saved_zoo
         assert view._page_rect(0).width() == width
         assert abs(bar.value() - 300) <= 2
         window.close()
+
+
+def test_max_reading_width_applies_to_both_layouts_and_is_saved(qtbot) -> None:
+    session = make_session(resolved=("c1",))
+    window, loader, _ = open_window(qtbot, session)
+    window.showNormal()
+    window.resize(1480, 860)
+    loader.deliver(pages_of("c1")[0], make_image(500, 3000))
+    qtbot.waitUntil(lambda: window.page_view._viewport.width() > 800)
+    _find_action(window._build_context_menu(), "600 像素").trigger()
+    assert window.page_view._page_rect(0).width() == 600
+    window.layout_combo.setCurrentIndex(window.layout_combo.findData("continuous"))
+    assert window.continuous_view._width == 600
+    assert window.continuous_view._page_rect(0).left() > 0
+    reopened, _, _ = open_window(qtbot, session)
+    assert reopened.continuous_view.max_reading_width == 600
+    window._set_max_reading_width(0)
+    assert window.continuous_view._width == window.continuous_view._viewport.width()
