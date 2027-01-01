@@ -29724,3 +29724,25 @@ def test_player_window_context_menu_opens_current_item_in_detected_external_play
     assert launched[0][1] == "http://m/2.m3u8"
     assert launched[0][2] == "Episode 2"
     assert window.is_playing is False
+
+
+@pytest.mark.parametrize("mini", [False, True])
+def test_undo_seek_returns_to_drag_start_once(qtbot, mini) -> None:
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    video = RecordingVideo()
+    window.video = video
+    seeks = []
+    video.seek = seeks.append
+    slider = window.mini_progress if mini else window.progress
+    slider.setRange(0, 150)
+    slider.sliderPressed.emit()
+    video.position_seconds = lambda: 38
+    slider.setValue(95)
+    slider.sliderReleased.emit()
+    send_key(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    send_key(window, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert seeks == [95, 30]
+    window._seek_relative(-15)
+    window._undo_seek()
+    assert seeks[-1] == 38

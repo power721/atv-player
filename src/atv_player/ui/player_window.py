@@ -1921,6 +1921,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._live_watchdog_timer.setInterval(self._LIVE_WATCHDOG_TICK_MS)
         self._live_watchdog_timer.timeout.connect(self._check_live_stream_health)
         self._slider_dragging = False
+        self._drag_origin: int | None = None
+        self._seek_undo_position: int | None = None
 
         self.sidebar_actions_widget = QWidget()
         sidebar_actions = QHBoxLayout(self.sidebar_actions_widget)
@@ -6535,6 +6537,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._reset_playback_observation()
         self._ignore_playback_finished_until = 0.0
         self._recent_user_seek_target_seconds = None
+        self._seek_undo_position = None
+        self._drag_origin = None
         self._set_startup_state(self._startup_coordinator.preparing())
         self._invalidate_play_item_resolution()
         self._clear_manual_subtitle_switch_refresh()
@@ -9090,8 +9094,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.main_splitter.setSizes(self._restoreable_sidebar_sizes())
 
     def _seek_relative(self, seconds: int) -> None:
+        origin = self._seek_origin()
         try:
             self.controls.seek_relative(seconds)
+            self._seek_undo_position = origin
             self._mark_recent_user_seek(None)
         except Exception as exc:
             self._append_log(f"跳转失败: {exc}")
@@ -14387,16 +14393,32 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             shortcut.activated.connect(handler)
             self._shortcut_bindings.append(shortcut)
 
+    def _seek_origin(self) -> int | None:
+        if self._is_live_session():
+            return None
+        position = self._current_position_seconds()
+        return int(position) if position is not None and position >= 0 else None
+
+    def _undo_seek(self) -> None:
+        target = self._seek_undo_position
+        if target is not None and not self._is_live_session():
+            self._seek_to_position(target, undo=True)
+
     def _handle_slider_pressed(self) -> None:
         self._slider_dragging = True
+        self._drag_origin = self._seek_origin()
 
     def _seek_from_slider(self) -> None:
         self._slider_dragging = False
         self._seek_to_position(self.progress.value())
 
-    def _seek_to_position(self, seconds: int) -> None:
+    def _seek_to_position(self, seconds: int, *, undo: bool = False) -> None:
+        origin = self._drag_origin if self._drag_origin is not None else self._seek_origin()
+        self._drag_origin = None
         try:
             self.controls.seek(seconds)
+            if undo or origin != seconds:
+                self._seek_undo_position = None if undo else origin
             self._mark_recent_user_seek(seconds)
         except Exception as exc:
             self._recent_user_seek_target_seconds = seconds
@@ -15533,7 +15555,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.wide_button.click()
 
     def _handle_mini_slider_pressed(self) -> None:
-        self._slider_dragging = True
+        self._handle_slider_pressed()
 
     def _seek_from_mini_slider(self) -> None:
         self._slider_dragging = False
@@ -16848,6 +16870,10 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
             return
         if event.key() == Qt.Key.Key_P and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self._return_to_main()
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Z and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            self._undo_seek()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Left and event.modifiers() & Qt.KeyboardModifier.ControlModifier:

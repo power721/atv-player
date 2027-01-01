@@ -61,6 +61,7 @@ _PLAYER_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("Right", "前进 15 秒"),
     ShortcutEntry("Ctrl+Left", "后退 60 秒"),
     ShortcutEntry("Ctrl+Right", "前进 60 秒"),
+    ShortcutEntry("Ctrl+Z", "撤销最近一次进度跳转"),
     ShortcutEntry("Shift+Left", "上一章节"),
     ShortcutEntry("Shift+Right", "下一章节"),
     ShortcutEntry("Up", "音量增加"),
