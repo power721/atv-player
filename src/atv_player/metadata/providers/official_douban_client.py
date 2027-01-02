@@ -27,6 +27,7 @@ class LocalDoubanClient:
         "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
     )
     _SEARCH_URL = "https://movie.douban.com/j/subject_suggest"
+    _API_DETAIL_URL_TEMPLATE = "https://m.douban.com/rexxar/api/v2/movie/{douban_id}"
     _DETAIL_URL_TEMPLATE = "https://movie.douban.com/subject/{douban_id}/"
     _RATE_LIMIT_SECONDS = 10.0
     _OFFICIAL_LINK_HOSTS = {
@@ -83,22 +84,27 @@ class LocalDoubanClient:
         self._cookie = cookie.strip()
         self._monotonic = monotonic
         self._recent_search_detail_ids: set[str] = set()
+        self._transport = transport
+        self._proxy_decider = proxy_decider
+        self._client_factory = client_factory
+        self._api_client: httpx.Client | None = None
+        self._client = self._build_client(self._SEARCH_URL)
+
+    def _build_client(self, url: str) -> httpx.Client:
         client_kwargs = dict(
-            transport=transport,
+            transport=self._transport,
             timeout=15.0,
             follow_redirects=True,
         )
-        client_kwargs.update(
-            build_httpx_kwargs_for_url(proxy_decider, self._SEARCH_URL)
-        )
-        self._client = client_factory(**client_kwargs)
+        client_kwargs.update(build_httpx_kwargs_for_url(self._proxy_decider, url))
+        return self._client_factory(**client_kwargs)
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, *, use_cookie: bool = False) -> dict[str, str]:
         headers = {
             "Referer": "https://movie.douban.com/",
             "User-Agent": self._USER_AGENT,
         }
-        if self._cookie:
+        if use_cookie and self._cookie:
             headers["Cookie"] = self._cookie
         return headers
 
@@ -124,17 +130,47 @@ class LocalDoubanClient:
         params: dict[str, object] | None = None,
         *,
         skip_rate_limit: bool = False,
+        use_cookie: bool = False,
     ) -> str:
         if not skip_rate_limit:
             self._ensure_rate_limit_available(url)
-        response = self._client.get(url, params=params, headers=self._headers())
+        client = self._client
+        headers = self._headers(use_cookie=use_cookie)
+        if url.startswith("https://m.douban.com/rexxar/"):
+            if self._api_client is None:
+                self._api_client = self._build_client(url)
+            client = self._api_client
+            headers["Referer"] = "https://m.douban.com/"
+        request = client.build_request("GET", url, params=params, headers=headers)
+        if not use_cookie:
+            request.headers.pop("Cookie", None)
+        response = client.send(request)
         response.raise_for_status()
         text = response.text
         self._ensure_not_blocked(text, url)
         return text
 
+    def _get_text_with_cookie_fallback(
+        self, url: str, params: dict[str, object] | None = None
+    ) -> str:
+        try:
+            return self._get_text(url, params=params)
+        except DoubanRateLimitedError:
+            raise
+        except (httpx.HTTPError, DoubanBlockedError):
+            if not self._cookie:
+                raise
+            return self._get_text(
+                url,
+                params=params,
+                skip_rate_limit=True,
+                use_cookie=True,
+            )
+
     def search(self, title: str, year: str = "") -> list[dict[str, object]]:
-        text = self._get_text(self._SEARCH_URL, params={"q": title})
+        text = self._get_text_with_cookie_fallback(
+            self._SEARCH_URL, params={"q": title}
+        )
         try:
             payload = json.loads(text)
         except json.JSONDecodeError:
@@ -247,7 +283,9 @@ class LocalDoubanClient:
         return "", ""
 
     @classmethod
-    def _append_official_link(cls, links: list[dict[str, str]], link: dict[str, str]) -> None:
+    def _append_official_link(
+        cls, links: list[dict[str, str]], link: dict[str, str]
+    ) -> None:
         provider = str(link.get("provider") or "").strip()
         if not provider:
             return
@@ -270,7 +308,9 @@ class LocalDoubanClient:
             return ""
         parsed = urlparse(candidate)
         host = (parsed.hostname or "").lower().strip(".")
-        if host in {"douban.com", "www.douban.com"} and parsed.path.startswith("/link2/"):
+        if host in {"douban.com", "www.douban.com"} and parsed.path.startswith(
+            "/link2/"
+        ):
             linked = parse_qs(parsed.query).get("url", [""])[0].strip()
             return unescape(linked)
         return candidate
@@ -278,7 +318,9 @@ class LocalDoubanClient:
     @classmethod
     def _extract_source_play_links(cls, text: str) -> list[dict[str, str]]:
         links: list[dict[str, str]] = []
-        for source_match in re.finditer(r"sources\[(\d+)\]\s*=\s*\[", text, flags=re.IGNORECASE):
+        for source_match in re.finditer(
+            r"sources\[(\d+)\]\s*=\s*\[", text, flags=re.IGNORECASE
+        ):
             source_id = source_match.group(1)
             end = text.find("];", source_match.end())
             if end < 0:
@@ -323,18 +365,102 @@ class LocalDoubanClient:
             if url.lower().startswith("javascript:"):
                 url = ""
             label = label or default_label
-            cls._append_official_link(links, {"provider": provider, "label": label, "url": url})
+            cls._append_official_link(
+                links, {"provider": provider, "label": label, "url": url}
+            )
         for link in cls._extract_source_play_links(text):
             cls._append_official_link(links, link)
         return links
+
+    @staticmethod
+    def _join_api_values(values: object) -> str:
+        if not isinstance(values, list):
+            return str(values or "").strip()
+        return ",".join(
+            str(item.get("name") or "" if isinstance(item, dict) else item).strip()
+            for item in values
+            if item
+        )
+
+    @classmethod
+    def _parse_api_detail(
+        cls, payload: object, douban_id: str
+    ) -> dict[str, object] | None:
+        if not isinstance(payload, dict) or not payload.get("title"):
+            return None
+        if str(payload.get("id") or "") != douban_id:
+            return None
+        rating = payload.get("rating")
+        score = rating.get("value") if isinstance(rating, dict) else None
+        pic = payload.get("pic")
+        cover = payload.get("cover_url") or (
+            pic.get("large") or pic.get("normal") if isinstance(pic, dict) else ""
+        )
+        links: list[dict[str, str]] = []
+        vendors = payload.get("vendors")
+        for vendor in vendors if isinstance(vendors, list) else []:
+            if not isinstance(vendor, dict):
+                continue
+            url = cls._unwrap_douban_play_link(str(vendor.get("url") or ""))
+            provider, label = cls._official_link_provider(url)
+            if not provider:
+                provider, label = cls._official_link_provider_from_source(
+                    str(vendor.get("id") or "")
+                )
+            if not provider:
+                provider, label = cls._official_link_provider_from_label(
+                    str(vendor.get("title") or "")
+                )
+            if urlparse(url).scheme not in {"http", "https"}:
+                url = ""
+            cls._append_official_link(
+                links, {"provider": provider, "label": label, "url": url}
+            )
+        pubdate = cls._join_api_values(payload.get("pubdate"))
+        is_tv = payload.get("type") == "tv" or payload.get("is_tv") is True
+        return {
+            "id": douban_id,
+            "name": str(payload["title"]).strip(),
+            "year": str(payload.get("year") or ""),
+            "cover": str(cover or ""),
+            "dbScore": str(score) if score is not None else "",
+            "directors": cls._join_api_values(payload.get("directors")),
+            "screenwriter": cls._join_api_values(payload.get("writers")),
+            "actors": cls._join_api_values(payload.get("actors")),
+            "genre": cls._join_api_values(payload.get("genres")),
+            "country": cls._join_api_values(payload.get("countries")),
+            "language": cls._join_api_values(payload.get("languages")),
+            "first_air_date": pubdate if is_tv else "",
+            "release_date": "" if is_tv else pubdate,
+            "episode_count": str(payload.get("episodes_count") or ""),
+            "duration": cls._join_api_values(payload.get("durations")),
+            "aliases": cls._join_api_values(payload.get("aka")),
+            "imdb_id": str(payload.get("imdb_id") or ""),
+            "description": cls._strip_tags(str(payload.get("intro") or "")),
+            "official_links": links,
+        }
 
     def get_detail(self, douban_id: int | str) -> dict[str, object] | None:
         normalized_id = str(douban_id).strip()
         skip_rate_limit = normalized_id in self._recent_search_detail_ids
         self._recent_search_detail_ids.discard(normalized_id)
+        try:
+            # Rexxar's movie endpoint also returns TV subjects by ID.
+            text = self._get_text(
+                self._API_DETAIL_URL_TEMPLATE.format(douban_id=normalized_id),
+                skip_rate_limit=skip_rate_limit,
+            )
+            detail = self._parse_api_detail(json.loads(text), normalized_id)
+            if detail is not None:
+                return detail
+        except DoubanRateLimitedError:
+            raise
+        except (httpx.HTTPError, DoubanBlockedError, json.JSONDecodeError):
+            pass
         text = self._get_text(
             self._DETAIL_URL_TEMPLATE.format(douban_id=normalized_id),
-            skip_rate_limit=skip_rate_limit,
+            skip_rate_limit=True,
+            use_cookie=True,
         )
         name = self._extract_first(r'property="v:itemreviewed"[^>]*>([^<]+)<', text)
         if not name:
@@ -353,7 +479,9 @@ class LocalDoubanClient:
         runtime_match = re.search(
             r'property="v:runtime"[^>]*>([^<]+)<', text, flags=re.IGNORECASE
         )
-        runtime_value = self._strip_tags(runtime_match.group(1)) if runtime_match else ""
+        runtime_value = (
+            self._strip_tags(runtime_match.group(1)) if runtime_match else ""
+        )
         first_air_date = self._extract_info_value(info_text, "首播")
         release_date = self._extract_info_value(info_text, "上映日期")
         episode_duration = self._extract_info_value(info_text, "单集片长")
@@ -444,5 +572,7 @@ class LocalDoubanClient:
         normalized_id = str(douban_id).strip()
         if not normalized_id:
             return []
-        text = self._get_text(self._DETAIL_URL_TEMPLATE.format(douban_id=normalized_id))
+        text = self._get_text_with_cookie_fallback(
+            self._DETAIL_URL_TEMPLATE.format(douban_id=normalized_id)
+        )
         return list(self._extract_subject_recommendations(text))

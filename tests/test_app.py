@@ -10085,7 +10085,7 @@ def test_app_coordinator_metadata_factories_support_telegram_source(monkeypatch,
         assert scrape_factory(source_kind=source_kind, vod=VodItem(vod_id="v1", vod_name="成何体统")) is not None
 
 
-def test_app_coordinator_scrape_service_skips_local_douban_and_tmdb_without_required_config(monkeypatch, tmp_path) -> None:
+def test_app_coordinator_scrape_service_enables_official_douban_without_cookie(monkeypatch, tmp_path) -> None:
     class FakeRepo(_FakeRepoBase):
         def load_config(self) -> AppConfig:
             return AppConfig(
@@ -10096,14 +10096,14 @@ def test_app_coordinator_scrape_service_skips_local_douban_and_tmdb_without_requ
 
     class RecordingLocalDoubanClient:
         def __init__(self, cookie: str = "", transport=None, proxy_decider=None) -> None:
-            del cookie, transport, proxy_decider
-            raise AssertionError("local douban client should not be created without cookie")
+            del transport, proxy_decider
+            assert cookie == ""
 
     class RecordingLocalDoubanProvider:
-        name = "local_douban"
+        name = "official_douban"
 
         def __init__(self, local_client) -> None:
-            raise AssertionError(f"unexpected local douban provider: {local_client!r}")
+            self.client = local_client
 
     class RecordingTMDBClient:
         def __init__(self, api_key: str, transport=None, proxy_decider=None) -> None:
@@ -10180,6 +10180,7 @@ def test_app_coordinator_scrape_service_skips_local_douban_and_tmdb_without_requ
         "iqiyi",
         "tencent",
         "youku",
+        "official_douban",
         "sohu",
         "remote_douban",
     ]

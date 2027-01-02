@@ -371,7 +371,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             "Bangumi-data 动漫季号消歧（实验，首次启用需下载几 MB 数据集）"
         )
         self.douban_cookie_edit = QPlainTextEdit()
-        self.douban_cookie_edit.setPlaceholderText("填写豆瓣 Cookie；留空时跳过豆瓣官方抓取")
+        self.douban_cookie_edit.setPlaceholderText("可选；优先使用免 Cookie 接口，失败时使用 Cookie 抓取")
         self.tmdb_api_key_edit = QLineEdit()
         self.tmdb_api_key_edit.setPlaceholderText("可选；代理已隐藏 Key 时可留空")
         self.tmdb_endpoint_combo = FlatComboBox()

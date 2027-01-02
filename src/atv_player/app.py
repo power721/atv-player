@@ -1072,7 +1072,7 @@ class AppCoordinator(QObject):
             providers.append(TencentMetadataProvider())
         if enabled("youku"):
             providers.append(YoukuMetadataProvider())
-        if enabled("official_douban") and str(config.metadata_douban_cookie or "").strip():
+        if enabled("official_douban"):
             local_douban_client = LocalDoubanClient(
                 cookie=config.metadata_douban_cookie,
                 proxy_decider=proxy_decider,
@@ -1203,7 +1203,7 @@ class AppCoordinator(QObject):
             return None
         proxy_decider = self._build_proxy_decider()
         douban_client = None
-        if "official_douban" not in disabled_provider_ids and str(config.metadata_douban_cookie or "").strip():
+        if "official_douban" not in disabled_provider_ids:
             douban_client = LocalDoubanClient(
                 cookie=config.metadata_douban_cookie,
                 proxy_decider=proxy_decider,

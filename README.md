@@ -215,7 +215,7 @@ uv run atv-player
 - 直播源、手动频道、EPG 配置
 - 插件配置、缓存路径和加载日志
 - 弹幕偏好（启用、行数、显示模式、颜色、位置、速率、字号）
-- 元数据增强配置（启用状态、TMDB API Key、TMDB 代理地址、Bangumi Token、豆瓣 Cookie、剧集标题增强；代理已隐藏 Key 时可不填 TMDB API Key）
+- 元数据增强配置（启用状态、TMDB API Key、TMDB 代理地址、Bangumi Token、豆瓣 Cookie、剧集标题增强；豆瓣官方优先使用免 Cookie 接口，Cookie 可选；代理已隐藏 Key 时可不填 TMDB API Key）
 - MDBList 片单（个人 API Key、测试连接、片单地址；配置后「全球片单」多出 MDBList 分类，使用自己的配额）
 - 字幕站配置（启用的字幕站、SubDL API Key、射手网 Token、OpenSubtitles API Key）
 - 元数据手动绑定记录
