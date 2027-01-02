@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 import httpx
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, QTimer, Qt, QUrl, QUrlQuery, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, QThread, QTimer, Qt, QUrl, QUrlQuery, Signal
 from PySide6.QtGui import (
     QActionGroup,
     QBrush,
@@ -8240,6 +8240,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         session = self.session
         self._pending_metadata_session = session
         session.metadata_hydrated = True
+        force_refresh = self._restart_episode_title_after_next_metadata_hydration
         if self._restart_episode_title_after_next_metadata_hydration:
             self._force_episode_title_restart_on_metadata_request_id = request_id
             self._restart_episode_title_after_next_metadata_hydration = False
@@ -8271,6 +8272,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         hydration_session = replace(
             hydration_session,
             vod=self._metadata_hydration_vod(hydration_session.vod),
+            metadata_force_refresh=force_refresh,
         )
         hydration_current_item = None
         if 0 <= hydration_session.start_index < len(hydration_session.playlist):
@@ -8292,6 +8294,13 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                 return
             if not self._is_window_alive():
                 return
+            if (
+                force_refresh
+                and updated_vod is not None
+                and self.session is session
+                and request_id == self._metadata_request_id
+            ):
+                self._write_back_local_metadata(updated_vod, overwrite_poster=True)
             self._metadata_hydration_signals.succeeded.emit(request_id, updated_vod)
 
         threading.Thread(target=run, daemon=True).start()
@@ -8377,11 +8386,47 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self._refresh_window_title()
         if metadata_log:
             self._append_log(metadata_log)
+        # 本地媒体会话:自动水合(含"自动刮削"重跑)出的结果也落盘,和"应用结果"同一条路。
+        if not force_restart_episode_titles:
+            self._write_back_local_metadata(updated_vod)
         if force_restart_episode_titles:
             self.session.episode_titles_hydrated = False
             self._start_episode_title_enhancement()
         else:
             self._maybe_research_danmaku_after_metadata()
+
+    def _write_back_local_metadata(
+        self, vod: VodItem, *, overwrite_poster: bool = False
+    ) -> None:
+        """本地媒体会话:把刮削结果写回媒体目录(nfo + 海报)。
+
+        非本地会话(没有写回器)或作品不在本地(没有路径)时什么都不做。海报要下载,
+        可能几秒,所以放后台线程——水合成功这条是 GUI 线程调进来的,不能卡住界面;
+        "应用结果"那条本身已在工作线程里,不再套线程。
+        """
+        write_back = getattr(self.session, "local_metadata_writer", None)
+        if not callable(write_back) or not str(getattr(vod, "path", "") or "").strip():
+            return
+        snapshot = replace(vod)
+
+        def run() -> None:
+            try:
+                if overwrite_poster:
+                    write_back(snapshot, overwrite_poster=True)
+                else:
+                    write_back(snapshot)
+            except Exception:
+                logger.warning(
+                    "Local metadata write-back failed vod_id=%s",
+                    str(getattr(snapshot, "vod_id", "") or ""),
+                    exc_info=True,
+                    extra={"log_category": "metadata", "log_source": "app"},
+                )
+
+        if QThread.currentThread() is self.thread():
+            threading.Thread(target=run, daemon=True).start()
+        else:
+            run()
 
     def _maybe_research_danmaku_after_metadata(self) -> None:
         """Re-search danmaku once after metadata hydrates the current item.
@@ -12925,6 +12970,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
                             exc_info=exc,
                             extra={"log_category": "metadata", "log_source": "app"},
                         )
+            # 本地媒体会话:刮削结果写回媒体目录(nfo + 海报),与海报墙后台刮削同一套落盘。
+            self._write_back_local_metadata(updated_vod, overwrite_poster=True)
             if self._is_window_alive():
                 self._metadata_scrape_signals.apply_succeeded.emit(
                     request_id,

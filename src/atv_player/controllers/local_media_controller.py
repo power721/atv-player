@@ -8,10 +8,12 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from pathlib import Path
 
 from atv_player import local_media
+from atv_player import local_nfo
 from atv_player.local_media import (
     LOCAL_LIBRARY_VIEW_BROWSE,
     LOCAL_LIBRARY_VIEW_POSTER,
@@ -41,6 +43,7 @@ _SUBTITLE_FORMAT_HINTS = {".ass": "ass", ".ssa": "ssa", ".srt": "srt", ".vtt": "
 #: 库内搜索的有界上限:最多访问的目录条目数 / 最多收集的命中数。
 _SEARCH_MAX_ENTRIES = 20000
 _SEARCH_MAX_MATCHES = 600
+logger = logging.getLogger(__name__)
 
 
 def _subtitle_format_hint(path: Path) -> str:
@@ -62,14 +65,29 @@ class LocalMediaController:
         playback_history_loader: Callable[[str], HistoryRecord | None] | None = None,
         playback_history_saver: Callable[[str, dict[str, object]], None] | None = None,
         work_metadata: object | None = None,
+        poster_loader: Callable[[str], bytes | None] | None = None,
+        write_back_enabled_loader: Callable[[], bool] | None = None,
     ) -> None:
         self._config_loader = config_loader
         self._playback_history_loader = playback_history_loader
         self._playback_history_saver = playback_history_saver
         # 海报墙的元数据入口(缓存优先填充 + 后台刮削);None=海报墙只出目录级兜底。
         self._work_metadata = work_metadata
+        # 刮削结果落盘(nfo + poster)用的海报下载器与开关;没有下载器就只写 nfo。
+        self._poster_loader = poster_loader
+        self._write_back_enabled_loader = write_back_enabled_loader
         # 本会话里后台刮削已试过的作品(成功或失败都算),防止看一页刮一页死循环。
         self._scrape_attempted: set[str] = set()
+        # 目录里已有 nfo 的作品:本地已整理,不再刮削、也不拿缓存覆盖 nfo 的内容。
+        self._locally_indexed: set[str] = set()
+
+    def write_back_enabled(self) -> bool:
+        if self._write_back_enabled_loader is None:
+            return False
+        try:
+            return bool(self._write_back_enabled_loader())
+        except Exception:
+            return False
 
     # ── 媒体库配置 ────────────────────────────────────────────────────────
 
@@ -174,7 +192,8 @@ class LocalMediaController:
         )
         if episode_count > 1:
             item.type_name = "电视剧"
-        self._enrich_work_cached(item)
+        if not self._apply_existing_nfo(item):
+            self._enrich_work_cached(item)
         return item
 
     def _file_work_item(self, path: Path) -> VodItem:
@@ -191,8 +210,26 @@ class LocalMediaController:
             local_query_year=year,
         )
         item.type_name = "电影"
-        self._enrich_work_cached(item)
+        if not self._apply_existing_nfo(item):
+            self._enrich_work_cached(item)
         return item
+
+    def _apply_existing_nfo(self, item: VodItem) -> bool:
+        """目录里已有 nfo 就直接用,不依赖刮削缓存;返回是否命中。
+
+        命中 = 本地已整理:之后不再排进刮削队列,缓存 enrich 也跳过——nfo 是用户或
+        别的媒体服务器整理过的,比缓存可信,不能被缓存里的标题盖掉。
+        """
+        try:
+            nfo_path = local_nfo.existing_nfo_path(item)
+            if nfo_path is None:
+                return False
+            local_nfo.apply_nfo(item, local_nfo.read_nfo(nfo_path))
+        except Exception:
+            # 坏 nfo 不能挡住列表,回退到缓存/刮削。
+            return False
+        self._locally_indexed.add(str(item.vod_id))
+        return True
 
     def _enrich_work_cached(self, item: VodItem) -> None:
         if self._work_metadata is None:
@@ -228,19 +265,25 @@ class LocalMediaController:
     # ── 海报墙:后台刮削与详情 ───────────────────────────────────────────
 
     def work_needs_scrape(self, item: VodItem) -> bool:
-        """卡片值得排进后台刮削队列:还没海报,或还没有可用的详情身份,且本轮没试过。"""
+        """卡片要不要排进后台刮削队列:看"本地整理好没有",不是看卡片有没有图。
+
+        整理好 = 目录里有 nfo。只要没 nfo 就该走一遍刮削——哪怕卡片已经从缓存拿到了
+        海报 URL,这一遍的目的正是把 nfo 和 poster 落盘(命中缓存时不起网,很便宜)。
+        曾按"有海报+有详情身份就不刮"判定,结果缓存命中的作品永远不落盘。
+        """
         if self._work_metadata is None:
             return False
         vod_id = str(item.vod_id)
-        # "已试过"的门放最前:失败的作品卡片状态不变,不拦住就会反复排队。
-        if vod_id in self._scrape_attempted:
+        # 本地已有 nfo = 已整理过,永远不刮(否则每次进海报墙都重刮一遍)。
+        # 以磁盘为准而不是只看集合:用户手动删掉 nfo 就该重新排队。
+        if local_nfo.existing_nfo_path(item) is not None:
+            self._locally_indexed.add(vod_id)
             return False
-        if not str(getattr(item, "vod_pic", "") or ""):
-            return True
-        return self.work_detail_identity(item) is None
+        # 本轮已试过(成功失败都算):失败的作品磁盘状态不变,不拦住就会反复排队。
+        return vod_id not in self._scrape_attempted
 
     def scrape_work(self, item: VodItem) -> VodItem | None:
-        """后台线程:刮削一个作品,返回刮削后的作品(失败/没变化返回 None)。
+        """后台线程:刮削一个作品并落盘(nfo + poster),返回刮削后的作品。
 
         调用方随后应当用缓存重新 enrich 列表上的那条,而不是直接用返回值替换
         ——保证海报墙与播放会话读同一份缓存。
@@ -250,6 +293,10 @@ class LocalMediaController:
         vod_id = str(item.vod_id)
         if vod_id in self._scrape_attempted:
             return None
+        # 本地已有 nfo 就不刮:这道门不能只靠 work_needs_scrape,调用方可能直接调这里。
+        if local_nfo.existing_nfo_path(item) is not None:
+            self._locally_indexed.add(vod_id)
+            return None
         self._scrape_attempted.add(vod_id)
         try:
             hydrated = self._work_metadata.hydrate(item)
@@ -257,10 +304,62 @@ class LocalMediaController:
             return None
         if hydrated is None or str(hydrated.vod_id) != vod_id:
             return None
+        nfo, poster = self.write_back_work(hydrated)
+        if poster is not None:
+            # 海报已落盘:卡片直接指向本地文件,刷新时不用再下载、也不依赖缓存。
+            hydrated.vod_pic = str(poster)
+        # 只有 nfo 真的落了盘才算"本地已整理";落盘关着/写失败时磁盘没变,
+        # 下次进来照常按 nfo 判断(会再排一次队,由 _scrape_attempted 挡住重复)。
+        if nfo is not None:
+            self._locally_indexed.add(vod_id)
         return hydrated
 
+    def _write_back_for_session(
+        self, work: VodItem, *, overwrite_poster: bool = False
+    ) -> None:
+        """给播放窗口用的写回回调:失败只记日志,不能打断刮削应用。"""
+        if not overwrite_poster and local_nfo.load_metadata_from_nfo(work) is not None:
+            return
+        self.write_back_work(work, overwrite_poster=overwrite_poster)
+
+    def write_back_work(
+        self, work: VodItem, *, overwrite_poster: bool = False
+    ) -> tuple[Path | None, Path | None]:
+        """把刮削结果写回媒体目录(nfo 一定写,海报按需下载后写)。
+
+        开关关着或作品不在本地(没有路径)时什么都不写。播放窗口"应用刮削结果"
+        时也调这里,两条路落盘格式一致。
+        """
+        if not self.write_back_enabled():
+            return (None, None)
+        # 什么都没刮出来就别写一个只有目录名的空 nfo——那会让作品从此被当成"已整理"。
+        if not local_nfo.work_has_metadata(work):
+            return (None, None)
+        try:
+            return local_nfo.write_back(
+                work,
+                poster_loader=self._poster_loader,
+                overwrite_poster=overwrite_poster,
+            )
+        except Exception:
+            logger.warning("本地作品刮削结果落盘失败 vod_id=%s", getattr(work, "vod_id", ""), exc_info=True)
+            return (None, None)
+
     def work_detail_identity(self, item: VodItem) -> tuple[str, str] | None:
-        """已刮削出 TMDB 身份的作品给 (media_type, tmdb_id),供「查看详情」。"""
+        """已刮削出 TMDB 身份的作品给 (media_type, tmdb_id),供「查看详情」。
+
+        先看 nfo 里的 TMDB uniqueid(本地已整理的作品不用再翻缓存),没有再查缓存。
+        """
+        try:
+            nfo_path = local_nfo.existing_nfo_path(item)
+            if nfo_path is not None:
+                data = local_nfo.read_nfo(nfo_path)
+                tmdb_id = str(data.get("id_tmdb", "") or "").strip()
+                if tmdb_id:
+                    media_type = "tv" if nfo_path.name == "tvshow.nfo" else "movie"
+                    return media_type, tmdb_id
+        except Exception:
+            pass
         if self._work_metadata is None:
             return None
         try:
@@ -390,6 +489,8 @@ class LocalMediaController:
             vod_year=str(release.year) if release.year else "",
             vod_pic=folder_poster_path(directory),
             path=str(directory),
+            vod_tag=WORK_VOD_TAG,
+            category_name="剧集" if len(files) > 1 else "电影",
         )
         return self._build_session_request(
             playlist=[self._play_item(file, index) for index, file in enumerate(files)],
@@ -415,11 +516,27 @@ class LocalMediaController:
 
     def _file_session_vod(self, video_path: Path) -> VodItem:
         release = parse_release_name(video_path.name)
+        work_path = video_path
+        directory = VodItem(
+            vod_id=str(video_path.parent), vod_name=video_path.parent.name,
+            path=str(video_path.parent),
+        )
+        file_work = VodItem(
+            vod_id=str(video_path), vod_name=video_path.stem, path=str(video_path)
+        )
+        if local_nfo.existing_nfo_path(file_work) is None and (
+            local_nfo.existing_nfo_path(directory) is not None
+            or (
+                release.episode is not None
+                and count_media_files(video_path.parent) > 1
+            )
+        ):
+            work_path = video_path.parent
         return VodItem(
             vod_id=str(video_path),
             vod_name=release.title or video_path.stem or video_path.name,
             vod_year=str(release.year) if release.year else "",
-            path=str(video_path),
+            path=str(work_path),
         )
 
     def _build_session_request(
@@ -431,6 +548,12 @@ class LocalMediaController:
         source_path: str,
         source_vod_id: str,
     ) -> OpenPlayerRequest:
+        vod = local_nfo.load_metadata_from_nfo(vod) or vod
+        work_path = Path(vod.path)
+        for item in playlist:
+            item_path = Path(item.path)
+            if item_path == work_path or item_path.is_relative_to(work_path):
+                item.media_title = vod.vod_name
         history_loader, history_saver = self._history_callbacks(source_vod_id)
         return OpenPlayerRequest(
             vod=vod,
@@ -445,6 +568,8 @@ class LocalMediaController:
             use_local_history=False,
             playback_history_loader=history_loader,
             playback_history_saver=history_saver,
+            # 播放窗口"应用刮削结果"时把结果写回媒体目录(开关关着时写回器自己什么都不做)。
+            local_metadata_writer=self._write_back_for_session,
         )
 
     def _history_callbacks(self, vod_id: str) -> tuple:

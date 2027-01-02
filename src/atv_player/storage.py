@@ -724,7 +724,8 @@ class SettingsRepository:
                     history_view_mode TEXT NOT NULL DEFAULT 'card',
                     local_library_enabled INTEGER NOT NULL DEFAULT 0,
                     local_library_roots TEXT NOT NULL DEFAULT '[]',
-                    local_library_view TEXT NOT NULL DEFAULT 'poster'
+                    local_library_view TEXT NOT NULL DEFAULT 'poster',
+                    local_library_write_back INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
@@ -1256,6 +1257,10 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN local_library_view TEXT NOT NULL DEFAULT 'poster'"
                 )
+            if "local_library_write_back" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN local_library_write_back INTEGER NOT NULL DEFAULT 1"
+                )
             conn.execute(
                 """
                 INSERT INTO app_config (
@@ -1557,7 +1562,8 @@ class SettingsRepository:
                     history_view_mode,
                     local_library_enabled,
                     local_library_roots,
-                    local_library_view
+                    local_library_view,
+                    local_library_write_back
                 FROM app_config
                 WHERE id = 1
                 """
@@ -1695,6 +1701,7 @@ class SettingsRepository:
             local_library_enabled,
             local_library_roots,
             local_library_view,
+            local_library_write_back,
         ) = row
         return AppConfig(
             base_url=base_url,
@@ -1883,6 +1890,7 @@ class SettingsRepository:
             local_library_enabled=bool(local_library_enabled),
             local_library_roots=_normalize_local_library_roots(local_library_roots),
             local_library_view=_normalize_local_library_view(local_library_view),
+            local_library_write_back=bool(local_library_write_back),
         )
 
     def save_config(self, config: AppConfig) -> None:
@@ -2021,7 +2029,8 @@ class SettingsRepository:
                     history_view_mode = ?,
                     local_library_enabled = ?,
                     local_library_roots = ?,
-                    local_library_view = ?
+                    local_library_view = ?,
+                    local_library_write_back = ?
                 WHERE id = 1
                 """,
                 (
@@ -2197,6 +2206,7 @@ class SettingsRepository:
                         ensure_ascii=False,
                     ),
                     _normalize_local_library_view(getattr(config, "local_library_view", "poster")),
+                    int(bool(getattr(config, "local_library_write_back", True))),
                 ),
             )
 

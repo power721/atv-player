@@ -309,6 +309,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.local_library_roots_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.local_library_roots_list.setMinimumHeight(96)
         self.local_library_roots_list.setMaximumHeight(160)
+        self.local_library_write_back_checkbox = QCheckBox(
+            "刮削结果写回媒体目录(生成 nfo 文件和海报,Kodi / Jellyfin / Emby 可直接读取)"
+        )
         self.local_library_add_button = QPushButton("添加目录")
         self.local_library_remove_button = QPushButton("移除")
         self.local_library_hint_label = QLabel(
@@ -659,6 +662,9 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.local_library_enabled_checkbox.setChecked(
             bool(getattr(config, "local_library_enabled", False))
         )
+        self.local_library_write_back_checkbox.setChecked(
+            bool(getattr(config, "local_library_write_back", True))
+        )
         self.local_library_roots_list.clear()
         for root in getattr(config, "local_library_roots", None) or []:
             self.local_library_roots_list.addItem(str(root))
@@ -777,6 +783,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         local_media_layout = QFormLayout()
         local_media_layout.addRow(self.local_library_enabled_checkbox)
         local_media_layout.addRow("媒体目录", self.local_library_roots_list)
+        local_media_layout.addRow(self.local_library_write_back_checkbox)
         local_roots_button_row = QHBoxLayout()
         local_roots_button_row.addWidget(self.local_library_add_button)
         local_roots_button_row.addWidget(self.local_library_remove_button)
@@ -1874,6 +1881,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self._config.manga_prefetch_fixed = self.manga_prefetch_fixed_checkbox.isChecked()
         self._config.manga_prefetch_count = self.manga_prefetch_count_spinbox.value()
         self._config.local_library_enabled = self.local_library_enabled_checkbox.isChecked()
+        self._config.local_library_write_back = self.local_library_write_back_checkbox.isChecked()
         self._config.local_library_roots = [
             self.local_library_roots_list.item(index).text().strip()
             for index in range(self.local_library_roots_list.count())

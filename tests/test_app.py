@@ -12094,3 +12094,129 @@ def test_app_coordinator_wires_local_media_controller_into_main_window(monkeypat
     assert captured["history_repository"] is not None
     assert controller._playback_history_loader is not None
     assert controller._playback_history_saver is not None
+
+
+
+def test_metadata_source_kind_gates_agree_across_all_entry_points(monkeypatch, tmp_path) -> None:
+    """元数据工厂(app)与请求预处理(主窗口)用的是同一份来源名单。
+
+    曾因为两边各写一份、加来源时只改了一边:本地会话的刮削对话框静默打不开
+    (工厂返回 None,播放窗口拿到 None 就直接 return)。这条守卫锁住"必须含 local"
+    且工厂对 local 真的放行。
+    """
+    from atv_player.models import METADATA_PLUGIN_SOURCE_KINDS, METADATA_SOURCE_KINDS
+
+    assert "local" in METADATA_PLUGIN_SOURCE_KINDS
+    assert "local" in METADATA_SOURCE_KINDS
+    assert METADATA_SOURCE_KINDS == METADATA_PLUGIN_SOURCE_KINDS - {"plugin"}
+
+    repo = app_module.SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    config.metadata_enhancement_enabled = True
+    repo.save_config(config)
+    coordinator = AppCoordinator(repo)
+    # providers 一个都不配,工厂只会因来源门或总开关返回 None
+    monkeypatch.setattr(coordinator, "_build_metadata_providers", lambda **kwargs: [])
+    monkeypatch.setattr(coordinator, "_build_metadata_ai_enrichment_service", lambda config: None)
+
+    vod = VodItem(vod_id="/tmp/movie.mkv", vod_name="Movie", path="/tmp/movie.mkv")
+    scrape = coordinator._build_metadata_scrape_service_factory(_NeverApi())(
+        source_kind="local", source_key="", vod=vod
+    )
+    assert scrape is not None, "本地会话必须能拿到刮削服务,否则刮削对话框打不开"
+
+    # 总开关关着才返回 None
+    config.metadata_enhancement_enabled = False
+    repo.save_config(config)
+    assert coordinator._build_metadata_scrape_service_factory(_NeverApi())(
+        source_kind="local", source_key="", vod=vod
+    ) is None
+
+
+class _NeverApi:
+    """providers 已被打桩,这个 api_client 不会被真的用到。"""
+
+
+@pytest.mark.parametrize("force_refresh", [False, True])
+def test_local_hydration_uses_nfo_before_network_metadata(
+    monkeypatch, tmp_path, force_refresh: bool
+) -> None:
+    from atv_player.controllers.player_controller import PlayerSession
+
+    show = tmp_path / "3A10"
+    show.mkdir()
+    (show / "episode.mp4").write_bytes(b"")
+    nfo = show / "tvshow.nfo"
+    nfo.write_text(
+        '<tvshow><title>3年A班：从现在起，大家都是人</title><year>2019</year>'
+        '<plot>NFO 简介</plot><uniqueid type="tmdb">85529</uniqueid></tvshow>',
+        encoding="utf-8",
+    )
+    original_nfo = nfo.read_bytes()
+    poster = show / "poster.jpg"
+    poster.write_bytes(b"local-poster")
+    repo = app_module.SettingsRepository(tmp_path / "app.db")
+    coordinator = AppCoordinator(repo)
+    monkeypatch.setattr(app_module, "app_cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(coordinator, "_build_metadata_providers", lambda **kwargs: [])
+    calls = []
+
+    def wrong_metadata(self, context):
+        calls.append(context)
+        return app_module.replace(context.vod, vod_name="福音战士新剧场版：终")
+
+    monkeypatch.setattr(app_module.MetadataHydrator, "hydrate", wrong_metadata)
+    controller = LocalMediaController(config_loader=repo.load_config)
+    request = controller.build_request(str(show))
+    hydrate = coordinator._build_metadata_hydrator_factory(_NeverApi())(
+        request=request, source_kind="local", vod=request.vod
+    )
+    session = PlayerSession(
+        vod=request.vod, playlist=request.playlist, start_index=0,
+        start_position_seconds=0, speed=1.0,
+        metadata_force_refresh=force_refresh,
+    )
+
+    updated = hydrate(session)
+
+    expected_title = (
+        "福音战士新剧场版：终" if force_refresh else "3年A班：从现在起，大家都是人"
+    )
+    assert updated.vod_name == expected_title
+    assert updated.vod_year == "2019" and updated.vod_content == "NFO 简介"
+    assert updated.vod_pic == str(poster)
+    assert len(calls) == int(force_refresh)
+    assert nfo.read_bytes() == original_nfo
+
+
+def test_local_poster_write_back_refreshes_shared_image_cache(
+    monkeypatch, tmp_path
+) -> None:
+    from functools import partial
+
+    from atv_player.ui import poster_loader
+
+    cache = tmp_path / "poster-cache.img"
+    cache.write_bytes(b"old-poster")
+    monkeypatch.setattr(poster_loader, "poster_cache_path", lambda url: cache)
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(url)
+        return httpx.Response(
+            200, content=b"fresh-poster", request=httpx.Request("GET", url)
+        )
+
+    monkeypatch.setattr(
+        app_module,
+        "fetch_poster_bytes",
+        partial(poster_loader.fetch_poster_bytes, get=get),
+    )
+    coordinator = AppCoordinator(app_module.SettingsRepository(tmp_path / "app.db"))
+    monkeypatch.setattr(coordinator, "_build_proxy_decider", lambda: None)
+
+    result = coordinator._build_local_poster_loader()("http://img/poster.jpg")
+
+    assert result == b"fresh-poster"
+    assert cache.read_bytes() == b"fresh-poster"
+    assert calls == ["http://img/poster.jpg"]

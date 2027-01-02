@@ -88,7 +88,11 @@ class PlayerSession:
     subtitle_search_service: object | None = None
     metadata_binding_repository: object | None = None
     episode_title_override_repository: object | None = None
+    # 本地媒体会话:刮削结果写回媒体目录(nfo + 海报);其它来源为 None。
+    local_metadata_writer: object | None = None
     metadata_hydrated: bool = False
+    # 用户主动重跑自动刮削时跳过本地 NFO 快照。
+    metadata_force_refresh: bool = False
     episode_title_enhancer: Callable[[object], list[PlayItem] | None] | None = None
     episode_titles_hydrated: bool = False
     # 手动"重写剧集标题"时置位：跳过已保存的标题缓存，强制重新搜索
@@ -486,6 +490,7 @@ class PlayerController:
         metadata_scrape_service: object | None = None,
         subtitle_search_service: object | None = None,
         metadata_binding_repository: object | None = None,
+        local_metadata_writer: object | None = None,
         episode_title_override_repository: object | None = None,
         episode_title_enhancer: Callable[[object], list[PlayItem] | None] | None = None,
         danmaku_controller: object | None = None,
@@ -587,6 +592,7 @@ class PlayerController:
             metadata_scrape_service=metadata_scrape_service,
             subtitle_search_service=subtitle_search_service,
             metadata_binding_repository=metadata_binding_repository,
+            local_metadata_writer=local_metadata_writer,
             episode_title_override_repository=episode_title_override_repository,
             episode_title_enhancer=episode_title_enhancer,
             danmaku_controller=danmaku_controller,

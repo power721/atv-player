@@ -102,29 +102,29 @@ def test_scrape_queue_enriches_bare_cards_one_by_one(qtbot, library: Path) -> No
     assert not page.status_label.text().startswith("正在刮削")
 
 
-def test_scrape_queue_skips_cards_with_cache_and_respects_attempted(qtbot, library: Path) -> None:
+def test_scrape_queue_attempts_every_work_without_nfo_once(qtbot, library: Path) -> None:
+    """没有 nfo 的作品都排一遍队列(哪怕缓存里已有海报——这一遍是为了落盘);
+    刮了没改进的本轮不再排,避免看一页刮一页死循环。"""
     hydrated: list[str] = []
 
     class _Metadata:
         def enrich_cached(self, item):
             if Path(item.vod_id).name == "Alpha":
-                item.vod_pic = "http://img/alpha.jpg"
+                item.vod_pic = "http://img/alpha.jpg"  # 缓存里有图
 
         def detail_identity(self, item):
-            return ("tv", "1") if Path(item.vod_id).name == "Alpha" else None
+            return None
 
         def hydrate(self, item):
             hydrated.append(item.vod_id)
-            return item  # 刮了也没改进(模拟失败):下一次不该再排
+            return item  # 刮了也没写 nfo(落盘关着):下一次不该再排
 
     page, controller, _config = _make_page(qtbot, library, work_metadata=_Metadata())
     page.ensure_loaded()
-    qtbot.waitUntil(lambda: len(hydrated) == 2, timeout=5000)  # Beta, Gamma(Alpha 有缓存不排)
+    qtbot.waitUntil(lambda: len(hydrated) == 3, timeout=6000)
     _wait_idle(page)
-    assert {Path(v).name for v in hydrated} == {"Beta", "Gamma"}
-
-    # 没改进的作品本轮不再排队(避免看一页刮一页死循环)
-    assert all(not controller.work_needs_scrape(item) for item in page.items if Path(item.vod_id).name != "Alpha")
+    assert {Path(v).name for v in hydrated} == {"Alpha", "Beta", "Gamma"}
+    assert all(not controller.work_needs_scrape(item) for item in page.items)
 
 
 def test_refresh_clears_attempted_memory(qtbot, library: Path) -> None:

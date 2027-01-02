@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from atv_player.controllers.local_media_controller import LocalMediaController
+from atv_player.models import VodItem
 
 
 class _FakeConfig:
@@ -143,6 +144,77 @@ def test_build_request_missing_file_raises(tmp_path: Path) -> None:
     controller = _controller(tmp_path)
     with pytest.raises(ValueError):
         controller.build_request_from_path(tmp_path / "gone.mkv")
+
+
+@pytest.mark.parametrize("open_file", [False, True])
+def test_playback_request_reads_directory_nfo(tmp_path: Path, open_file: bool) -> None:
+    show = tmp_path / "3A10"
+    first = _write(show / "3A10.E01.720p.mp4")
+    _write(show / "3A10.E02.720p.mp4")
+    poster = _write(show / "poster.jpg")
+    _write(
+        show / "tvshow.nfo",
+        '<tvshow><title>3年A班：从现在起，大家都是人</title><year>2019</year>'
+        '<plot>NFO 简介</plot><rating>8.0</rating><genre>悬疑</genre>'
+        '<country>日本</country><language>日语</language>'
+        '<director>NFO 导演</director><actor><name>NFO 演员</name></actor>'
+        '<uniqueid type="tmdb">85529</uniqueid>'
+        '<uniqueid type="imdb">tt9899068</uniqueid></tvshow>',
+    )
+
+    controller = _controller(tmp_path, view="poster")
+    if open_file:
+        request = controller.build_request_from_path(first)
+    else:
+        cards, _ = controller.load_items(str(tmp_path), 1)
+        assert cards[0].vod_name == "3年A班：从现在起，大家都是人"
+        request = controller.build_request(cards[0].vod_id)
+
+    assert request.vod.vod_name == "3年A班：从现在起，大家都是人"
+    assert request.vod.vod_year == "2019"
+    assert request.vod.vod_content == "NFO 简介"
+    assert request.vod.vod_remarks == "8.0"
+    assert request.vod.vod_lang == "日语"
+    assert request.vod.category_name == "剧集"
+    assert request.vod.vod_pic == str(poster)
+    assert request.vod.path == str(show)
+    labels = {field.label for field in request.vod.detail_fields}
+    assert labels >= {"TMDB ID", "IMDb ID"}
+    assert all(item.media_title == request.vod.vod_name for item in request.playlist)
+
+
+def test_open_episode_writes_poster_to_series_directory(tmp_path: Path) -> None:
+    show = tmp_path / "3A10"
+    first = _write(show / "3A10.E01.720p.mp4")
+    _write(show / "3A10.E02.720p.mp4")
+    poster = _write(show / "poster.jpg", "old-poster")
+    controller = LocalMediaController(
+        config_loader=lambda: _FakeConfig([str(tmp_path)]),
+        write_back_enabled_loader=lambda: True,
+        poster_loader=lambda url: b"selected-poster",
+    )
+    request = controller.build_request_from_path(first)
+    request.vod.vod_pic = "http://img/selected.jpg"
+
+    request.local_metadata_writer(request.vod, overwrite_poster=True)
+
+    assert poster.read_bytes() == b"selected-poster"
+    assert (show / "tvshow.nfo").is_file()
+    assert not first.with_name(f"{first.stem}-poster.jpg").exists()
+
+
+def test_automatic_session_write_back_preserves_existing_nfo(tmp_path: Path) -> None:
+    show = _write(tmp_path / "Show" / "e01.mp4").parent
+    xml = '<tvshow><title>NFO 标题</title><custom>用户信息</custom></tvshow>'
+    nfo = _write(show / "tvshow.nfo", xml)
+    controller = LocalMediaController(
+        config_loader=lambda: None, write_back_enabled_loader=lambda: True,
+    )
+    request = controller.build_request(str(show))
+
+    request.local_metadata_writer(request.vod)
+
+    assert nfo.read_text(encoding="utf-8") == xml
 
 
 def test_build_request_unsupported_type_raises(tmp_path: Path) -> None:
@@ -298,29 +370,55 @@ def test_poster_wall_works_without_metadata_backend(tmp_path: Path) -> None:
     assert controller.work_detail_identity(items[0]) is None
 
 
-def test_poster_wall_scrape_queue_skips_cached_and_attempted(tmp_path: Path) -> None:
-    _write(tmp_path / "Scraped" / "e01.mkv")
+def test_poster_wall_scrape_queue_based_on_nfo_not_card_looks(tmp_path: Path) -> None:
+    """排队看"本地有没有 nfo",不看卡片有没有图。
+
+    回归:曾按"有海报+有详情身份就不刮"判定,缓存命中的作品永远不排进队列,
+    nfo 和 poster 永远不落盘。
+    """
+    _write(tmp_path / "Cached" / "e01.mkv")
     _write(tmp_path / "Bare" / "e01.mkv")
-    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Scraped"): "http://img/s.jpg"})
-    controller = _poster_controller(tmp_path, work_metadata=metadata)
+    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Cached"): "http://img/c.jpg"})
+    controller = LocalMediaController(
+        config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"), work_metadata=metadata
+    )
     items, _ = controller.load_items(str(tmp_path), 1)
     by_name = {item.vod_name.strip("《》"): item for item in items}
 
-    # 已有缓存(海报+详情身份)的不排;光着的才排
-    assert controller.work_needs_scrape(by_name["Scraped"]) is False
+    # 缓存已有海报的作品也要排(为了落盘);光着的更要排
+    assert by_name["Cached"].vod_pic == "http://img/c.jpg"
+    assert controller.work_needs_scrape(by_name["Cached"]) is True
     assert controller.work_needs_scrape(by_name["Bare"]) is True
-    # 已试过的直接不排(无论卡片状态),这条门要在最前面
-    by_name["Bare"].vod_pic = ""  # 保持光着,验证"已试过"门独立于卡片状态
 
-    # 刮一次(成功失败都)就不再排,防止看一页刮一页死循环
+    # 刮一次(成功失败都算)就不再排,防止看一页刮一页死循环
     assert controller.scrape_work(by_name["Bare"]) is by_name["Bare"]
     assert metadata.hydrated == [str(tmp_path / "Bare")]
     assert controller.work_needs_scrape(by_name["Bare"]) is False
     assert controller.scrape_work(by_name["Bare"]) is None  # 不重复刮
 
-    # 手动刷新清掉记忆,又能再试
+    # 手动刷新清掉记忆,又能再试(这条测试没开落盘,所以磁盘上没 nfo)
     controller.reset_scrape_memory()
     assert controller.work_needs_scrape(by_name["Bare"]) is True
+
+
+def test_scrape_with_write_back_on_lands_nfo_then_never_scrapes_again(tmp_path: Path) -> None:
+    """开落盘时:刮成功 → nfo 落盘 → 从此"本地已整理"不再刮;删掉 nfo 又会排。"""
+    _write(tmp_path / "Show" / "e01.mkv")
+    controller = LocalMediaController(
+        config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"),
+        work_metadata=_HydratingMetadata(),
+        write_back_enabled_loader=lambda: True,
+    )
+    items, _ = controller.load_items(str(tmp_path), 1)
+    work = items[0]
+    assert controller.work_needs_scrape(work) is True
+    assert controller.scrape_work(work) is not None
+    assert (tmp_path / "Show" / "movie.nfo").is_file()
+
+    controller.reset_scrape_memory()
+    assert controller.work_needs_scrape(work) is False  # 有 nfo 就永不刮
+    (tmp_path / "Show" / "movie.nfo").unlink()
+    assert controller.work_needs_scrape(work) is True  # 删掉 nfo 又会排
 
 
 def test_poster_wall_detail_identity_only_with_tmdb_record(tmp_path: Path) -> None:
@@ -355,3 +453,156 @@ def test_browse_view_still_lists_folders(tmp_path: Path) -> None:
     controller = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "browse"))
     items, _ = controller.load_items(str(tmp_path), 1)
     assert [item.vod_tag for item in items] == ["folder"]
+
+
+# ── 刮削结果落盘(nfo + poster)与 nfo 读盘 ─────────────────────────────
+
+
+class _HydratingMetadata(_RecordingWorkMetadata):
+    """hydrate 给作品填上刮削结果(海报 URL、简介、TMDB ID)。"""
+
+    def hydrate(self, item):
+        self.hydrated.append(item.vod_id)
+        item.vod_pic = "http://img/poster.jpg"
+        item.vod_content = "刮出来的简介"
+        item.vod_remarks = "8.7"
+        from atv_player.models import PlaybackDetailField
+        item.detail_fields = [PlaybackDetailField("TMDB ID", "42")]
+        return item
+
+
+def test_scrape_work_writes_nfo_and_poster_when_enabled(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    _write(tmp_path / "Show" / "e02.mkv")
+    downloaded: list[str] = []
+    controller = LocalMediaController(
+        config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"),
+        work_metadata=_HydratingMetadata(),
+        poster_loader=lambda url: downloaded.append(url) or b"poster-bytes",
+        write_back_enabled_loader=lambda: True,
+    )
+    items, _ = controller.load_items(str(tmp_path), 1)
+    controller.scrape_work(items[0])
+
+    nfo = tmp_path / "Show" / "tvshow.nfo"
+    assert nfo.is_file() and "<tvshow>" in nfo.read_text(encoding="utf-8")
+    assert "刮出来的简介" in nfo.read_text(encoding="utf-8")
+    assert 'type="tmdb"' in nfo.read_text(encoding="utf-8")
+    assert (tmp_path / "Show" / "poster.jpg").read_bytes() == b"poster-bytes"
+    assert downloaded == ["http://img/poster.jpg"]
+
+
+def test_scrape_work_write_back_disabled_writes_nothing(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    controller = LocalMediaController(
+        config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"),
+        work_metadata=_HydratingMetadata(),
+        poster_loader=lambda url: b"poster-bytes",
+        write_back_enabled_loader=lambda: False,
+    )
+    items, _ = controller.load_items(str(tmp_path), 1)
+    controller.scrape_work(items[0])
+    assert not (tmp_path / "Show" / "movie.nfo").exists()
+    assert not (tmp_path / "Show" / "poster.jpg").exists()
+    # 没有开关读取器时默认不写(别在没人同意的情况下往用户目录里写文件)
+    bare = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"))
+    assert bare.write_back_enabled() is False
+
+
+def test_existing_nfo_is_used_before_scraping(tmp_path: Path) -> None:
+    # Kodi/Jellyfin 已经整理过的库:目录里有 nfo 就直接读,不用等刮削
+    _write(tmp_path / "Oldboy" / "Oldboy.mkv")
+    _write(
+        tmp_path / "Oldboy" / "movie.nfo",
+        '<movie><title>老男孩</title><year>2003</year><plot>被囚禁十五年</plot>'
+        '<rating>8.4</rating><actor><name>崔岷植</name></actor></movie>',
+    )
+    controller = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"))
+    items, _ = controller.load_items(str(tmp_path), 1)
+    work = items[0]
+    assert work.vod_name == "老男孩" and work.vod_year == "2003"  # nfo 标题盖过目录名猜的
+    assert work.vod_content == "被囚禁十五年" and work.vod_remarks == "8.4"
+    assert work.local_query_title == "Oldboy"  # 查询锚不变,刮削缓存仍按原始名
+
+
+def test_broken_nfo_does_not_break_listing(tmp_path: Path) -> None:
+    _write(tmp_path / "Broken" / "Broken.mkv")
+    _write(tmp_path / "Broken" / "movie.nfo", "<movie><title>nope")
+    controller = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"))
+    items, _ = controller.load_items(str(tmp_path), 1)
+    assert items[0].vod_name == "Broken"
+
+
+def test_session_request_carries_write_back_callback(tmp_path: Path) -> None:
+    """播放窗口"应用刮削结果"时调请求上的回调:本地会话才带,nfo 落盘不打断应用。"""
+    _write(tmp_path / "Show" / "e01.mkv")
+    controller = LocalMediaController(
+        config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"),
+        write_back_enabled_loader=lambda: True,
+    )
+    request = controller.build_request_from_path(tmp_path / "Show" / "e01.mkv")
+    assert callable(request.local_metadata_writer)
+    applied = VodItem(
+        vod_id=str(tmp_path / "Show"), vod_name="手动纠正的标题", path=str(tmp_path / "Show"),
+        vod_content="手动选的简介",
+    )
+    request.local_metadata_writer(applied)
+    assert "手动纠正的标题" in (tmp_path / "Show" / "movie.nfo").read_text(encoding="utf-8")
+    # 远端来源的会话不带回调(没有本地路径可写)
+    remote = LocalMediaController(config_loader=lambda: _FakeConfig([], "poster"))
+    assert remote.build_request_from_path(_write(tmp_path / "loose.mp4")).local_metadata_writer is not None
+    assert remote.write_back_work(VodItem(vod_id="tmdb:tv:1", vod_name="x")) == (None, None)
+
+
+def test_existing_nfo_means_never_scrape_and_wins_over_cache(tmp_path: Path) -> None:
+    """回归:有 nfo 的作品每次进海报墙都重新刮削。nfo 存在 = 本地已整理,不再刮、
+    也不拿缓存里的标题盖掉 nfo 的。"""
+    _write(tmp_path / "Show" / "e01.mkv")
+    _write(tmp_path / "Show" / "e02.mkv")
+    _write(
+        tmp_path / "Show" / "tvshow.nfo",
+        '<tvshow><title>nfo 里的标题</title><year>2008</year>'
+        '<uniqueid type="tmdb" default="true">1396</uniqueid></tvshow>',
+    )
+    # 缓存里有另一套结果(标题不同),不该盖过 nfo
+    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Show"): "http://img/cached.jpg"})
+    controller = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"), work_metadata=metadata)
+    items, _ = controller.load_items(str(tmp_path), 1)
+    work = items[0]
+
+    assert work.vod_name == "nfo 里的标题" and work.vod_year == "2008"
+    assert work.vod_pic == ""  # 缓存 enrich 被跳过
+    assert "Show" not in metadata.enriched
+    # 不排刮削队列;重复进页面(重新 load)也不排
+    assert controller.work_needs_scrape(work) is False
+    items2, _ = controller.load_items(str(tmp_path), 1)
+    assert controller.work_needs_scrape(items2[0]) is False
+    assert controller.scrape_work(work) is None  # 直接调也不刮
+    assert metadata.hydrated == []
+    # 详情身份直接从 nfo 读,不翻缓存
+    assert controller.work_detail_identity(work) == ("tv", "1396")
+
+
+def test_nfo_written_by_player_window_stops_scraping_on_same_page(tmp_path: Path) -> None:
+    """播放窗口"应用结果"写了 nfo 后,同一页卡片(没重新 load)也不再排队。"""
+    _write(tmp_path / "Show" / "e01.mkv")
+    _write(tmp_path / "Show" / "e02.mkv")
+    metadata = _RecordingWorkMetadata()
+    controller = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"), work_metadata=metadata)
+    items, _ = controller.load_items(str(tmp_path), 1)
+    work = items[0]
+    assert controller.work_needs_scrape(work) is True  # 还没 nfo
+
+    _write(tmp_path / "Show" / "tvshow.nfo", "<tvshow><title>X</title></tvshow>")
+    assert controller.work_needs_scrape(work) is False  # 磁盘上有了,查得到
+
+
+def test_no_nfo_enriches_from_cache_and_still_queues_for_write_back(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Show"): "http://img/c.jpg"})
+    controller = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"), work_metadata=metadata)
+    items, _ = controller.load_items(str(tmp_path), 1)
+    work = items[0]
+    assert work.vod_pic == "http://img/c.jpg" and metadata.enriched  # 没有 nfo 才走缓存
+    # 缓存有图也照样排队:这一遍是为了把 nfo/poster 落盘
+    assert controller.work_needs_scrape(work) is True

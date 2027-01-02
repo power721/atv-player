@@ -218,6 +218,7 @@ def test_settings_repository_round_trips_local_library(tmp_path: Path) -> None:
     config.local_library_enabled = True
     config.local_library_roots = ["/media/movies", "/media/series", "/media/movies", "  "]
     config.local_library_view = "browse"
+    config.local_library_write_back = False
 
     repo.save_config(config)
     loaded = repo.load_config()
@@ -226,6 +227,7 @@ def test_settings_repository_round_trips_local_library(tmp_path: Path) -> None:
     assert loaded.local_library_enabled is True
     assert loaded.local_library_roots == ["/media/movies", "/media/series"]
     assert loaded.local_library_view == "browse"
+    assert loaded.local_library_write_back is False
     loaded.local_library_view = "nonsense"
     repo.save_config(loaded)
     assert repo.load_config().local_library_view == "poster"

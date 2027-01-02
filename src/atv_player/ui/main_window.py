@@ -82,6 +82,8 @@ from atv_player.log_store import AppLogFilter
 from atv_player.source_health import run_search_with_health, search_health_key
 from atv_player.manga import MANGA_VOD_TAG, is_manga_session, is_manga_vod
 from atv_player.models import (
+    METADATA_PLUGIN_SOURCE_KINDS,
+    METADATA_SOURCE_KINDS,
     AppConfig,
     BuiltinTabOverrides,
     FavoriteRecord,
@@ -7765,6 +7767,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             metadata_scrape_service=request.metadata_scrape_service,
             subtitle_search_service=self._subtitle_search_service,
             metadata_binding_repository=request.metadata_binding_repository,
+            local_metadata_writer=request.local_metadata_writer,
             episode_title_override_repository=request.episode_title_override_repository,
             episode_title_enhancer=request.episode_title_enhancer,
             danmaku_controller=request.danmaku_controller,
@@ -7816,7 +7819,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.metadata_hydrator is None
             and self._metadata_hydrator_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}
+            and request.source_kind in METADATA_SOURCE_KINDS
         ):
             request.metadata_hydrator = self._metadata_hydrator_factory(
                 request=request,
@@ -7827,7 +7830,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.metadata_scrape_service is None
             and self._metadata_scrape_service_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "plugin", "emby", "jellyfin", "feiniu", "msub", "local"}
+            and request.source_kind in METADATA_PLUGIN_SOURCE_KINDS
         ):
             request.metadata_scrape_service = self._metadata_scrape_service_factory(
                 request=request,
@@ -7838,7 +7841,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.danmaku_controller is None
             and self._danmaku_controller_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}
+            and request.source_kind in METADATA_SOURCE_KINDS
         ):
             request.danmaku_controller = self._danmaku_controller_factory(
                 request=request,
@@ -7849,7 +7852,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.episode_title_enhancer is None
             and self._episode_title_enhancer_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}
+            and request.source_kind in METADATA_SOURCE_KINDS
         ):
             request.episode_title_enhancer = self._episode_title_enhancer_factory(
                 request=request,

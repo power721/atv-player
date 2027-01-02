@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from atv_player.api import ApiClient, ApiError, UnauthorizedError
+from atv_player import local_nfo
 from atv_player.ai import (
     AIEnrichmentService,
     AIProviderConfig,
@@ -126,7 +127,14 @@ from atv_player.metadata.providers.tmdb import TMDBProvider, infer_tmdb_media_ty
 from atv_player.metadata.providers.tmdb_client import TMDBClient
 from atv_player.metadata.providers.youku import YoukuMetadataProvider
 from atv_player.metadata.query import infer_metadata_category_name_from_title, is_short_drama_collection
-from atv_player.models import AppConfig, LiveEpgConfig, PlayItem, VodItem
+from atv_player.models import (
+    METADATA_PLUGIN_SOURCE_KINDS,
+    METADATA_SOURCE_KINDS,
+    AppConfig,
+    LiveEpgConfig,
+    PlayItem,
+    VodItem,
+)
 from atv_player.network_proxy import ProxyConfig, ProxyDecider, build_httpx_kwargs_for_url
 from atv_player.paths import (
     app_cache_dir,
@@ -151,7 +159,7 @@ from atv_player.search import SmartSearchController
 from atv_player.yt_dlp_service import YtdlpPlaybackService
 from atv_player.storage import SettingsRepository
 from atv_player.time_utils import is_refresh_stale
-from atv_player.ui.poster_loader import set_proxy_decider_loader
+from atv_player.ui.poster_loader import fetch_poster_bytes, set_proxy_decider_loader
 from atv_player.ui.login_window import LoginWindow
 from atv_player.ui.main_window import MainWindow, load_direct_parse_detail
 from atv_player.ui.icon_cache import load_icon
@@ -1089,7 +1097,7 @@ class AppCoordinator(QObject):
     def _build_metadata_hydrator_factory(self, api_client: ApiClient):
         cache = MetadataCache(app_cache_dir() / "metadata")
         # bilibili 不参与元数据增强:B站详情是单集(aid)维度,系列级刮削会覆盖单集信息(如评论入口)
-        supported_sources = {"browse", "telegram", "telegram_channel", "plugin", "emby", "jellyfin", "feiniu", "msub"}
+        supported_sources = METADATA_PLUGIN_SOURCE_KINDS
 
         def factory(*, request=None, source_kind: str = "", source_key: str = "", vod=None, raw_detail=None):
             del request
@@ -1114,6 +1122,12 @@ class AppCoordinator(QObject):
 
             def hydrate(session) -> object:
                 session_vod = getattr(session, "vod", None) or vod
+                if source_kind == "local" and not getattr(
+                    session, "metadata_force_refresh", False
+                ):
+                    local_metadata = local_nfo.load_metadata_from_nfo(session_vod)
+                    if local_metadata is not None:
+                        return local_metadata
                 playlist = list(getattr(session, "playlist", []) or [])
                 start_index = int(getattr(session, "start_index", 0) or 0)
                 current_item = playlist[start_index] if 0 <= start_index < len(playlist) else None
@@ -1134,7 +1148,7 @@ class AppCoordinator(QObject):
     def _build_metadata_scrape_service_factory(self, api_client: ApiClient):
         cache = MetadataCache(app_cache_dir() / "metadata")
         # bilibili 不参与元数据增强(同上:单集详情 vs 系列刮削)
-        supported_sources = {"browse", "telegram", "telegram_channel", "plugin", "emby", "jellyfin", "feiniu", "msub"}
+        supported_sources = METADATA_PLUGIN_SOURCE_KINDS
 
         def factory(*, request=None, source_kind: str = "", source_key: str = "", vod=None, raw_detail=None):
             del request, source_key
@@ -1204,10 +1218,21 @@ class AppCoordinator(QObject):
             douban_client=douban_client,
         )
 
+    def _build_local_poster_loader(self):
+        """本地媒体库落盘海报用的下载器:复用封面那套域名请求头与代理决策。"""
+        proxy_decider = self._build_proxy_decider()
+
+        def load(image_url: str) -> bytes | None:
+            return fetch_poster_bytes(
+                image_url, proxy_decider=proxy_decider, force_refresh=True
+            )
+
+        return load
+
     def _build_danmaku_controller_factory(self):
         def factory(*, request=None, source_kind: str = "", source_key: str = "", vod=None, raw_detail=None):
             del request, source_key, raw_detail
-            if source_kind not in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}:
+            if source_kind not in METADATA_SOURCE_KINDS:
                 return None
             if vod is not None and is_short_drama_collection(vod.vod_name, vod.category_name, vod.type_name):
                 return None
@@ -2642,6 +2667,10 @@ class AppCoordinator(QObject):
                 ),
                 binding_repository=self._metadata_binding_repository,
                 enabled_loader=lambda: bool(self.repo.load_config().metadata_enhancement_enabled),
+            ),
+            poster_loader=self._build_local_poster_loader(),
+            write_back_enabled_loader=lambda: bool(
+                self.repo.load_config().local_library_write_back
             ),
         )
         pansou_controller = PansouController(browse_controller) if bool(capabilities.get("pansou")) else None

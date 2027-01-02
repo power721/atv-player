@@ -1,6 +1,7 @@
 import re
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1803,6 +1804,57 @@ def test_player_window_metadata_scrape_apply_refreshes_metadata_and_saves_bindin
     assert bindings.saved == [("深空彼岸", "2026", "tmdb", "movie:1", "深空彼岸", "2026")]
     assert "元数据已更新" in window.log_view.toPlainText()
     assert "已绑定手动刮削结果" in window.log_view.toPlainText()
+
+
+@pytest.mark.parametrize("existing_poster", [False, True])
+def test_player_window_manual_scrape_writes_selected_local_poster(
+    qtbot, tmp_path: Path, existing_poster: bool
+) -> None:
+    from atv_player.controllers.local_media_controller import LocalMediaController
+
+    show = tmp_path / "Show"
+    show.mkdir()
+    media = show / "e01.mkv"
+    media.write_bytes(b"")
+    poster = show / "poster.jpg"
+    if existing_poster:
+        poster.write_bytes(b"old-poster")
+    downloads: list[str] = []
+    controller = LocalMediaController(
+        config_loader=lambda: None,
+        write_back_enabled_loader=lambda: True,
+        poster_loader=lambda url: downloads.append(url) or b"selected-poster",
+    )
+
+    class LocalScrapeService(FakeMetadataScrapeService):
+        def apply(self, vod, candidate):
+            return replace(super().apply(vod, candidate), path=vod.path)
+
+    session = PlayerSession(
+        vod=VodItem(
+            vod_id=str(show), vod_name="深空彼岸", path=str(show),
+            vod_pic=str(poster) if existing_poster else "",
+        ),
+        playlist=[PlayItem(title="e01", url=str(media))],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        metadata_scrape_service=LocalScrapeService(),
+        local_metadata_writer=controller._write_back_for_session,
+    )
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    window.open_session(session)
+    window._open_metadata_scrape_dialog()
+    window._rerun_metadata_scrape_search()
+    qtbot.waitUntil(lambda: window._metadata_scrape_result_list.count() == 1)
+
+    window._apply_selected_metadata_scrape_result()
+
+    qtbot.waitUntil(lambda: "已绑定手动刮削结果" in window.log_view.toPlainText())
+    assert poster.read_bytes() == b"selected-poster"
+    assert downloads == ["https://img.example/poster.jpg"]
+    assert "<plot>豆瓣简介</plot>" in (show / "movie.nfo").read_text(encoding="utf-8")
 
 
 def test_player_window_danmaku_source_dialog_falls_back_to_current_vod_title_when_search_title_missing(qtbot) -> None:
@@ -30162,3 +30214,118 @@ def test_hold_right_or_mouse_temporarily_boosts_without_seeking(qtbot) -> None:
     window.video_widget.left_released.emit()
     assert video.set_speed_calls == [2.0, 1.25, 2.0, 1.25]
     assert window.speed_hold_badge.isHidden()
+
+
+def test_player_window_local_metadata_hydration_writes_back_nfo(qtbot, tmp_path: Path) -> None:
+    """本地会话自动水合(含"自动刮削"重跑)出结果后要写回媒体目录。
+
+    回归:之前只有"应用结果"写了 nfo,自动水合成功后没写——播放窗口点"自动刮削"
+    后 nfo 不更新。
+    """
+    show = tmp_path / "Show"
+    (show / "e01.mkv").parent.mkdir(parents=True, exist_ok=True)
+    (show / "e01.mkv").write_bytes(b"")
+    (show / "e02.mkv").write_bytes(b"")
+    written: list[str] = []
+
+    def write_back(vod: VodItem) -> None:
+        from atv_player import local_nfo
+        local_nfo.write_nfo(vod)
+        written.append(vod.vod_name)
+
+    def metadata_hydrator(_session: PlayerSession) -> VodItem:
+        return replace(
+            _session.vod, vod_name="水合出的标题", vod_year="2008", vod_content="水合出的简介",
+            vod_remarks="9.1",
+        )
+
+    session = PlayerSession(
+        vod=VodItem(vod_id=str(show), vod_name="Show", path=str(show), vod_tag="work"),
+        playlist=[PlayItem(title="e01", url=str(show / "e01.mkv"), vod_id=str(show / "e01.mkv"))],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        metadata_hydrator=metadata_hydrator,
+        local_metadata_writer=write_back,
+    )
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    window.video = RecordingVideo()
+    window.open_session(session)
+
+    qtbot.waitUntil(lambda: "水合出的标题" in window.metadata_view.toPlainText(), timeout=1000)
+    qtbot.waitUntil(lambda: written == ["水合出的标题"], timeout=2000)
+    nfo = (show / "tvshow.nfo").read_text(encoding="utf-8")
+    assert "<title>水合出的标题</title>" in nfo and "<plot>水合出的简介</plot>" in nfo
+
+
+def test_player_window_non_local_session_never_writes_back(qtbot, tmp_path: Path) -> None:
+    def metadata_hydrator(_session: PlayerSession) -> VodItem:
+        return replace(_session.vod, vod_name="远端标题")
+
+    session = PlayerSession(
+        vod=VodItem(vod_id="remote-1", vod_name="原始标题"),
+        playlist=[PlayItem(title="第1集", url="http://m/1.m3u8")],
+        start_index=0,
+        start_position_seconds=0,
+        speed=1.0,
+        metadata_hydrator=metadata_hydrator,
+        # 没有写回器:远端会话
+    )
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    window.video = RecordingVideo()
+    window.open_session(session)
+    qtbot.waitUntil(lambda: "远端标题" in window.metadata_view.toPlainText(), timeout=1000)
+    assert not list(tmp_path.iterdir())
+
+
+def test_local_explicit_auto_scrape_replaces_existing_poster(
+    qtbot, tmp_path: Path
+) -> None:
+    from atv_player.controllers.local_media_controller import LocalMediaController
+
+    show = tmp_path / "3A10"
+    show.mkdir()
+    (show / "e01.mp4").write_bytes(b"")
+    (show / "e02.mp4").write_bytes(b"")
+    poster = show / "poster.jpg"
+    poster.write_bytes(b"old-poster")
+    (show / "tvshow.nfo").write_text(
+        '<tvshow><title>旧标题</title><plot>旧简介</plot></tvshow>', encoding="utf-8"
+    )
+    controller = LocalMediaController(
+        config_loader=lambda: None,
+        write_back_enabled_loader=lambda: True,
+        poster_loader=lambda url: b"correct-poster",
+    )
+    request = controller.build_request(str(show))
+    written = threading.Event()
+
+    def write_metadata(vod, **kwargs):
+        request.local_metadata_writer(vod, **kwargs)
+        written.set()
+
+    session = PlayerSession(
+        vod=request.vod, playlist=request.playlist, start_index=0,
+        start_position_seconds=0, speed=1.0,
+        local_metadata_writer=write_metadata,
+        metadata_scrape_service=FakeMetadataScrapeService(),
+    )
+    window = PlayerWindow(FakePlayerController())
+    qtbot.addWidget(window)
+    window.open_session(session)
+
+    def hydrate(session):
+        assert session.metadata_force_refresh is True
+        return replace(
+            session.vod, vod_name="3年A班：从现在起，大家都是人",
+            vod_year="2019", vod_content="正确简介", vod_pic="http://img/correct.jpg",
+        )
+
+    session.metadata_hydrator = hydrate
+    window._reset_metadata_scrape_state()
+
+    qtbot.waitUntil(lambda: "正确简介" in window.metadata_view.toPlainText())
+    qtbot.waitUntil(written.is_set)
+    assert poster.read_bytes() == b"correct-poster"

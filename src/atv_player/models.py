@@ -23,6 +23,16 @@ def _default_network_proxy_bypass_rules() -> list[str]:
     ]
 
 
+#: 参与元数据增强/刮削的来源种类。两道门(app 里的工厂、主窗口的请求预处理)必须
+#: 用同一份名单——曾因为两边各写一份、加来源时只改了一边,刮削对话框对本地会话
+#: 静默打不开。带 plugin 的一组给刮削/水合(插件可带自己的元数据),不带的给
+#: 弹幕控制器与集名增强。
+METADATA_PLUGIN_SOURCE_KINDS = frozenset(
+    {"browse", "telegram", "telegram_channel", "plugin", "emby", "jellyfin", "feiniu", "msub", "local"}
+)
+METADATA_SOURCE_KINDS = frozenset(METADATA_PLUGIN_SOURCE_KINDS - {"plugin"})
+
+
 def normalize_danmaku_line_count(value: object) -> int:
     try:
         normalized = int(value)
@@ -180,6 +190,8 @@ class AppConfig:
     local_library_enabled: bool = False
     local_library_roots: list[str] = field(default_factory=list)
     local_library_view: str = "poster"
+    # 刮削结果写回媒体目录(nfo + 海报),与 Kodi/Jellyfin/Emby 互通;默认开。
+    local_library_write_back: bool = True
 
 
 @dataclass(slots=True, frozen=True)
@@ -838,6 +850,8 @@ class OpenPlayerRequest:
     playback_stopper: Callable[[PlayItem], None] | None = None
     playback_history_loader: Callable[[], HistoryRecord | None] | None = None
     playback_history_saver: Callable[[dict[str, object]], None] | None = None
+    # 本地媒体写回回调;手动应用结果时传 overwrite_poster=True。
+    local_metadata_writer: Callable[..., None] | None = None
     initial_log_message: str = ""
     is_placeholder: bool = False
     # New per-directory drive API: opaque resource handle + lazy directory-file loader.
