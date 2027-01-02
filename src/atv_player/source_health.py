@@ -47,7 +47,9 @@ PLAY_OUTCOME_SUCCESS = "success"
 PLAY_OUTCOME_FAIL = "fail"
 
 _DRIVE_SOURCE_KINDS = {"browse", "telegram", "telegram_channel", "pansou", "msub"}
-_LOCAL_SEARCH_KEY_PREFIXES = ("smart", "history", "favorites", "following")
+# 本地源(智能匹配/播放记录/收藏/追更/本地媒体)不进看门狗线程,直接同步执行;
+# key 是来源种类,所以用前缀匹配。
+_LOCAL_SEARCH_KEY_PREFIXES = ("smart", "history", "favorites", "following", "local")
 
 
 @dataclass(frozen=True, slots=True)

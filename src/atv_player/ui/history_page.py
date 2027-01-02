@@ -691,6 +691,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         for label, value in (
             ("全部来源", ""),
             ("追剧", "msub"),
+            ("本地媒体", "local"),
             ("远程", "remote"),
             ("网盘文件", "browse"),
             ("电报影视", "telegram"),
@@ -1230,6 +1231,9 @@ class HistoryPage(QWidget, AsyncGuardMixin):
             return record.source_name or "Jellyfin"
         if record.source_kind == "feiniu":
             return record.source_name or "飞牛影视"
+        if record.source_kind == "local":
+            # 本地媒体按文件绝对路径存身份,来源显示固定名(与网盘文件同做法)
+            return "本地媒体"
         if record.source_kind == "direct_parse":
             return record.source_name or "全局解析"
         return "远程"

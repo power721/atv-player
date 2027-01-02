@@ -36,6 +36,7 @@ class ShortcutEntry:
 
 _MAIN_WINDOW_SHORTCUTS: tuple[ShortcutEntry, ...] = (
     ShortcutEntry("F1", "打开帮助"),
+    ShortcutEntry("Ctrl+O", "打开本地媒体文件"),
     ShortcutEntry("Ctrl+P", "显示或返回播放器"),
     ShortcutEntry("Esc", "显示或返回播放器"),
 )

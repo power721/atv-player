@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -302,6 +303,19 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.manga_prefetch_count_spinbox = QSpinBox()
         self.manga_prefetch_count_spinbox.setRange(1, 24)
         self.manga_prefetch_count_spinbox.setSuffix(" 张")
+        self.local_media_group = QGroupBox("本地媒体库")
+        self.local_library_enabled_checkbox = QCheckBox("启用本地媒体库（顶栏多出「本地媒体」内置源）")
+        self.local_library_roots_list = QListWidget()
+        self.local_library_roots_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.local_library_roots_list.setMinimumHeight(96)
+        self.local_library_roots_list.setMaximumHeight(160)
+        self.local_library_add_button = QPushButton("添加目录")
+        self.local_library_remove_button = QPushButton("移除")
+        self.local_library_hint_label = QLabel(
+            "媒体目录里的子文件夹可以逐层下钻，点文件按同目录顺序连播；文件夹里有 poster/folder 图片会当封面。"
+            "也可以不建库：把文件拖进窗口，或用顶栏「打开文件」直接播放。"
+        )
+        self.local_library_hint_label.setWordWrap(True)
         self.metadata_group = QGroupBox("元数据增强配置")
         self.metadata_source_group = QGroupBox("刮削源")
         self.danmaku_source_group = QGroupBox("弹幕源")
@@ -642,6 +656,12 @@ class AdvancedSettingsDialog(ThemedDialogBase):
             bool(getattr(config, "manga_prefetch_fixed", False))
         )
         self.manga_prefetch_count_spinbox.setValue(int(getattr(config, "manga_prefetch_count", 12)))
+        self.local_library_enabled_checkbox.setChecked(
+            bool(getattr(config, "local_library_enabled", False))
+        )
+        self.local_library_roots_list.clear()
+        for root in getattr(config, "local_library_roots", None) or []:
+            self.local_library_roots_list.addItem(str(root))
         self.douban_cookie_edit.setPlainText(config.metadata_douban_cookie)
         self.tmdb_api_key_edit.setText(config.metadata_tmdb_api_key)
         self._select_tmdb_endpoint(config.metadata_tmdb_proxy_base_url)
@@ -754,6 +774,16 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         manga_layout.addRow(self.manga_prefetch_fixed_checkbox)
         manga_layout.addRow("预取张数", self.manga_prefetch_count_spinbox)
         self.manga_group.setLayout(manga_layout)
+        local_media_layout = QFormLayout()
+        local_media_layout.addRow(self.local_library_enabled_checkbox)
+        local_media_layout.addRow("媒体目录", self.local_library_roots_list)
+        local_roots_button_row = QHBoxLayout()
+        local_roots_button_row.addWidget(self.local_library_add_button)
+        local_roots_button_row.addWidget(self.local_library_remove_button)
+        local_roots_button_row.addStretch(1)
+        local_media_layout.addRow("", local_roots_button_row)
+        local_media_layout.addRow("说明", self.local_library_hint_label)
+        self.local_media_group.setLayout(local_media_layout)
         vod_token_layout = QFormLayout()
         vod_token_layout.addRow("当前 Token", self.vod_token_combo)
         self.vod_token_group.setLayout(vod_token_layout)
@@ -761,6 +791,7 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         appearance_tab_layout.addWidget(self.appearance_group)
         appearance_tab_layout.addWidget(self.homepage_group)
         appearance_tab_layout.addWidget(self.manga_group)
+        appearance_tab_layout.addWidget(self.local_media_group)
         if self._can_select_vod_token:
             appearance_tab_layout.addWidget(self.vod_token_group)
         appearance_tab_layout.addStretch(1)
@@ -995,6 +1026,8 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self.network_proxy_mode_combo.currentIndexChanged.connect(self._sync_network_proxy_inputs)
         self.youtube_category_source_combo.currentIndexChanged.connect(self._sync_youtube_category_source_inputs)
         self.youtube_category_browse_button.clicked.connect(self._browse_youtube_category_file)
+        self.local_library_add_button.clicked.connect(self._add_local_library_root)
+        self.local_library_remove_button.clicked.connect(self._remove_selected_local_library_root)
         self.youtube_category_test_button.clicked.connect(self._test_youtube_category_source)
         self.youtube_category_refresh_button.clicked.connect(self._refresh_youtube_category_cache)
         self.ai_load_models_button.clicked.connect(self._load_ai_models)
@@ -1091,6 +1124,26 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         ):
             spinbox.setStyleSheet(build_player_spinbox_qss(tokens, min_height=40))
             spinbox.setFixedHeight(42)
+        self.local_library_roots_list.setStyleSheet(f"""
+            QListWidget {{
+                background: {tokens.input_bg};
+                color: {tokens.text_primary};
+                border: 1px solid {tokens.input_border};
+                border-radius: 12px;
+                padding: 6px;
+            }}
+            QListWidget::item {{
+                border-radius: 8px;
+                padding: 4px;
+            }}
+            QListWidget::item:selected {{
+                background: {tokens.menu_selected_bg};
+                color: {tokens.text_primary};
+            }}
+            QListWidget::item:hover {{
+                background: {tokens.menu_hover_bg};
+            }}
+        """)
         if self.ai_chat_model_combo.lineEdit() is not None:
             self.ai_chat_model_combo.lineEdit().setStyleSheet(line_edit_qss)
         self.log_console.apply_theme()
@@ -1424,6 +1477,33 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         )
         if path:
             self.youtube_category_local_path_edit.setText(path)
+
+    def _add_local_library_root(self) -> None:
+        last_row = self.local_library_roots_list.count() - 1
+        start_dir = (
+            self.local_library_roots_list.item(last_row).text()
+            if last_row >= 0
+            else str(Path.home())
+        )
+        directory = QFileDialog.getExistingDirectory(self, "选择媒体目录", start_dir)
+        if not directory:
+            return
+        for index in range(self.local_library_roots_list.count()):
+            if self.local_library_roots_list.item(index).text() == directory:
+                self.local_library_roots_list.setCurrentRow(index)
+                return
+        self.local_library_roots_list.addItem(directory)
+        self.local_library_roots_list.setCurrentRow(self.local_library_roots_list.count() - 1)
+
+    def _remove_selected_local_library_root(self) -> None:
+        row = self.local_library_roots_list.currentRow()
+        if row < 0:
+            return
+        self.local_library_roots_list.takeItem(row)
+        if self.local_library_roots_list.count():
+            self.local_library_roots_list.setCurrentRow(
+                min(row, self.local_library_roots_list.count() - 1)
+            )
 
     def _validated_youtube_category_values(self) -> tuple[str, str] | None:
         source_type = str(self.youtube_category_source_combo.currentData() or "builtin")
@@ -1793,6 +1873,12 @@ class AdvancedSettingsDialog(ThemedDialogBase):
         self._config.home_mode = str(self.home_mode_combo.currentData() or "browse")
         self._config.manga_prefetch_fixed = self.manga_prefetch_fixed_checkbox.isChecked()
         self._config.manga_prefetch_count = self.manga_prefetch_count_spinbox.value()
+        self._config.local_library_enabled = self.local_library_enabled_checkbox.isChecked()
+        self._config.local_library_roots = [
+            self.local_library_roots_list.item(index).text().strip()
+            for index in range(self.local_library_roots_list.count())
+            if self.local_library_roots_list.item(index).text().strip()
+        ]
         self._config.logging_enabled = self.logging_enabled_checkbox.isChecked()
         self._config.metadata_enhancement_enabled = self.metadata_enabled_checkbox.isChecked()
         self._config.episode_title_enhancement_enabled = self.episode_title_enhancement_checkbox.isChecked()

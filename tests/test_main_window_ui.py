@@ -13219,3 +13219,229 @@ def test_global_search_retries_only_failed_sources_while_another_is_pending(qtbo
     assert ok.search_calls == slow.search_calls == [("电影", 1)]
     window._clear_global_search()
     assert not status.text()
+
+
+class RecordingLocalMediaController:
+    def __init__(self, roots: list[str] | None = None) -> None:
+        self.open_calls: list[object] = []
+        self.roots = roots or []
+
+    def library_roots(self):
+        return list(self.roots)
+
+    def load_categories(self):
+        return []
+
+    def load_items(self, category_id: str, page: int, filters=None):
+        return [], 0
+
+    def load_folder_items(self, folder_id: str, page: int = 1):
+        return [], 0
+
+    def search_items(self, keyword: str, page: int, category_id: str = ""):
+        return [], 0
+
+    def build_request(self, vod_id):
+        self.open_calls.append(("build_request", vod_id))
+        return OpenPlayerRequest(
+            vod=VodItem(vod_id=vod_id, vod_name="本地文件"),
+            playlist=[PlayItem(title="第1集", url=str(vod_id))],
+            clicked_index=0,
+            source_kind="local",
+            source_mode="folder",
+            source_vod_id=str(vod_id),
+        )
+
+    def build_request_from_path(self, path):
+        self.open_calls.append(("build_request_from_path", path))
+        return OpenPlayerRequest(
+            vod=VodItem(vod_id=str(path), vod_name="本地文件"),
+            playlist=[PlayItem(title="第1集", url=str(path))],
+            clicked_index=0,
+            source_kind="local",
+            source_mode="folder",
+            source_vod_id=str(path),
+        )
+
+    def build_request_from_paths(self, paths):
+        self.open_calls.append(("build_request_from_paths", list(paths)))
+        return OpenPlayerRequest(
+            vod=VodItem(vod_id=str(paths[0]), vod_name="本地文件"),
+            playlist=[PlayItem(title="第1集", url=str(paths[0]))],
+            clicked_index=0,
+            source_kind="local",
+            source_mode="folder",
+            source_vod_id=str(paths[0]),
+        )
+
+
+def _make_window_with_local_library(qtbot, local_media_controller=None, **overrides):
+    window = MainWindow(
+        browse_controller=FakeStaticController(),
+        history_controller=DummyHistoryController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(**overrides),
+        local_media_controller=local_media_controller,
+    )
+    qtbot.addWidget(window)
+    return window
+
+
+def test_main_window_local_tab_appears_only_when_enabled(qtbot) -> None:
+    disabled = _make_window_with_local_library(qtbot)
+    assert [d.key for d in disabled._builtin_tab_definitions] == [
+        "douban", "global_catalog", "telegram", "live",
+        "emby", "jellyfin", "feiniu",
+        "browse", "favorites", "following", "history",
+    ]
+
+    enabled = _make_window_with_local_library(qtbot, local_library_enabled=True)
+    keys = [d.key for d in enabled._builtin_tab_definitions]
+    assert "local" in keys
+    assert keys.index("browse") - keys.index("local") == 1  # 本地媒体紧挨网盘文件前面
+    local_definition = next(d for d in enabled._builtin_tab_definitions if d.key == "local")
+    assert local_definition.title == "本地媒体"
+    assert local_definition.page is enabled.local_library_page
+
+
+def test_main_window_local_tab_respects_order_overrides(qtbot) -> None:
+    window = _make_window_with_local_library(
+        qtbot,
+        local_media_controller=RecordingLocalMediaController(),
+        local_library_enabled=True,
+        builtin_tab_overrides_json='{"order":["history","douban","local","browse","global_catalog","telegram","live","favorites","following"],"hidden":[],"renames":{}}',
+    )
+    keys = [d.key for d in window._builtin_tab_definitions]
+    assert keys[:3] == ["history", "douban", "local"]
+    assert set(keys) == {"history", "douban", "local", "browse", "global_catalog",
+                         "telegram", "live", "emby", "jellyfin", "feiniu",
+                         "favorites", "following"}
+
+
+def test_main_window_open_history_detail_routes_local_to_local_controller(qtbot, monkeypatch) -> None:
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    monkeypatch.setattr(window, "_open_history_placeholder", lambda record: None)
+    monkeypatch.setattr(window, "_start_open_request", lambda builder, subject=None: (builder(), 1))
+
+    window.open_history_detail(_history_record("本地文件", key="/media/movie.mkv", source_kind="local"))
+
+    assert controller.open_calls == [("build_request", "/media/movie.mkv")]
+
+
+def test_main_window_open_favorite_detail_routes_local_to_local_controller(qtbot, monkeypatch) -> None:
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    monkeypatch.setattr(window, "_open_favorite_placeholder", lambda record: None)
+    monkeypatch.setattr(window, "_start_open_request", lambda builder, subject=None: (builder(), 1))
+
+    record = FavoriteRecord(
+        source_kind="local",
+        source_key="",
+        source_name="本地媒体",
+        vod_id="/media/show",
+        vod_name_snapshot="show",
+        latest_vod_name="show",
+        vod_pic="",
+        vod_remarks="",
+        title_changed=False,
+        created_at=1,
+        updated_at=1,
+    )
+    window.open_favorite_detail(record)
+
+    assert controller.open_calls == [("build_request", "/media/show")]
+
+
+def test_main_window_local_folder_card_drills_into_folder(qtbot, monkeypatch) -> None:
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller, local_library_enabled=True)
+    loaded: list[tuple] = []
+    monkeypatch.setattr(
+        window, "_start_media_load",
+        lambda page, loader, empty_message="", push_breadcrumb=None, folder_id="", folder_page_loader=None: (
+            loaded.append((page, loader(), push_breadcrumb))
+        ),
+    )
+
+    window._handle_local_item_open_requested(VodItem(vod_id="/media/show", vod_name="show", vod_tag="folder"))
+
+    # 目录卡片走 load_folder_items 下钻,不会当成播放请求
+    assert controller.open_calls == []
+    assert loaded and loaded[0][0] is window.local_library_page
+    assert loaded[0][2] == ("/media/show", "show")
+
+
+def test_main_window_local_file_card_builds_play_request(qtbot, monkeypatch) -> None:
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    monkeypatch.setattr(window, "_start_open_request", lambda builder, subject=None: (builder(), 1))
+
+    window._handle_local_item_open_requested(VodItem(vod_id="/media/movie.mkv", vod_name="movie.mkv", vod_tag="file"))
+
+    assert controller.open_calls == [("build_request_from_path", "/media/movie.mkv")]
+
+
+def test_main_window_open_local_file_dialog_multiple_selection(qtbot, monkeypatch) -> None:
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    monkeypatch.setattr(
+        main_window_module.QFileDialog,
+        "getOpenFileNames",
+        staticmethod(lambda *args, **kwargs: (["/media/a.mkv", "/media/b.mkv"], "")),
+    )
+    opened: list[list[str]] = []
+    monkeypatch.setattr(
+        window, "_start_open_request",
+        lambda builder, subject=None: opened.append(builder()) or 1,
+    )
+
+    window._open_local_file_dialog()
+
+    assert len(opened) == 1
+    assert controller.open_calls[0] == ("build_request_from_paths", ["/media/a.mkv", "/media/b.mkv"])
+    assert opened[0].source_kind == "local"
+
+
+def test_main_window_drop_event_opens_local_media(qtbot, monkeypatch) -> None:
+    from PySide6.QtCore import QMimeData, QUrl
+
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    opened: list[OpenPlayerRequest] = []
+    monkeypatch.setattr(
+        window, "_start_open_request",
+        lambda builder, subject=None: opened.append(builder()) or 1,
+    )
+
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile("/media/movie.mkv")])
+
+    class FakeDropEvent:
+        def __init__(self, mime_data) -> None:
+            self._mime = mime_data
+            self.accepted = False
+
+        def mimeData(self):
+            return self._mime
+
+        def acceptProposedAction(self) -> None:
+            self.accepted = True
+
+    event = FakeDropEvent(mime)
+    window.dropEvent(event)
+
+    assert event.accepted
+    assert controller.open_calls == [("build_request_from_paths", ["/media/movie.mkv"])]
+    assert opened[0].source_kind == "local"
+
+
+def test_main_window_local_session_not_pushed_to_backend_history(qtbot) -> None:
+    # 本地媒体走 use_local_history=False + 自带钩子,绝不能拿文件路径去问后端。
+    window = _make_window_with_local_library(
+        qtbot,
+        local_media_controller=RecordingLocalMediaController(),
+        local_library_enabled=True,
+    )
+    definition = next(d for d in window._builtin_tab_definitions if d.key == "local")
+    assert definition.search_controller is window._local_media_controller

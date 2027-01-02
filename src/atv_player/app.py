@@ -51,6 +51,7 @@ from atv_player.comments.douban import DoubanCommentsClient
 from atv_player.controllers.bilibili_controller import BilibiliController
 from atv_player.controllers.emby_controller import EmbyController
 from atv_player.controllers.feiniu_controller import FeiniuController
+from atv_player.controllers.local_media_controller import LocalMediaController
 from atv_player.controllers.jellyfin_controller import JellyfinController
 from atv_player.controllers.live_controller import LiveController
 from atv_player.controllers.history_controller import HistoryController
@@ -1205,7 +1206,7 @@ class AppCoordinator(QObject):
     def _build_danmaku_controller_factory(self):
         def factory(*, request=None, source_kind: str = "", source_key: str = "", vod=None, raw_detail=None):
             del request, source_key, raw_detail
-            if source_kind not in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub"}:
+            if source_kind not in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}:
                 return None
             if vod is not None and is_short_drama_collection(vod.vod_name, vod.category_name, vod.type_name):
                 return None
@@ -2616,6 +2617,20 @@ class AppCoordinator(QObject):
                 source_name="AList",
             ),
         )
+        local_media_controller = LocalMediaController(
+            config_loader=lambda: self.repo.load_config(),
+            playback_history_loader=None
+            if self._playback_history_repository is None
+            else lambda vod_id: self._playback_history_repository.get_history("local", vod_id),
+            playback_history_saver=None
+            if self._playback_history_repository is None
+            else lambda vod_id, payload: self._playback_history_repository.save_history(
+                "local",
+                vod_id,
+                payload,
+                source_name="本地媒体",
+            ),
+        )
         pansou_controller = PansouController(browse_controller) if bool(capabilities.get("pansou")) else None
         history_controller = HistoryController(
             self._api_client,
@@ -2746,6 +2761,7 @@ class AppCoordinator(QObject):
             emby_controller=emby_controller,
             jellyfin_controller=jellyfin_controller,
             feiniu_controller=feiniu_controller,
+            local_media_controller=local_media_controller,
             pansou_controller=pansou_controller,
             msub_controller=msub_controller,
             spider_plugins=[],

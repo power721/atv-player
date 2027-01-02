@@ -17,6 +17,7 @@ import atv_player.ui.main_window as main_window_module
 from atv_player.api import ApiClient
 from atv_player.ai.openai_compatible import OpenAICompatibleError
 from atv_player.app import AppCoordinator, decide_start_view
+from atv_player.controllers.local_media_controller import LocalMediaController
 from atv_player.controllers.player_controller import PlayerSession
 from atv_player.diagnostics import SystemInfoEntry
 from atv_player.log_store import AppLogEvent
@@ -12043,3 +12044,53 @@ def test_advanced_settings_dialog_round_trips_source_health_flags(qtbot) -> None
 
     assert config.source_health_learning_enabled is False
     assert config.source_health_sort_enabled is False
+
+
+def test_app_coordinator_wires_local_media_controller_into_main_window(monkeypatch, tmp_path) -> None:
+    repo = app_module.SettingsRepository(tmp_path / "app.db")
+    repo.save_config(AppConfig(base_url="http://127.0.0.1:4567", token="token-123", vod_token="vod-123"))
+    captured = {"local_media_controller": None, "history_repository": None}
+
+    class FakeSignal:
+        def connect(self, callback) -> None:
+            return None
+
+    class FakeMainWindow(FakeMainWindowBase):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            captured["local_media_controller"] = kwargs.get("local_media_controller")
+            self.logout_requested = FakeSignal()
+
+    class FakePluginManager(StubPluginManager):
+        def load_enabled_plugins(self, drive_detail_loader=None, offline_download_detail_loader=None):
+            return []
+
+    def api_factory(*args, **kwargs):
+        return ApiClient(
+            "http://127.0.0.1:4567",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"token": "vod-123"})),
+        )
+
+    monkeypatch.setattr(app_module, "MainWindow", FakeMainWindow)
+    monkeypatch.setattr(app_module, "ApiClient", api_factory)
+    monkeypatch.setattr(
+        app_module,
+        "SpiderPluginManager",
+        lambda repository, loader, playback_history_repository, **_kwargs: FakePluginManager(),
+    )
+    monkeypatch.setattr(app_module, "SpiderPluginRepository", lambda db_path: StubPluginRepository())
+    monkeypatch.setattr(app_module, "SpiderPluginLoader", lambda cache_dir: object())
+    history_repository = StubPlaybackHistoryRepository()
+    captured["history_repository"] = history_repository
+    monkeypatch.setattr(app_module, "LocalPlaybackHistoryRepository", lambda db_path: history_repository)
+
+    coordinator = AppCoordinator(repo)
+    coordinator._show_main()
+
+    controller = captured["local_media_controller"]
+    assert controller is not None
+    assert isinstance(controller, LocalMediaController)
+    # 播放历史仓库可用时,本地播放记录必须接到仓库上(noSync 在控制器里强制)
+    assert captured["history_repository"] is not None
+    assert controller._playback_history_loader is not None
+    assert controller._playback_history_saver is not None

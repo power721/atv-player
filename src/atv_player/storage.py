@@ -463,6 +463,27 @@ def _normalize_history_view_mode(value: object) -> str:
     return text if text in _VALID_HISTORY_VIEW_MODES else "card"
 
 
+def _normalize_local_library_roots(value: object) -> list[str]:
+    """本地媒体库目录列表:存 JSON 数组,去空白、去重、保序(存在性在控制器里校验)。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            value = text.splitlines()
+    roots: list[str] = []
+    seen: set[str] = set()
+    for raw in value if isinstance(value, list | tuple) else []:
+        text = str(raw or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        roots.append(text)
+    return roots
+
+
 def _normalize_home_mode(value: object) -> str:
     text = str(value or "").strip().lower()
     return text if text in _VALID_HOME_MODES else "browse"
@@ -694,7 +715,9 @@ class SettingsRepository:
                     manga_prefetch_count INTEGER NOT NULL DEFAULT 12,
                     tv_mode_last_channel TEXT NOT NULL DEFAULT '',
                     tv_mode_last_channel_name TEXT NOT NULL DEFAULT '',
-                    history_view_mode TEXT NOT NULL DEFAULT 'card'
+                    history_view_mode TEXT NOT NULL DEFAULT 'card',
+                    local_library_enabled INTEGER NOT NULL DEFAULT 0,
+                    local_library_roots TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
@@ -1214,6 +1237,14 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN history_view_mode TEXT NOT NULL DEFAULT 'card'"
                 )
+            if "local_library_enabled" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN local_library_enabled INTEGER NOT NULL DEFAULT 0"
+                )
+            if "local_library_roots" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN local_library_roots TEXT NOT NULL DEFAULT '[]'"
+                )
             conn.execute(
                 """
                 INSERT INTO app_config (
@@ -1512,7 +1543,9 @@ class SettingsRepository:
                     manga_prefetch_count,
                     tv_mode_last_channel,
                     tv_mode_last_channel_name,
-                    history_view_mode
+                    history_view_mode,
+                    local_library_enabled,
+                    local_library_roots
                 FROM app_config
                 WHERE id = 1
                 """
@@ -1647,6 +1680,8 @@ class SettingsRepository:
             tv_mode_last_channel,
             tv_mode_last_channel_name,
             history_view_mode,
+            local_library_enabled,
+            local_library_roots,
         ) = row
         return AppConfig(
             base_url=base_url,
@@ -1832,6 +1867,8 @@ class SettingsRepository:
             tv_mode_last_channel=str(tv_mode_last_channel or ""),
             tv_mode_last_channel_name=str(tv_mode_last_channel_name or ""),
             history_view_mode=_normalize_history_view_mode(history_view_mode),
+            local_library_enabled=bool(local_library_enabled),
+            local_library_roots=_normalize_local_library_roots(local_library_roots),
         )
 
     def save_config(self, config: AppConfig) -> None:
@@ -1967,7 +2004,9 @@ class SettingsRepository:
                     manga_prefetch_count = ?,
                     tv_mode_last_channel = ?,
                     tv_mode_last_channel_name = ?,
-                    history_view_mode = ?
+                    history_view_mode = ?,
+                    local_library_enabled = ?,
+                    local_library_roots = ?
                 WHERE id = 1
                 """,
                 (
@@ -2137,6 +2176,11 @@ class SettingsRepository:
                     str(config.tv_mode_last_channel or ""),
                     str(config.tv_mode_last_channel_name or ""),
                     _normalize_history_view_mode(config.history_view_mode),
+                    int(bool(getattr(config, "local_library_enabled", False))),
+                    json.dumps(
+                        _normalize_local_library_roots(getattr(config, "local_library_roots", []) or []),
+                        ensure_ascii=False,
+                    ),
                 ),
             )
 

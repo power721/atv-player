@@ -210,6 +210,22 @@ def test_settings_repository_round_trips_tv_mode_last_channel(tmp_path: Path) ->
     assert (loaded.tv_mode_last_channel, loaded.tv_mode_last_channel_name) == ("custom-channel:2:CCTV5", "CCTV5")
 
 
+def test_settings_repository_round_trips_local_library(tmp_path: Path) -> None:
+    repo = SettingsRepository(tmp_path / "app.db")
+    config = repo.load_config()
+    assert (config.local_library_enabled, config.local_library_roots) == (False, [])
+
+    config.local_library_enabled = True
+    config.local_library_roots = ["/media/movies", "/media/series", "/media/movies", "  "]
+
+    repo.save_config(config)
+    loaded = repo.load_config()
+
+    # 去空白、去重、保序
+    assert loaded.local_library_enabled is True
+    assert loaded.local_library_roots == ["/media/movies", "/media/series"]
+
+
 def test_settings_repository_migrates_missing_tv_mode_last_channel_columns(tmp_path: Path) -> None:
     db_path = tmp_path / "app.db"
     with sqlite3.connect(db_path) as conn:

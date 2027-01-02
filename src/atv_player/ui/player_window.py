@@ -31,6 +31,8 @@ from PySide6.QtGui import (
     QContextMenuEvent,
     QCursor,
     QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
     QFontMetrics,
     QGuiApplication,
     QIcon,
@@ -176,6 +178,7 @@ from atv_player.playlist_sorting import (
 )
 from atv_player.request_headers import normalize_media_request_headers
 from atv_player.ui.async_guard import AsyncGuardMixin
+from atv_player.ui.local_drop import local_paths_from_mime, mime_has_local_files
 from atv_player.ui.bilibili_comments_dialog import BilibiliCommentsDialog
 from atv_player.ui.external_links import external_link_html
 from atv_player.ui.help_dialog import ShortcutHelpDialog, show_shortcut_help_dialog
@@ -1032,6 +1035,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     _DASH_DATA_URI_PREFIX = "data:application/dash+xml;base64,"
     closed_to_main = Signal()
     global_search_requested = Signal(str)
+    # 本地文件拖进播放窗口(含视频区经 MpvWidget 转发):宿主拿去建本地媒体会话。
+    local_files_dropped = Signal(list)
     # 起播了一个条目(会话, 当前下标): 宿主据此知道"现在在看哪个", 电视模式拿它把正在看的频道落盘。
     item_started = Signal(object, int)
     _sponsor_segments_loaded = Signal(int, object, object)
@@ -1537,6 +1542,7 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.video_widget.left_clicked.connect(self._release_focus_for_video_press)
         self.video_widget.left_pressed.connect(self._handle_video_left_pressed)
         self.video_widget.left_released.connect(self._handle_video_left_released)
+        self.video_widget.files_dropped.connect(self._handle_video_local_files_dropped)
         self.video_widget.playback_failed.connect(self._handle_playback_failed)
         self.video_widget.external_audio_attach_failed.connect(self._handle_external_audio_attach_failed)
         self.video_widget.external_audio_starved.connect(self._handle_external_audio_starved)
@@ -1544,6 +1550,8 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
         self.video_widget.video_picture_state_changed.connect(self._handle_video_picture_state_changed)
         self.video_widget.pause_state_changed.connect(self._handle_pause_state_changed)
         self.video = self.video_widget
+        # 播放窗口整窗收本地文件拖放(视频区落到 MpvWidget 自己那层, 信号转发过来)。
+        self.setAcceptDrops(True)
         self.controls = PlayerControls(self)
         self.controls.bind(config=self.config)
         self._pending_post_load_item: PlayItem | None = None
@@ -15595,6 +15603,26 @@ class PlayerWindow(ThemedWidgetWindowBase, AsyncGuardMixin):
     def _handle_video_left_released(self) -> None:
         self._finish_speed_hold("mouse")
         self._end_mini_window_drag()
+
+    def _handle_video_local_files_dropped(self, paths: list) -> None:
+        # 视频区(mpv wid 子窗口)上层的 Qt 窗口接到拖放后转发到这里。
+        if paths:
+            self.local_files_dropped.emit(list(paths))
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        # 本地文件拖放接住(交给宿主换本地媒体会话);其余拖放交回默认处理。
+        if mime_has_local_files(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = local_paths_from_mime(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.local_files_dropped.emit(paths)
+            return
+        super().dropEvent(event)
 
     def _mini_drag_tick(self) -> None:
         offset = self._mini_drag_offset

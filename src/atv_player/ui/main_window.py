@@ -30,6 +30,8 @@ from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
     QGuiApplication,
     QKeySequence,
     QMouseEvent,
@@ -38,6 +40,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -57,6 +60,7 @@ from PySide6.QtWidgets import (
 )
 
 from atv_player.builtin_tab_overrides import dumps_builtin_tab_overrides_json, parse_builtin_tab_overrides_json
+from atv_player import local_media
 from atv_player.controllers.browse_controller import (
     _map_vod_item,
     build_drive_grouped_sources,
@@ -108,6 +112,8 @@ from atv_player.ui.heat_recommendations_dialog import HeatRecommendationsDialog
 from atv_player.ui.history_page import DEFAULT_HISTORY_PAGE_SIZE, HistoryPage
 from atv_player.ui.icon_cache import load_tinted_icon
 from atv_player.ui.live_source_manager_dialog import LiveSourceManagerDialog
+from atv_player.ui.local_drop import local_paths_from_mime, mime_has_local_files
+from atv_player.ui.local_library_page import LocalLibraryPage
 from atv_player.ui.manga_window import MangaWindow
 from atv_player.ui.media_detail_page import MediaDetailPage
 from atv_player.ui.media_home_page import (
@@ -433,6 +439,20 @@ def _looks_like_http_url(value: str) -> bool:
 def _looks_like_offline_download_link(value: str) -> bool:
     candidate = value.strip().lower()
     return candidate.startswith("magnet:?") or candidate.startswith("ed2k://")
+
+
+def _local_paths_from_mime(mime_data) -> list[str]:
+    """拖放数据里的本地文件路径(远程 URL 拖放不在此入口处理)。"""
+    return local_paths_from_mime(mime_data)
+
+
+def _mime_has_local_files(mime_data) -> bool:
+    return mime_has_local_files(mime_data)
+
+
+def build_local_media_file_filter() -> str:
+    patterns = " ".join(f"*{extension}" for extension in local_media.MEDIA_EXTENSIONS)
+    return f"媒体文件 ({patterns});;所有文件 (*)"
 
 
 def _looks_like_drive_share_link(value: str) -> bool:
@@ -1533,7 +1553,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     _SEARCH_POPUP_ICON_PATH = _ICONS_DIR / "rank.svg"
     _HEAT_RECOMMENDATIONS_ICON_PATH = _ICONS_DIR / "fire.svg"
     _HOME_ICON_PATH = _ICONS_DIR / "home.svg"
-    _BROWSE_ICON_PATH = _ICONS_DIR / "folder.svg"
+    _BROWSE_ICON_PATH = _ICONS_DIR / "cloud.svg"
+    _OPEN_FILE_ICON_PATH = _ICONS_DIR / "folder.svg"
     _FAVORITES_ICON_PATH = _ICONS_DIR / "favorite.svg"
     _FOLLOWING_ICON_PATH = _ICONS_DIR / "following.svg"
     _HISTORY_ICON_PATH = _ICONS_DIR / "history.svg"
@@ -1567,6 +1588,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             emby_controller=None,
             jellyfin_controller=None,
             feiniu_controller=None,
+            local_media_controller=None,
             pansou_controller=None,
             msub_controller=None,
             spider_plugins=None,
@@ -1726,6 +1748,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.startup_plugin_retry_button = QPushButton("重试加载插件")
         self.startup_plugin_retry_button.hide()
         self.home_button = QPushButton("")
+        self.open_file_button = QPushButton("")
         self.browse_button = QPushButton("")
         self.favorites_button = QPushButton("")
         self.following_button = QPushButton("")
@@ -1834,6 +1857,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 initial_category_id=self._initial_category_id_for_tab("feiniu"),
                 filter_panel_state=self._filter_panel_state,
             )
+        # 本地媒体页常驻创建,是否出现在 tab 栏由 local_library_enabled 决定(设置保存后重建)。
+        self.local_library_page = LocalLibraryPage(local_media_controller)
         self._favorites_controller = favorites_controller or _EmptyFavoritesController()
         self._following_controller = following_controller or _EmptyFollowingController()
         self._history_controller = history_controller
@@ -1885,6 +1910,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.emby_controller = emby_controller or _EmptyEmbyController()
         self.jellyfin_controller = jellyfin_controller or _EmptyJellyfinController()
         self.feiniu_controller = feiniu_controller or _EmptyFeiniuController()
+        # 本地媒体库控制器不填空壳:页面拿 None 会显示空态,打开文件/拖放入口报"不可用"。
+        self._local_media_controller = local_media_controller
         self.pansou_controller = pansou_controller
         self.msub_controller = msub_controller
         self.player_controller = player_controller
@@ -2035,6 +2062,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.heat_recommendations_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._configure_header_icon_button(self.home_button, "首页")
         self.home_button.setIconSize(QSize(22, 22))
+        self._configure_header_icon_button(self.open_file_button, "打开文件 (Ctrl+O)")
         self._configure_header_icon_button(self.browse_button, "网盘文件")
         self._configure_header_icon_button(self.favorites_button, "我的收藏")
         self._configure_header_icon_button(self.following_button, "我的追更")
@@ -2134,6 +2162,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self._plugin_overflow_drawer.close_requested.connect(self._close_plugin_overflow_drawer)
         self.startup_plugin_retry_button.clicked.connect(self._retry_startup_plugin_load)
         self.browse_button.clicked.connect(lambda: self._open_builtin_page_from_header("browse"))
+        self.open_file_button.clicked.connect(self._open_local_file_dialog)
         self.favorites_button.clicked.connect(lambda: self._open_builtin_page_from_header("favorites"))
         self.following_button.clicked.connect(lambda: self._open_builtin_page_from_header("following"))
         self.history_button.clicked.connect(lambda: self._open_builtin_page_from_header("history"))
@@ -2177,6 +2206,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.header_layout.addWidget(self.home_button)
         # 浏览、经典模式下首页按钮是藏着的: "电视直播"就是顶栏第一个图标
         self.header_layout.addWidget(self.tv_live_button)
+        self.header_layout.addWidget(self.open_file_button)
         self.header_layout.addWidget(self.browse_button)
         self.header_layout.addWidget(self.favorites_button)
         self.header_layout.addWidget(self.following_button)
@@ -2305,6 +2335,11 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                     index,
                 )
             )
+        self._connect_video_item_context_menu(self.local_library_page)
+        self.local_library_page.item_open_requested.connect(self._handle_local_item_open_requested)
+        self.local_library_page.folder_breadcrumb_requested.connect(
+            self._handle_local_folder_breadcrumb_requested
+        )
         if self.jellyfin_page is not None:
             jellyfin_page = self.jellyfin_page
             self._connect_video_item_context_menu(jellyfin_page)
@@ -2392,11 +2427,15 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.quit_shortcut.activated.connect(self._quit_application)
         self.player_shortcut = QShortcut(QKeySequence("Ctrl+P"), self)
         self.player_shortcut.activated.connect(self.show_or_restore_player)
+        self.open_file_shortcut = QShortcut(QKeySequence("Ctrl+O"), self)
+        self.open_file_shortcut.activated.connect(self._open_local_file_dialog)
         self.escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.escape_shortcut.activated.connect(self.show_or_restore_player)
         self.help_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F1), self)
         self.help_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
         self.help_shortcut.activated.connect(self._show_shortcut_help)
+        # 拖本地文件进主窗口直接播放(视频区由 mpv 子窗口接管,主窗口收不到)。
+        self.setAcceptDrops(True)
 
         self._refresh_navigation_tabs()
         self.apply_home_mode(getattr(self.config, "home_mode", "browse") or "browse")
@@ -2448,6 +2487,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         button_qss = build_round_icon_button_qss(tokens)
         button_icons = {
             self.home_button: self._HOME_ICON_PATH,
+            self.open_file_button: self._OPEN_FILE_ICON_PATH,
             self.browse_button: self._BROWSE_ICON_PATH,
             self.favorites_button: self._FAVORITES_ICON_PATH,
             self.following_button: self._FOLLOWING_ICON_PATH,
@@ -2594,6 +2634,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         藏了它就只能改首页模式或退出登录才换得了人。
         """
         for button in (
+            self.open_file_button,
             self.browse_button,
             self.favorites_button,
             self.following_button,
@@ -3414,7 +3455,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             definitions.append(_BuiltinTabDefinition("jellyfin", "Jellyfin", self.jellyfin_page, self.jellyfin_controller))
         if self.feiniu_page is not None:
             definitions.append(_BuiltinTabDefinition("feiniu", "飞牛影视", self.feiniu_page, self.feiniu_controller))
-        definitions.extend(
+        trailing_definitions: list[_BuiltinTabDefinition] = []
+        if getattr(self.config, "local_library_enabled", False):
+            trailing_definitions.append(
+                _BuiltinTabDefinition("local", "本地媒体", self.local_library_page, self._local_media_controller, trailing=True)
+            )
+        trailing_definitions.extend(
             [
                 _BuiltinTabDefinition("browse", "网盘文件", self.browse_page, trailing=True),
                 _BuiltinTabDefinition("favorites", "我的收藏", self.favorites_page, self._favorites_controller, trailing=True),
@@ -3422,6 +3468,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 _BuiltinTabDefinition("history", "播放记录", self.history_page, trailing=True),
             ]
         )
+        definitions.extend(trailing_definitions)
         return definitions
 
     def _build_builtin_tab_definitions(self) -> list[_BuiltinTabDefinition]:
@@ -4329,6 +4376,9 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if widget is self.feiniu_page and self.feiniu_page is not None:
             self.feiniu_page.ensure_loaded()
             return
+        if widget is self.local_library_page:
+            self.local_library_page.ensure_loaded()
+            return
         if widget is self.browse_page:
             if hasattr(self.browse_controller, "load_folder"):
                 self.browse_page.ensure_loaded(self.config.last_path or "/")
@@ -4707,6 +4757,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self.youtube_page: ("youtube", "", "YouTube"),
             self.jellyfin_page: ("jellyfin", "", "Jellyfin"),
             self.feiniu_page: ("feiniu", "", "飞牛影视"),
+            self.local_library_page: ("local", "", "本地媒体"),
         }
         source = static_sources.get(page)
         if source is not None:
@@ -5033,6 +5084,87 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return
         vod_id = item.vod_id
         self._start_open_request(lambda: self.feiniu_controller.build_request(vod_id))
+
+    def _handle_local_item_open_requested(self, item) -> None:
+        if self._local_media_controller is None:
+            self.show_error("本地媒体库不可用")
+            return
+        if getattr(item, "vod_tag", "") == "folder":
+            self._open_media_folder(self.local_library_page, self._local_media_controller, item)
+            return
+        path = str(getattr(item, "vod_id", "") or "").strip()
+        if not path:
+            return
+        subject = (path, str(getattr(item, "vod_name", "") or ""))
+        self._start_open_request(
+            lambda: self._local_media_controller.build_request_from_path(path),
+            subject=subject,
+        )
+
+    def _handle_local_folder_breadcrumb_requested(self, node_id: str, kind: str, index: int) -> None:
+        if self._local_media_controller is None:
+            return
+        self._handle_media_breadcrumb_requested(
+            self.local_library_page,
+            self._local_media_controller,
+            node_id,
+            kind,
+            index,
+        )
+
+    def _open_local_file_dialog(self) -> None:
+        """顶栏「打开文件」/ Ctrl+O:多选本地媒体文件,交给本地媒体控制器建会话。"""
+        if self._local_media_controller is None:
+            self.show_error("本地媒体库不可用")
+            return
+        self._dismiss_visible_global_search_popup()
+        self._close_plugin_overflow_drawer()
+        self._close_help_dialog()
+        start_directory = str(Path.home())
+        if (
+            getattr(self.config, "last_playback_source", "") == "local"
+            and getattr(self.config, "last_playback_path", "")
+            and Path(self.config.last_playback_path).is_dir()
+        ):
+            start_directory = self.config.last_playback_path
+        paths, _selected_filter = QFileDialog.getOpenFileNames(
+            self,
+            "打开本地媒体文件",
+            start_directory,
+            build_local_media_file_filter(),
+        )
+        if not paths:
+            return
+        self._open_local_media_paths(list(paths))
+
+    def _open_local_media_paths(self, paths: list[str]) -> None:
+        """打开文件与拖放的共入口:后台建请求,失败弹窗(文件没了/类型不支持)。"""
+        if self._local_media_controller is None or not paths:
+            return
+        self._dismiss_visible_global_search_popup()
+        self._close_plugin_overflow_drawer()
+        self._start_open_request(
+            lambda: self._local_media_controller.build_request_from_paths(paths),
+            subject=(str(paths[0]), Path(str(paths[0])).name),
+        )
+
+    def _handle_player_local_files_dropped(self, paths: list) -> None:
+        self._open_local_media_paths([str(path) for path in paths if str(path or "").strip()])
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        # 只认本地文件拖放(拷贝动作);文本/URL 拖放交回默认处理。
+        if self._local_media_controller is not None and _mime_has_local_files(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        paths = _local_paths_from_mime(event.mimeData())
+        if paths and self._local_media_controller is not None:
+            event.acceptProposedAction()
+            self._open_local_media_paths(paths)
+            return
+        super().dropEvent(event)
 
     def _handle_pansou_item_open_requested(self, item) -> None:
         if self.pansou_controller is None:
@@ -6230,6 +6362,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             str(getattr(self.config, "metadata_mdblist_api_key", "") or ""),
             list(getattr(self.config, "metadata_mdblist_lists", []) or []),
         )
+        previous_local_library_config = (
+            bool(getattr(self.config, "local_library_enabled", False)),
+            tuple(getattr(self.config, "local_library_roots", []) or []),
+        )
         dialog_kwargs = {
             "apply_theme": self._apply_application_theme,
             "app_log_service": self._app_log_service,
@@ -6267,9 +6403,24 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if self.youtube_page is not None:
             self.youtube_page.reload_categories()
         self._apply_mdblist_config_change(previous_mdblist_config)
+        self._apply_local_library_config_change(previous_local_library_config)
         current_home_mode = getattr(self.config, "home_mode", "browse") or "browse"
         if current_home_mode != previous_home_mode:
             self.apply_home_mode(current_home_mode)
+
+    def _apply_local_library_config_change(self, previous: tuple[bool, tuple[str, ...]]) -> None:
+        """本地媒体库开关/目录变了:重建内置 tab(增删「本地媒体」)并刷新页面空态,
+        不用重启。tab 的隐藏/排序偏好照旧走内置源管理那套配置。"""
+        current = (
+            bool(getattr(self.config, "local_library_enabled", False)),
+            tuple(getattr(self.config, "local_library_roots", []) or []),
+        )
+        if current == previous:
+            return
+        self._builtin_tab_definitions = self._build_builtin_tab_definitions()
+        self._refresh_navigation_tabs()
+        self._refresh_classic_source_entries_if_active()
+        self.local_library_page.refresh_library_state()
 
     def _apply_mdblist_config_change(self, previous: tuple[str, list[str]]) -> None:
         """MDBList key/片单变了:就地更新片单源(清游标链)并重载分类,不用重启。
@@ -6423,6 +6574,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             "emby": "Emby",
             "jellyfin": "Jellyfin",
             "feiniu": "飞牛影视",
+            "local": "本地媒体",
             "direct_parse": "全局解析",
         }.get(source_kind, source_kind or "未知来源")
 
@@ -7274,6 +7426,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if record.source_kind == "feiniu":
             start(lambda: self._apply_request_playback_history_title(self.feiniu_controller.build_request(record.key)))
             return
+        if record.source_kind == "local":
+            if self._local_media_controller is None:
+                self.show_error("本地媒体库不可用")
+                return
+            start(lambda: self._local_media_controller.build_request(record.key))
+            return
         start(
             lambda: self.browse_controller.build_request_from_detail(
                 record.key, source_key=record.source_key or "csp_AList"
@@ -7335,6 +7493,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             return
         if record.source_kind == "feiniu":
             self._start_open_request(lambda: self.feiniu_controller.build_request(record.vod_id))
+            return
+        if record.source_kind == "local":
+            if self._local_media_controller is None:
+                self.show_error("本地媒体库不可用")
+                return
+            self._start_open_request(lambda: self._local_media_controller.build_request(record.vod_id))
             return
         self._start_open_request(
             lambda: self.browse_controller.build_request_from_detail(
@@ -7616,7 +7780,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.metadata_hydrator is None
             and self._metadata_hydrator_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub"}
+            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}
         ):
             request.metadata_hydrator = self._metadata_hydrator_factory(
                 request=request,
@@ -7627,7 +7791,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.metadata_scrape_service is None
             and self._metadata_scrape_service_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "plugin", "emby", "jellyfin", "feiniu", "msub"}
+            and request.source_kind in {"browse", "telegram", "telegram_channel", "plugin", "emby", "jellyfin", "feiniu", "msub", "local"}
         ):
             request.metadata_scrape_service = self._metadata_scrape_service_factory(
                 request=request,
@@ -7638,7 +7802,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.danmaku_controller is None
             and self._danmaku_controller_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub"}
+            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}
         ):
             request.danmaku_controller = self._danmaku_controller_factory(
                 request=request,
@@ -7649,7 +7813,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if (
             request.episode_title_enhancer is None
             and self._episode_title_enhancer_factory is not None
-            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub"}
+            and request.source_kind in {"browse", "telegram", "telegram_channel", "emby", "jellyfin", "feiniu", "msub", "local"}
         ):
             request.episode_title_enhancer = self._episode_title_enhancer_factory(
                 request=request,
@@ -7858,6 +8022,8 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 self.player_window.closed_to_main.connect(self._show_main_again)
             if hasattr(self.player_window, "global_search_requested"):
                 self.player_window.global_search_requested.connect(self._handle_favorite_global_search)
+            if hasattr(self.player_window, "local_files_dropped"):
+                self.player_window.local_files_dropped.connect(self._handle_player_local_files_dropped)
             if hasattr(self.player_window, "manga_handoff_requested"):
                 self.player_window.manga_handoff_requested.connect(self._handle_manga_handoff)
             if hasattr(self.player_window, "item_started"):
@@ -8291,6 +8457,12 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         source = self.config.last_playback_source or "browse"
         if mode in {"parse", "ytdlp"} and source in {"direct", "direct_parse"} and self.config.last_playback_vod_id:
             return self._build_parse_request(self.config.last_playback_vod_id)
+        if source == "local" and self.config.last_playback_vod_id:
+            # 本地媒体会话:source_vod_id 是被点文件(或被收藏目录)的绝对路径,
+            # 目录现列重建播放列表;文件没了在这里抛错,走恢复失败回主窗口。
+            if self._local_media_controller is None:
+                return None
+            return self._local_media_controller.build_request(self.config.last_playback_vod_id)
         if mode in {"detail", "custom"} and self.config.last_playback_vod_id:
             return self._build_detail_restore_request(source, self.config.last_playback_vod_id)
         if mode == "folder" and self.config.last_playback_path and self.config.last_playback_clicked_vod_id:
@@ -8380,6 +8552,11 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 raise ValueError("服务端追剧不可用")
             request = self.msub_controller.build_request(vod_id)
             return self._apply_request_playback_history_title(request)
+        if source == "local":
+            # 本地媒体没有 detail 模式的会话,但别让它掉进 browse 兜底拿路径去问后端。
+            if self._local_media_controller is None:
+                raise ValueError("本地媒体库不可用")
+            return self._local_media_controller.build_request(vod_id)
         request = self.browse_controller.build_request_from_detail(vod_id)
         return self._apply_request_playback_history_title(request)
 

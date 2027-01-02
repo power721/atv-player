@@ -175,6 +175,9 @@ class AppConfig:
     tv_mode_last_channel_name: str = ""
     # 播放记录页的视图: table=表格, list=信息流列表, card=海报网格卡片(默认)
     history_view_mode: str = "card"
+    # 本地媒体库:开启后内置源多出「本地媒体」tab(目录浏览);roots 是媒体目录列表
+    local_library_enabled: bool = False
+    local_library_roots: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True, frozen=True)

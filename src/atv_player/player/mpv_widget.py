@@ -18,10 +18,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 from PySide6.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QMouseEvent
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QMouseEvent
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from atv_player.models import AppConfig
+from atv_player.ui.local_drop import local_paths_from_mime, mime_has_local_files
 from atv_player.player.mpv_library import (
     custom_mpv_library_diagnostics,
     prepare_custom_mpv_library,
@@ -413,12 +414,16 @@ class MpvWidget(QWidget):
     chapters_changed = Signal()
     context_menu_requested = Signal()
     context_menu_dismiss_requested = Signal()
+    # 本地文件拖进视频区: X11 下 mpv 的 wid 子窗口不参与 Xdnd, 拖放沿祖先落到本
+    # Qt 窗口(Windows 下视频区被 mpv 的 OLE 拖放目标接管, 事件到不了这里)。
+    files_dropped = Signal(list)
     _gui_call_requested = Signal(object)
 
     def __init__(self, parent=None, config: AppConfig | None = None) -> None:
         super().__init__(parent)
         self._config = config or AppConfig()
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.setAcceptDrops(True)
         self._player: Any | None = None
         self._loudness_normalization_applied = False
         self._player_initializing = False
@@ -2917,6 +2922,20 @@ class MpvWidget(QWidget):
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         self.double_clicked.emit()
         super().mouseDoubleClickEvent(event)
+
+    def dragEnterEvent(self, event) -> None:
+        if mime_has_local_files(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:
+        paths = local_paths_from_mime(event.mimeData())
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+            return
+        super().dropEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self.shutdown()
