@@ -117,6 +117,25 @@ def test_media_detail_page_renders_sections_and_actions(qtbot) -> None:
     assert not hasattr(page, "unfollow_button")
 
 
+def test_media_detail_page_shows_mdblist_multi_platform_ratings_in_strip(qtbot) -> None:
+    page = MediaDetailPage()
+    qtbot.addWidget(page)
+    view = _sample_view()
+    assert view.metadata_bundle is not None
+    view.metadata_bundle.merged_snapshot.ratings = [
+        *view.metadata_bundle.merged_snapshot.ratings,
+        FollowingRatingEntry(provider="imdb", label="IMDb", value="9.3"),
+        FollowingRatingEntry(provider="tomatoes", label="烂番茄影评人", value="89%"),
+        FollowingRatingEntry(provider="letterboxd", label="Letterboxd", value="4.6/5"),
+    ]
+
+    page.load_view(view)
+
+    assert page.rating_strip.text() == "TMDB 8.4  ·  IMDb 9.3  ·  烂番茄影评人 89%  ·  Letterboxd 4.6/5"
+    page._handle_metadata_source_selected("tmdb")  # 切页签只换简介来源,评分栏始终是合并后的
+    assert "IMDb 9.3" in page.rating_strip.text()
+
+
 def test_media_detail_page_uses_configured_initial_grid_columns(qtbot) -> None:
     page = MediaDetailPage(config=AppConfig(following_episode_grid_columns=3))
     qtbot.addWidget(page)

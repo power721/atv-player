@@ -1,7 +1,8 @@
 """「全球片单」的 MDBList 分类:官方趋势榜 + 用户配置的片单,首版只读。
 
-MDBList 条目自带 TMDB ID,这里直接产出 ``tmdb:{movie|tv}:{id}``,点击沿用 TMDB 详情,
-再由用户选「搜索播放」或「加入追更」。条目按游标翻页,而海报网格只认页码与总页数,
+MDBList 条目自带 TMDB ID,这里直接产出 ``tmdb:{movie|tv}:{id}``,点击沿用 TMDB 详情
+(演职员、分集、推荐 MDBList 没有),再按需向 MDBList 取单片详情把多平台评分并进评分栏,
+最后由用户选「搜索播放」或「加入追更」。条目按游标翻页,而海报网格只认页码与总页数,
 所以每个(账户、片单、类型)各存一条游标链:已取过的页直接回放缓存,只有最新一页
 重取(刷新),再往后用上一页的 ``next_cursor``;总数未知时总页数按「最新页 + 有无下一游标」
 给,保证「下一页」按钮可用性正确。
@@ -12,10 +13,12 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
+from atv_player.following_models import FollowingRatingEntry
 from atv_player.metadata.mdblist_client import (
     OFFICIAL_TRENDING_PATH,
     MDBListClient,
@@ -33,11 +36,40 @@ MEDIA_TYPE_FILTER_KEY = "mdblist_type"
 PAGE_SIZE = 40
 REQUEST_LANGUAGE = "zh-CN"
 OFFICIAL_IMAGE_BASE_URL = "https://image.tmdb.org/t/p/w500"
+#: 单片评分的内存缓存时长。官方对个人使用的本地缓存上限是 7 天,这里取更短的 48 小时。
+RATINGS_CACHE_TTL_SECONDS = 48 * 3600
 
 _SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~-]*$")
 _LIST_URL_PATTERN = re.compile(r"^/lists/([A-Za-z0-9][A-Za-z0-9._~-]*)/([A-Za-z0-9][A-Za-z0-9._~-]*)/?$")
 _TMDB_IMAGE_HOSTS = {"image.tmdb.org", "media.themoviedb.org"}
 _MEDIA_TYPE_VALUES = {"movie": "movie", "show": "show"}
+
+
+@dataclass(frozen=True, slots=True)
+class _RatingSource:
+    label: str
+    #: ``10``/``5``/``4`` 显示 MDBList 给的原生量表(``5``/``4`` 带 ``/5``、``/4`` 后缀免得被当成十分制);
+    #: ``100`` 整数;``percent`` 整数加 ``%``;``tmdb`` 是 MDBList 换算过的百分制,显示时换回十分制
+    scale: str
+
+
+#: MDBList 详情 ``ratings[].source`` → 显示名与量表。字典顺序就是评分栏里的顺序。
+_RATING_SOURCES: dict[str, _RatingSource] = {
+    "imdb": _RatingSource("IMDb", "10"),
+    "tomatoes": _RatingSource("烂番茄影评人", "percent"),
+    "popcorn": _RatingSource("烂番茄观众", "percent"),
+    "metacritic": _RatingSource("Metacritic", "100"),
+    "metacriticuser": _RatingSource("Metacritic 用户", "10"),
+    "letterboxd": _RatingSource("Letterboxd", "5"),
+    "trakt": _RatingSource("Trakt", "percent"),
+    "myanimelist": _RatingSource("MAL", "10"),
+    "rogerebert": _RatingSource("Roger Ebert", "4"),
+    "tmdb": _RatingSource("TMDB", "tmdb"),
+    "mdblist": _RatingSource("MDBList", "100"),
+}
+#: ``value`` 缺失时 ``score`` 与原生量表同单位、可以直接顶上的来源
+#: (IMDb/Letterboxd 等的 score 是百分制,不能顶)
+_SAME_AS_SCORE_SCALES = {"100", "percent", "tmdb"}
 
 
 def parse_mdblist_list_ref(value: object) -> tuple[str, str] | None:
@@ -67,6 +99,61 @@ def mdblist_list_label(username: str, slug: str) -> str:
     return f"{slug.replace('-', ' ').replace('_', ' ')} ({username})"
 
 
+def parse_mdblist_ratings(detail: dict[str, object]) -> list[FollowingRatingEntry]:
+    """MDBList 单片详情 → 评分栏条目,按 ``_RATING_SOURCES`` 的顺序。
+
+    各来源用各自的原生量表;只跳过缺失值,保留有效的 0 分。MDBList 自己的分数在详情里
+    不占 ``ratings`` 条目(片单条目才给 ``mdblist`` 来源),所以读顶层 ``score``。"""
+    values: dict[str, float] = {}
+    for entry in detail.get("ratings") or []:
+        if not isinstance(entry, dict):
+            continue
+        source = str(entry.get("source") or "").strip().lower()
+        spec = _RATING_SOURCES.get(source)
+        if spec is None or source in values:
+            continue
+        value = _number(entry.get("value"))
+        if value is None and spec.scale in _SAME_AS_SCORE_SCALES:
+            value = _number(entry.get("score"))
+        if value is not None:
+            values[source] = value
+    if "mdblist" not in values:
+        score = _number(detail.get("score"))
+        if score is not None:
+            values["mdblist"] = score
+    return [
+        FollowingRatingEntry(provider=source, label=spec.label, value=_rating_value_text(values[source], spec.scale))
+        for source, spec in _RATING_SOURCES.items()
+        if source in values
+    ]
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _rating_value_text(value: float, scale: str) -> str:
+    if scale == "percent":
+        return f"{value:.0f}%"
+    if scale == "100":
+        return f"{value:.0f}"
+    number = value / 10 if scale == "tmdb" else value
+    text = f"{number:.1f}"
+    if text.endswith(".0"):
+        text = text[:-2]
+    return f"{text}/{scale}" if scale in {"5", "4"} else text
+
+
 @dataclass(slots=True)
 class _CursorChain:
     pages: dict[int, list[VodItem]] = field(default_factory=dict)
@@ -88,19 +175,21 @@ class MDBListCatalogSource:
         self._lists = [str(item or "").strip() for item in lists if str(item or "").strip()]
         self._image_base_url = image_base_url or (lambda: OFFICIAL_IMAGE_BASE_URL)
         self._chains: dict[tuple[str, str, str, str, int], _CursorChain] = {}
+        self._ratings: dict[tuple[str, str], tuple[float, list[FollowingRatingEntry]]] = {}
         self._lock = threading.Lock()
 
     def is_configured(self) -> bool:
         return bool(self._client.api_key)
 
     def update_config(self, *, api_key: str | None = None, lists: Iterable[str] | None = None) -> None:
-        """账户或片单变了:换 key、换片单并清空游标链(旧游标对新账户/新片单没有意义)。"""
+        """账户或片单变了:换 key、换片单并清空游标链与评分缓存(旧游标对新账户/新片单没有意义)。"""
         with self._lock:
             if api_key is not None:
                 self._client.set_api_key(api_key)
             if lists is not None:
                 self._lists = [str(item or "").strip() for item in lists if str(item or "").strip()]
             self._chains.clear()
+            self._ratings.clear()
 
     def user_lists(self) -> list[tuple[str, str]]:
         parsed: list[tuple[str, str]] = []
@@ -169,6 +258,22 @@ class MDBListCatalogSource:
                     current += 1
                     self._fetch(chain, current, cursor, path, mediatype)
             return list(chain.pages.get(page, [])), self._total_pages(chain)
+
+    def ratings_for(self, media_type: str, tmdb_id: str) -> list[FollowingRatingEntry]:
+        """单片的多平台评分;同一作品在缓存有效期内只请求一次,失败抛 ``MDBListError``。
+        不像 ``load_items`` 那样持锁请求:详情页的评分不该和片单翻页互相排队。"""
+        if not self.is_configured():
+            raise MDBListError("未配置 MDBList API Key")
+        key = (str(media_type or "").strip().lower(), str(tmdb_id or "").strip())
+        now = time.time()
+        with self._lock:
+            cached = self._ratings.get(key)
+        if cached is not None and now - cached[0] < RATINGS_CACHE_TTL_SECONDS:
+            return list(cached[1])
+        entries = parse_mdblist_ratings(self._client.get_media_detail(key[0], key[1], lang=REQUEST_LANGUAGE))
+        with self._lock:
+            self._ratings[key] = (now, entries)
+        return list(entries)
 
     def close(self) -> None:
         self._client.close()

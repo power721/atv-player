@@ -1,6 +1,6 @@
 """MDBList 只读 API 客户端。
 
-只请求 ``https://api.mdblist.com`` 的账户校验与片单条目;密钥按官方要求走查询参数
+只请求 ``https://api.mdblist.com`` 的账户校验、片单条目和单片详情;密钥按官方要求走查询参数
 ``apikey``,消耗用户自己的配额。片单条目按 ``cursor`` 向后翻页,有两种响应形态:
 分组响应是对象(``movies``/``shows``/``pagination``,游标在 ``pagination.next_cursor``),
 混排响应(``unified=true``)是顶层数组,游标与总数只能在响应头
@@ -132,7 +132,13 @@ class MDBListClient:
         if callable(close):
             close()
 
-    def _get(self, path: str, params: dict[str, object]) -> httpx.Response:
+    def _get(
+        self,
+        path: str,
+        params: dict[str, object],
+        *,
+        not_found_message: str = "MDBList 片单不存在,请检查片单地址",
+    ) -> httpx.Response:
         query = {key: value for key, value in params.items() if value not in ("", None)}
         if self._api_key:
             query["apikey"] = self._api_key
@@ -143,6 +149,8 @@ class MDBListClient:
         except httpx.HTTPError:
             raise MDBListError("无法连接 MDBList,请检查网络或代理设置") from None
         logger.debug("mdblist GET %s -> %s", path, response.status_code)
+        if response.status_code == 404:
+            raise MDBListError(not_found_message, 404)
         if response.status_code >= 400:
             raise MDBListError(_error_message(response), response.status_code)
         return response
@@ -219,3 +227,20 @@ class MDBListClient:
                 total_items=_as_int(pagination.get("total")),
             )
         raise MDBListError("MDBList 返回了无法识别的数据")
+
+    def get_media_detail(self, media_type: str, tmdb_id: str, *, lang: str = "zh-CN") -> dict[str, Any]:
+        """按 TMDB ID 取单片详情(``/tmdb/{movie|show}/{id}/``):多平台评分在 ``ratings``,
+        MDBList 自己的分数在顶层 ``score``。MDBList 把剧集叫 ``show``,这里接受 ``tv``。"""
+        mediatype = "movie" if str(media_type or "").strip().lower() in {"movie", "film"} else "show"
+        tmdb_text = str(tmdb_id or "").strip()
+        if not (tmdb_text.isdigit() and int(tmdb_text) > 0):
+            raise MDBListError("MDBList 条目缺少 TMDB ID")
+        response = self._get(
+            f"/tmdb/{mediatype}/{tmdb_text}/",
+            {"lang": lang},
+            not_found_message="MDBList 没有这部作品的信息",
+        )
+        payload = self._json(response)
+        if not isinstance(payload, dict):
+            raise MDBListError("MDBList 返回了无法识别的数据")
+        return payload

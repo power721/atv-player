@@ -2369,6 +2369,7 @@ class FakeMediaDetailController:
         self.refresh_calls: list[MediaDetailView] = []
         self.season_calls: list[tuple[MediaDetailView, int]] = []
         self.following_candidates: list[MediaDetailView] = []
+        self.mdblist_ratings_calls: list[bool] = []
 
     def placeholder_from_vod(self, vod: VodItem) -> MediaDetailView:
         return MediaDetailView(
@@ -2407,8 +2408,9 @@ class FakeMediaDetailController:
             overview="正在加载元数据...",
         )
 
-    def load_from_vod(self, vod: VodItem) -> MediaDetailView:
+    def load_from_vod(self, vod: VodItem, *, mdblist_ratings: bool = False) -> MediaDetailView:
         self.vod_calls.append(vod)
+        self.mdblist_ratings_calls.append(mdblist_ratings)
         return _media_detail_view(
             MediaDetailIdentity(media_type="tv", tmdb_id="1399", title=vod.vod_name or "权力的游戏")
         )
@@ -2507,6 +2509,31 @@ def test_global_catalog_card_click_opens_universal_media_detail(qtbot) -> None:
     assert window.media_detail_page.episode_browser.episode_model.rowCount() == 0
     qtbot.waitUntil(lambda: detail_controller.vod_calls == [item], timeout=1000)
     qtbot.waitUntil(lambda: window.media_detail_page.episode_browser.episode_model.rowCount() == 1, timeout=1000)
+    assert detail_controller.mdblist_ratings_calls == [False]  # 其它分类不多花 MDBList 配额
+
+
+def test_global_catalog_mdblist_card_click_opens_detail_with_mdblist_ratings(qtbot) -> None:
+    detail_controller = FakeMediaDetailController()
+    window = MainWindow(
+        douban_controller=FakeStaticController(),
+        global_catalog_controller=FakeStaticController(),
+        telegram_controller=FakeStaticController(),
+        live_controller=FakeStaticController(),
+        emby_controller=FakeStaticController(),
+        jellyfin_controller=FakeStaticController(),
+        browse_controller=FakeStaticController(),
+        history_controller=FakeStaticController(),
+        player_controller=FakePlayerController(),
+        config=AppConfig(),
+        media_detail_controller=detail_controller,
+    )
+    qtbot.addWidget(window)
+    window.global_catalog_page.selected_category_id = "mdblist"
+
+    window.global_catalog_page.item_open_requested.emit(VodItem(vod_id="tmdb:movie:278", vod_name="肖申克的救赎"))
+
+    qtbot.waitUntil(lambda: detail_controller.mdblist_ratings_calls == [True], timeout=1000)
+    assert window.nav_tabs.currentWidget() is window.media_detail_page
 
 
 def _window_without_media_detail(qtbot, global_catalog_controller):

@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import logging
 import re
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
 from typing import Any
 
 from atv_player.following_models import (
     FollowingDetailSnapshot,
+    FollowingRatingEntry,
     FollowingRecord,
     FollowingMetadataBundle,
     FollowingSeason,
@@ -14,9 +19,16 @@ from atv_player.following_models import (
 from atv_player.following_metadata import (
     build_following_metadata_bundle,
 )
+from atv_player.metadata.mdblist_client import MDBListError
 from atv_player.metadata.scrape import MetadataScrapeCandidate
 from atv_player.metadata.models import MetadataQuery, MetadataRecord
 from atv_player.models import VodItem
+
+logger = logging.getLogger(__name__)
+
+#: TMDB 详情取完后最多再等 MDBList 评分这么久;超时先出详情,后台那次请求照常把评分填进缓存,
+#: 下次更新元数据/换季就能带上。MDBList 挂了不会把详情页拖住。
+MDBLIST_RATINGS_WAIT_SECONDS = 3.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -87,14 +99,25 @@ class MediaDetailView:
     related: list[MediaDetailRecommendation] = field(default_factory=list)
     metadata_bundle: FollowingMetadataBundle | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+    #: 要带 MDBList 多平台评分的页面(从「全球片单」的 MDBList 片单点进来);更新元数据、换季时沿用
+    mdblist_ratings: bool = False
 
 
 class MediaDetailController:
-    def __init__(self, *, client, metadata_search_service=None) -> None:
+    def __init__(
+        self,
+        *,
+        client,
+        metadata_search_service=None,
+        mdblist_ratings: Callable[[], Any] | None = None,
+    ) -> None:
         self._client = client
         self._metadata_search_service = metadata_search_service
+        # 每次用时再取当前的 MDBList 片单源(没挂载或没配 key 时为 None),
+        # 高级设置里换 key 不用重建控制器
+        self._mdblist_ratings = mdblist_ratings or (lambda: None)
 
-    def load_from_vod(self, vod: VodItem) -> MediaDetailView:
+    def load_from_vod(self, vod: VodItem, *, mdblist_ratings: bool = False) -> MediaDetailView:
         identity = self.identity_from_vod(vod)
         if identity is None:
             identity = self._search_identity(
@@ -104,7 +127,7 @@ class MediaDetailController:
             )
         if identity is None:
             raise ValueError("无法识别媒体详情")
-        return self.load_from_identity(identity)
+        return self.load_from_identity(identity, mdblist_ratings=mdblist_ratings)
 
     def placeholder_from_vod(self, vod: VodItem) -> MediaDetailView:
         identity = self.identity_from_vod(vod) or self._placeholder_identity(
@@ -167,39 +190,96 @@ class MediaDetailController:
             poster_url=lookup.poster_url,
         )
 
-    def load_from_identity(self, identity: MediaDetailIdentity) -> MediaDetailView:
+    def load_from_identity(self, identity: MediaDetailIdentity, *, mdblist_ratings: bool = False) -> MediaDetailView:
         media_type = self._normalize_media_type(identity.media_type)
         tmdb_id = str(identity.tmdb_id or "").strip()
         if not tmdb_id:
             raise ValueError("缺少 TMDB ID")
-        if media_type == "movie":
-            raw = self._client.get_movie_detail(tmdb_id)
-        else:
-            raw = self._client.get_tv_detail_with_season(tmdb_id, season_number=1)
-        return self._map_detail(
-            raw,
-            identity=MediaDetailIdentity(media_type=media_type, tmdb_id=tmdb_id, title=identity.title),
-            season_number=1,
-        )
+        if not mdblist_ratings:
+            return self._load_tmdb_view(media_type, tmdb_id, title=identity.title, season_number=1)
+        # 评分和 TMDB 详情并行取:平时 MDBList 先回来,不占详情的时间
+        future: Future[list[FollowingRatingEntry]] = Future()
+        threading.Thread(
+            target=lambda: future.set_result(self._mdblist_ratings_for(media_type, tmdb_id)),
+            daemon=True,
+            name="mdblist-ratings",
+        ).start()
+        view = self._load_tmdb_view(media_type, tmdb_id, title=identity.title, season_number=1)
+        view.mdblist_ratings = True
+        try:
+            entries = future.result(timeout=MDBLIST_RATINGS_WAIT_SECONDS)
+        except FutureTimeoutError:
+            entries = []
+        return self._merge_mdblist_ratings(view, entries)
 
     def placeholder_from_identity(self, identity: MediaDetailIdentity) -> MediaDetailView:
         return self._placeholder_view(identity, title=identity.title)
 
     def refresh(self, view: MediaDetailView) -> MediaDetailView:
         self._reset_metadata_cache_for_view(view)
-        return self.load_from_identity(view.identity)
+        return self.load_from_identity(view.identity, mdblist_ratings=view.mdblist_ratings)
 
     def load_season(self, view: MediaDetailView, *, season_number: int) -> MediaDetailView:
         if view.media_type == "movie":
             return view
         normalized_season = max(1, self._int_value(season_number))
+        media_type = self._normalize_media_type(view.identity.media_type)
         identity = MediaDetailIdentity(
-            media_type=self._normalize_media_type(view.identity.media_type),
+            media_type=media_type,
             tmdb_id=str(view.identity.tmdb_id or "").strip(),
             title=view.identity.title or view.title,
         )
         raw = self._client.get_tv_detail_with_season(identity.tmdb_id, season_number=normalized_season)
-        return self._map_detail(raw, identity=identity, season_number=normalized_season)
+        season_view = self._map_detail(raw, identity=identity, season_number=normalized_season)
+        if view.mdblist_ratings:
+            # 开页时已经取过,这里命中内存缓存
+            season_view.mdblist_ratings = True
+            season_view = self._merge_mdblist_ratings(
+                season_view,
+                self._mdblist_ratings_for(media_type, identity.tmdb_id),
+            )
+        return season_view
+
+    def _load_tmdb_view(self, media_type: str, tmdb_id: str, *, title: str, season_number: int) -> MediaDetailView:
+        if media_type == "movie":
+            raw = self._client.get_movie_detail(tmdb_id)
+        else:
+            raw = self._client.get_tv_detail_with_season(tmdb_id, season_number=season_number)
+        return self._map_detail(
+            raw,
+            identity=MediaDetailIdentity(media_type=media_type, tmdb_id=tmdb_id, title=title),
+            season_number=season_number,
+        )
+
+    def _mdblist_ratings_for(self, media_type: str, tmdb_id: str) -> list[FollowingRatingEntry]:
+        """取 MDBList 多平台评分。任何失败都只记日志、返回空:评分是锦上添花,不能拖垮详情。"""
+        try:
+            source = self._mdblist_ratings()
+            if source is None or not source.is_configured():
+                return []
+            return list(source.ratings_for(media_type, tmdb_id))
+        except MDBListError as exc:
+            # MDBListError 的消息本来就不带 URL,可以进日志
+            logger.warning("mdblist ratings unavailable: %s", exc.message)
+            return []
+        except Exception as exc:
+            # 其它异常只记类型:文本里可能带着含 apikey 的 URL
+            logger.warning("mdblist ratings failed: %s", type(exc).__name__)
+            return []
+
+    @staticmethod
+    def _merge_mdblist_ratings(view: MediaDetailView, entries: list[FollowingRatingEntry]) -> MediaDetailView:
+        """把 MDBList 的评分接在评分栏原有条目之后;MDBList 综合分不写进 ``view.rating``。
+        同一来源已有原生条目时跳过 MDBList 的(比如 TMDB 评分本来就有,避免重复显示)。"""
+        bundle = view.metadata_bundle
+        if bundle is None or not entries:
+            return view
+        existing = {item.provider for item in bundle.merged_snapshot.ratings}
+        bundle.merged_snapshot.ratings = [
+            *bundle.merged_snapshot.ratings,
+            *[entry for entry in entries if entry.provider not in existing],
+        ]
+        return view
 
     def candidate_for_following(self, view: MediaDetailView) -> MetadataScrapeCandidate:
         provider_id = f"{view.media_type}:{view.identity.tmdb_id}"

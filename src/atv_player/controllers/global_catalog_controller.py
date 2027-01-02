@@ -362,6 +362,11 @@ class GlobalCatalogService:
             return None
         return self._mdblist.build_category()
 
+    def mdblist_source(self) -> MDBListCatalogSource | None:
+        """当前挂载的 MDBList 片单源(没挂载时为 None)。媒体详情页复用它取多平台评分:
+        同一把 key,高级设置里改了即时生效。"""
+        return self._mdblist
+
     def _load_mdblist(self, page: int, filters: dict[str, str]) -> tuple[list[VodItem], int]:
         # MDBList 的 401 绝不能变成 UnauthorizedError(那会触发播放器主账户退出),
         # 一律转成只带提示文字的 ApiError 显示在状态栏。
@@ -748,6 +753,11 @@ class GlobalCatalogController:
         configure = getattr(self._service, "configure_mdblist", None)
         if callable(configure):
             configure(api_key=str(api_key or "").strip(), lists=lists)
+
+    def mdblist_source(self) -> MDBListCatalogSource | None:
+        """当前的 MDBList 片单源;测试替身没有这个服务方法时为 None。"""
+        getter = getattr(self._service, "mdblist_source", None)
+        return getter() if callable(getter) else None
 
     def load_items(
         self,

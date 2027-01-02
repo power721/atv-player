@@ -2478,6 +2478,8 @@ class AppCoordinator(QObject):
                 metadata_search_service=self._build_following_metadata_search_service(self._api_client)
                 if config.metadata_enhancement_enabled
                 else None,
+                # 从 MDBList 片单点进详情时取多平台评分:复用全球片单的片单源,同一把 key、设置里改了即时生效
+                mdblist_ratings=global_catalog_controller.mdblist_source,
             )
         telegram_controller = TelegramSearchController(
             self._api_client,

@@ -6781,14 +6781,16 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         return max(0, int(getattr(self.player_window, "current_index", 0) or 0) + 1)
 
     def _handle_global_catalog_item_open(self, vod: VodItem) -> None:
+        from_mdblist = self.global_catalog_page.selected_category_id == MDBLIST_CATEGORY_ID
         # MDBList 分类只靠 MDBList key 就能出现,此时可能没有 TMDB 接入(没有媒体详情控制器):
         # 点击回退为按片名全局搜索,而不是弹"未配置媒体详情数据源"。
-        if self._media_detail_controller is None and self.global_catalog_page.selected_category_id == MDBLIST_CATEGORY_ID:
+        if from_mdblist and self._media_detail_controller is None:
             self._handle_favorite_global_search(str(getattr(vod, "vod_name", "") or ""))
             return
-        self.open_media_detail_from_vod(vod)
+        # 从 MDBList 片单点进来的详情顺带取 MDBList 的多平台评分;其它分类不多花这份配额
+        self.open_media_detail_from_vod(vod, mdblist_ratings=from_mdblist)
 
-    def open_media_detail_from_vod(self, vod: VodItem) -> None:
+    def open_media_detail_from_vod(self, vod: VodItem, *, mdblist_ratings: bool = False) -> None:
         controller = self._media_detail_controller
         if controller is None or not hasattr(controller, "load_from_vod"):
             self.show_error("未配置媒体详情数据源")
@@ -6796,7 +6798,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         placeholder = self._media_detail_placeholder("placeholder_from_vod", vod)
         self._open_media_detail_async(
             placeholder,
-            lambda: controller.load_from_vod(vod),
+            lambda: controller.load_from_vod(vod, mdblist_ratings=mdblist_ratings),
         )
 
     def open_media_detail_from_heat(self, item: object) -> None:

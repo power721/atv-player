@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import logging
+import time
 from types import SimpleNamespace
 
+import pytest
+
+import atv_player.controllers.media_detail_controller as media_detail_controller
 from atv_player.following_models import FollowingMetadataBundle
 from atv_player.following_models import FollowingMetadataSourceSnapshot
+from atv_player.following_models import FollowingRatingEntry
 from atv_player.controllers.media_detail_controller import MediaDetailController
+from atv_player.metadata.mdblist_client import MDBListError
 from atv_player.controllers.media_detail_controller import MediaDetailIdentity
 from atv_player.controllers.media_detail_controller import MediaDetailLookup
 from atv_player.metadata.models import MetadataRecord
@@ -503,3 +510,137 @@ def test_media_detail_controller_builds_following_candidate() -> None:
     assert candidate.title == "搏击俱乐部"
     assert candidate.year == "1999"
     assert candidate.subtitle == "电影"
+
+
+# ---------- MDBList 多平台评分(从「全球片单」的 MDBList 片单点进来才取) ----------
+
+
+class FakeMDBListSource:
+    def __init__(self, entries=None, *, configured=True, error: Exception | None = None, delay=0.0) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.entries = entries if entries is not None else []
+        self.configured = configured
+        self.error = error
+        self.delay = delay
+
+    def is_configured(self) -> bool:
+        return self.configured
+
+    def ratings_for(self, media_type: str, tmdb_id: str) -> list:
+        time.sleep(self.delay)
+        self.calls.append((media_type, tmdb_id))
+        if self.error is not None:
+            raise self.error
+        return list(self.entries)
+
+
+_IMDB = FollowingRatingEntry(provider="imdb", label="IMDb", value="9.3")
+_RT = FollowingRatingEntry(provider="tomatoes", label="烂番茄影评人", value="89%")
+_MDBLIST = FollowingRatingEntry(provider="mdblist", label="MDBList", value="89")
+_MDBLIST_TMDB = FollowingRatingEntry(provider="tmdb", label="TMDB", value="8.4")
+
+
+def _rating_labels(view: MediaDetailView) -> list[tuple[str, str]]:
+    assert view.metadata_bundle is not None
+    return [(entry.label, entry.value) for entry in view.metadata_bundle.merged_snapshot.ratings]
+
+
+def test_media_detail_controller_loads_mdblist_ratings_only_when_requested() -> None:
+    source = FakeMDBListSource([_IMDB, _RT, _MDBLIST])
+    controller = MediaDetailController(client=FakeTMDBClient(), mdblist_ratings=lambda: source)
+
+    plain = controller.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"))
+    assert source.calls == []
+    assert _rating_labels(plain) == [("TMDB", "8.4")]
+    assert plain.mdblist_ratings is False
+
+    rated = controller.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"), mdblist_ratings=True)
+
+    assert source.calls == [("movie", "550")]
+    assert _rating_labels(rated) == [("TMDB", "8.4"), ("IMDb", "9.3"), ("烂番茄影评人", "89%"), ("MDBList", "89")]
+    assert rated.mdblist_ratings is True
+    # MDBList 的分数只进评分栏,不改 TMDB 原生评分
+    assert rated.rating == "8.4"
+    # 合并视图与「媒体信息」页签共用同一个快照,评分栏两处都能看到
+    assert rated.metadata_bundle.source_snapshots["merged"].ratings is rated.metadata_bundle.merged_snapshot.ratings
+
+
+def test_media_detail_controller_skips_mdblist_tmdb_when_native_rating_exists() -> None:
+    source = FakeMDBListSource([_MDBLIST_TMDB, _IMDB])
+    controller = MediaDetailController(client=FakeTMDBClient(), mdblist_ratings=lambda: source)
+
+    view = controller.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"), mdblist_ratings=True)
+
+    assert _rating_labels(view) == [("TMDB", "8.4"), ("IMDb", "9.3")]  # 没有重复的 TMDB 条目
+
+
+def test_media_detail_controller_keeps_mdblist_tmdb_when_native_rating_is_empty() -> None:
+    class UnratedTMDBClient(FakeTMDBClient):
+        def get_movie_detail(self, tmdb_id: str):
+            return {**super().get_movie_detail(tmdb_id), "vote_average": 0}
+
+    source = FakeMDBListSource([_MDBLIST_TMDB])
+    controller = MediaDetailController(client=UnratedTMDBClient(), mdblist_ratings=lambda: source)
+
+    view = controller.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"), mdblist_ratings=True)
+
+    assert _rating_labels(view) == [("TMDB", "8.4")]
+
+
+@pytest.mark.parametrize(
+    ("source", "log_fragment"),
+    [
+        (None, ""),  # 没挂载片单源
+        (FakeMDBListSource(configured=False), ""),  # key 被清空
+        (FakeMDBListSource(error=MDBListError("MDBList 请求过于频繁,请 37 秒后重试", 429)), "37 秒后重试"),
+        (FakeMDBListSource(error=RuntimeError("boom https://api.mdblist.com/x?apikey=secret-key")), "RuntimeError"),
+    ],
+)
+def test_media_detail_controller_mdblist_failure_never_breaks_detail(source, log_fragment, caplog) -> None:
+    controller = MediaDetailController(client=FakeTMDBClient(), mdblist_ratings=lambda: source)
+
+    with caplog.at_level(logging.WARNING):
+        view = controller.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"), mdblist_ratings=True)
+
+    assert view.title == "搏击俱乐部"
+    assert _rating_labels(view) == [("TMDB", "8.4")]
+    assert view.mdblist_ratings is True  # 更新元数据时会再试
+    assert "secret-key" not in caplog.text  # 异常文本里的 URL 不进日志,只记类型或 MDBList 自己的提示
+    assert log_fragment in caplog.text
+
+
+def test_media_detail_controller_mdblist_ratings_do_not_delay_detail_beyond_wait(monkeypatch) -> None:
+    monkeypatch.setattr(media_detail_controller, "MDBLIST_RATINGS_WAIT_SECONDS", 0.05)
+    source = FakeMDBListSource([_IMDB], delay=0.4)
+    controller = MediaDetailController(client=FakeTMDBClient(), mdblist_ratings=lambda: source)
+
+    started = time.monotonic()
+    view = controller.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"), mdblist_ratings=True)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.35  # MDBList 慢了先出详情,不等它
+    assert _rating_labels(view) == [("TMDB", "8.4")]
+    assert view.mdblist_ratings is True
+    assert source.calls == []  # 后台那次还没回来;回来后填进缓存,下次刷新就能带上
+
+
+def test_media_detail_controller_refresh_and_season_switch_keep_mdblist_ratings() -> None:
+    source = FakeMDBListSource([_IMDB, _RT])
+    controller = MediaDetailController(client=FakeTMDBClient(), mdblist_ratings=lambda: source)
+
+    view = controller.load_from_vod(VodItem(vod_id="tmdb:tv:1399", vod_name="权力的游戏"), mdblist_ratings=True)
+    assert source.calls == [("tv", "1399")]
+
+    refreshed = controller.refresh(view)
+    assert refreshed.mdblist_ratings is True
+    assert _rating_labels(refreshed)[:2] == [("TMDB", "8.4"), ("IMDb", "9.3")]
+
+    season_view = controller.load_season(view, season_number=2)
+    assert season_view.mdblist_ratings is True
+    assert _rating_labels(season_view)[:2] == [("TMDB", "8.4"), ("IMDb", "9.3")]
+    assert any(episode.season_number == 2 for episode in season_view.episodes)
+
+    # 其它入口(关联推荐、片名搜索)进来的页面没有这个标记,换季也不会去取
+    plain = controller.load_from_identity(MediaDetailIdentity(media_type="tv", tmdb_id="1399", title="权力的游戏"))
+    controller.load_season(plain, season_number=2)
+    assert source.calls == [("tv", "1399")] * 3  # 开页、更新元数据、换季各一次;是否发请求由片单源的缓存决定

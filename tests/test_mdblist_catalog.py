@@ -1,6 +1,7 @@
 import httpx
 import pytest
 
+import atv_player.controllers.mdblist_catalog as mdblist_catalog
 from atv_player.api import ApiError, UnauthorizedError
 from atv_player.controllers.global_catalog_controller import GlobalCatalogController, GlobalCatalogService
 from atv_player.controllers.mdblist_catalog import (
@@ -9,8 +10,10 @@ from atv_player.controllers.mdblist_catalog import (
     PAGE_SIZE,
     MDBListCatalogSource,
     parse_mdblist_list_ref,
+    parse_mdblist_ratings,
 )
 from atv_player.metadata.mdblist_client import MDBListClient, MDBListError
+from atv_player.models import VodItem
 
 
 def _movie(tmdb_id, title, **extra) -> dict:
@@ -218,6 +221,182 @@ def test_mdblist_client_get_user_403_is_an_error_not_an_exception_text() -> None
         client.get_user()
 
 
+def test_mdblist_client_get_media_detail_routes_tv_as_show_and_sends_lang() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": 1398, "title": "黑道家族", "score": 91, "ratings": []})
+
+    client = MDBListClient("secret-key", transport=httpx.MockTransport(handler))
+
+    detail = client.get_media_detail("tv", "1398")
+
+    assert detail["score"] == 91
+    assert seen[0].url.path == "/tmdb/show/1398/"
+    assert seen[0].url.params["apikey"] == "secret-key"
+    assert seen[0].url.params["lang"] == "zh-CN"
+    client.get_media_detail("movie", "278")
+    assert seen[1].url.path == "/tmdb/movie/278/"
+
+
+@pytest.mark.parametrize(
+    ("payload", "fragment"),
+    [
+        ({"error": "not found"}, "没有这部作品"),
+        ("odd", "无法识别"),
+    ],
+)
+def test_mdblist_client_get_media_detail_maps_404_and_odd_payload(payload, fragment) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json=payload) if isinstance(payload, dict) else httpx.Response(200, json=payload)
+
+    client = MDBListClient("secret-key", transport=httpx.MockTransport(handler))
+
+    with pytest.raises(MDBListError, match=fragment) as info:
+        client.get_media_detail("movie", "278")
+    assert "secret-key" not in str(info.value)
+
+
+@pytest.mark.parametrize("tmdb_id", ["", "abc", "0", "-5", "278/../user", None])
+def test_mdblist_client_get_media_detail_rejects_invalid_id_without_request(tmdb_id) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected request {request.url.path}")
+
+    client = MDBListClient("secret-key", transport=httpx.MockTransport(handler))
+
+    with pytest.raises(MDBListError, match="缺少 TMDB ID"):
+        client.get_media_detail("movie", tmdb_id)
+
+
+# ---------- 多平台评分 ----------
+
+
+# 2027-01-02 实测 GET /tmdb/movie/278/?lang=zh-CN 的 ratings 与顶层 score(数值随时间变化)
+_SHAWSHANK_DETAIL = {
+    "id": 278,
+    "title": "肖申克的救赎",
+    "score": 89,
+    "ratings": [
+        {"source": "imdb", "value": 9.3, "score": 93, "votes": 3280554, "url": 78},
+        {"source": "metacritic", "value": 82, "score": 82, "votes": 22, "url": "/the-shawshank-redemption"},
+        {"source": "metacriticuser", "value": None, "score": None, "votes": None, "url": None},
+        {"source": "trakt", "value": 91, "score": 91, "votes": 50919, "url": None},
+        {"source": "tomatoes", "value": 89, "score": 89, "votes": 147, "url": "/m/shawshank_redemption", "fresh": 1},
+        {"source": "popcorn", "value": 98, "score": 98, "votes": 250000, "url": "/m/shawshank_redemption"},
+        {"source": "tmdb", "value": 87, "score": 87, "votes": 32263, "url": None},
+        {"source": "letterboxd", "value": 4.6, "score": 92, "votes": 3355019, "url": "/film/the-shawshank-redemption/"},
+        {"source": "rogerebert", "value": 3.5, "score": None, "votes": None, "url": "the-shawshank-redemption-1994"},
+        {"source": "myanimelist", "value": None, "score": None, "votes": None, "url": None},
+    ],
+}
+
+
+def test_parse_mdblist_ratings_keeps_each_native_scale_in_fixed_order() -> None:
+    entries = parse_mdblist_ratings(_SHAWSHANK_DETAIL)
+
+    # 空值来源跳过;MDBList 自己的分数从顶层 score 读;TMDB 的百分制换回十分制;字典顺序即显示顺序
+    assert [(entry.provider, entry.label, entry.value) for entry in entries] == [
+        ("imdb", "IMDb", "9.3"),
+        ("tomatoes", "烂番茄影评人", "89%"),
+        ("popcorn", "烂番茄观众", "98%"),
+        ("metacritic", "Metacritic", "82"),
+        ("letterboxd", "Letterboxd", "4.6/5"),
+        ("trakt", "Trakt", "91%"),
+        ("rogerebert", "Roger Ebert", "3.5/4"),
+        ("tmdb", "TMDB", "8.7"),
+        ("mdblist", "MDBList", "89"),
+    ]
+
+
+def test_parse_mdblist_ratings_reads_metacritic_user_and_mal_on_ten_scale() -> None:
+    entries = parse_mdblist_ratings(
+        {
+            "score": 90,
+            "ratings": [
+                {"source": "metacriticuser", "value": 9.3, "score": 93.0, "votes": 2462},
+                {"source": "myanimelist", "value": 8.6, "score": 86, "votes": 12070515},
+                {"source": "metacritic", "value": None, "score": None},
+                {"source": "letterboxd", "value": None, "score": None},
+            ],
+        }
+    )
+
+    assert [(entry.label, entry.value) for entry in entries] == [
+        ("Metacritic 用户", "9.3"),
+        ("MAL", "8.6"),
+        ("MDBList", "90"),
+    ]
+
+
+def test_parse_mdblist_ratings_keeps_zero_and_ignores_junk() -> None:
+    entries = parse_mdblist_ratings(
+        {
+            "ratings": [
+                "not-a-dict",
+                {"source": "unknown-source", "value": 7},
+                {"source": "Trakt", "value": 0, "score": 0},  # 有效的 0 分要保留
+                {"source": "tomatoes", "value": True},  # bool 不当数字
+                {"source": "popcorn", "value": None, "score": None},
+                {"source": "popcorn", "value": "45", "score": 45},  # 重复来源取第一个有值的
+                {"source": "letterboxd", "value": None, "score": 92},  # score 是百分制,不能顶 5 分制
+                {"source": "imdb", "value": "abc", "score": 93},
+                {"source": "imdb", "value": 8},
+            ],
+            "score": None,
+        }
+    )
+
+    assert [(entry.provider, entry.value) for entry in entries] == [
+        ("imdb", "8"),
+        ("popcorn", "45%"),
+        ("trakt", "0%"),
+    ]
+
+
+def test_parse_mdblist_ratings_prefers_explicit_mdblist_entry_over_top_level_score() -> None:
+    # 片单条目(append_to_response=ratings_all)把 MDBList 分数放在 ratings 里且 value 为空
+    entries = parse_mdblist_ratings({"score": 50, "ratings": [{"source": "mdblist", "value": None, "score": 89}]})
+
+    assert [(entry.label, entry.value) for entry in entries] == [("MDBList", "89")]
+
+
+def test_mdblist_source_ratings_for_caches_per_title_and_clears_with_config(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json=_SHAWSHANK_DETAIL)
+
+    source = _source(handler)
+
+    first = source.ratings_for("tv", "1398")
+    second = source.ratings_for("tv", "1398")
+    source.ratings_for("movie", "278")
+
+    assert [entry.value for entry in first] == [entry.value for entry in second]
+    assert "IMDb" in [entry.label for entry in first]
+    assert seen == ["/tmdb/show/1398/", "/tmdb/movie/278/"]  # 同一作品只请求一次
+
+    source.update_config(api_key="other-key")
+    source.ratings_for("tv", "1398")
+    assert seen == ["/tmdb/show/1398/", "/tmdb/movie/278/", "/tmdb/show/1398/"]  # 换账户后缓存作废
+
+    monkeypatch.setattr(mdblist_catalog, "RATINGS_CACHE_TTL_SECONDS", 0)
+    source.ratings_for("tv", "1398")
+    assert seen[-1] == "/tmdb/show/1398/" and len(seen) == 4  # 过期后重取
+
+
+def test_mdblist_source_ratings_for_requires_api_key_and_propagates_errors() -> None:
+    with pytest.raises(MDBListError, match="未配置"):
+        _source(lambda request: httpx.Response(200, json={}), api_key="").ratings_for("movie", "278")
+
+    failing = _source(lambda request: httpx.Response(429, json={"error": "x"}, headers={"Retry-After": "12"}))
+    with pytest.raises(MDBListError, match="12 秒后重试") as info:
+        failing.ratings_for("movie", "278")
+    assert "secret-key" not in str(info.value)
+
+
 # ---------- 片单源 ----------
 
 
@@ -253,6 +432,7 @@ def test_mdblist_source_category_omits_list_filter_without_user_lists() -> None:
 
 def test_mdblist_source_walks_cursor_chain_and_caches_earlier_pages() -> None:
     seen_cursors: list[str] = []
+    total_items = 3 * PAGE_SIZE  # 恰好三页,与页大小无关
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/lists/official/trending/items"
@@ -262,19 +442,19 @@ def test_mdblist_source_walks_cursor_chain_and_caches_earlier_pages() -> None:
         return httpx.Response(
             200,
             json=[_movie(page * 10 + index, f"片{page}-{index}", poster=f"https://image.tmdb.org/t/p/w200/p{page}.jpg", description=f"简介{page}") for index in range(PAGE_SIZE)],
-            headers={"X-Total-Items": "100", "X-Has-More": "true" if page < 3 else "false", **({"X-Next-Cursor": f"c{page + 1}"} if page < 3 else {})},
+            headers={"X-Total-Items": str(total_items), "X-Has-More": "true" if page < 3 else "false", **({"X-Next-Cursor": f"c{page + 1}"} if page < 3 else {})},
         )
 
     source = _source(handler, image_base_url=lambda: "https://mirror.example/t/p/w500")
 
     page1, total = source.load_items(1)
     page2, total2 = source.load_items(2)
-    assert total == total2 == 3  # ceil(100 / 40)
+    assert total == total2 == 3  # ceil(total_items / PAGE_SIZE)
     assert [item.vod_id for item in page1][:2] == ["tmdb:movie:10", "tmdb:movie:11"]
     assert page1[0].vod_pic == "https://mirror.example/t/p/w500/p1.jpg"
     assert page1[0].poster_candidates == ["https://mirror.example/t/p/w500/p1.jpg"]
     assert page1[0].vod_remarks == "TOP 1"
-    assert page2[0].vod_remarks == "TOP 41"
+    assert page2[0].vod_remarks == f"TOP {PAGE_SIZE + 1}"
     assert page2[0].vod_year == "1994"
     assert page2[0].vod_content == "简介2"
     assert seen_cursors == ["", "c2"]
@@ -292,7 +472,7 @@ def test_mdblist_source_walks_cursor_chain_and_caches_earlier_pages() -> None:
     page3, total3 = source.load_items(3)
     assert seen_cursors == ["", "c2", "c2", "c3"]
     assert total3 == 3
-    assert page3[0].vod_remarks == "TOP 81"
+    assert page3[0].vod_remarks == f"TOP {2 * PAGE_SIZE + 1}"
 
 
 def test_mdblist_source_unknown_total_grows_page_count_with_has_more() -> None:
@@ -461,7 +641,7 @@ def test_global_catalog_loads_mdblist_items_through_service() -> None:
 
     items, total = service.load_items(CATEGORY_ID, 1)
 
-    assert total == 7
+    assert total == -(-250 // PAGE_SIZE)  # IMDb Top 250 按页大小向上取整
     assert [(item.vod_id, item.vod_name, item.vod_remarks) for item in items] == [("tmdb:movie:278", "肖申克的救赎", "TOP 1")]
 
 
@@ -518,3 +698,41 @@ def test_global_catalog_controller_fake_service_without_mdblist_still_works() ->
 
     assert [category.type_id for category in controller.load_categories()][-1] == "anime"
     controller.update_mdblist_config(api_key="secret-key", lists=[])  # 替身没有该方法也不报错
+    assert controller.mdblist_source() is None
+
+
+def test_global_catalog_controller_exposes_live_mdblist_source_for_detail_ratings() -> None:
+    controller = GlobalCatalogController.from_config_tmdb_key("tmdb-key")
+
+    # 详情控制器拿到的是取值方法而不是固定引用:启动时没配 key,之后在设置里配上也取得到同一个片单源
+    assert controller.mdblist_source() is None
+    controller.update_mdblist_config(api_key="secret-key", lists=["a/b"])
+    source = controller.mdblist_source()
+
+    assert isinstance(source, MDBListCatalogSource)
+    assert source.is_configured() is True
+    controller.update_mdblist_config(api_key="", lists=[])
+    assert controller.mdblist_source() is source  # 同一个实例,key 清空后它自己报未配置
+    assert source.is_configured() is False
+
+
+def test_mdblist_card_detail_carries_multi_platform_ratings_end_to_end() -> None:
+    """片单卡片 → 详情控制器:与 app.py 相同的接线方式(详情控制器拿 global catalog 的取值方法)。"""
+    from atv_player.controllers.media_detail_controller import MediaDetailController
+    from tests.test_media_detail_controller import FakeTMDBClient
+
+    catalog = GlobalCatalogController.from_config_tmdb_key("tmdb-key")
+    detail = MediaDetailController(client=FakeTMDBClient(), mdblist_ratings=catalog.mdblist_source)
+
+    # 启动时没配 key:详情照常打开,只是没有多平台评分
+    plain = detail.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"), mdblist_ratings=True)
+    assert [(entry.label, entry.value) for entry in plain.metadata_bundle.merged_snapshot.ratings] == [("TMDB", "8.4")]
+
+    service = GlobalCatalogService(tmdb_api_key="tmdb-key", mdblist_source=_source(lambda request: httpx.Response(200, json=_SHAWSHANK_DETAIL)))
+    catalog._service = service
+    catalog.update_mdblist_config(api_key="secret-key", lists=[])
+
+    rated = detail.load_from_vod(VodItem(vod_id="tmdb:movie:550", vod_name="搏击俱乐部"), mdblist_ratings=True)
+
+    strip = [f"{entry.label} {entry.value}" for entry in rated.metadata_bundle.merged_snapshot.ratings]
+    assert strip == ["TMDB 8.4", "IMDb 9.3", "烂番茄影评人 89%", "烂番茄观众 98%", "Metacritic 82", "Letterboxd 4.6/5", "Trakt 91%", "Roger Ebert 3.5/4", "MDBList 89"]
