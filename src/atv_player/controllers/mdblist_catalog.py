@@ -32,8 +32,8 @@ OFFICIAL_TRENDING_VALUE = "official:trending"
 USER_LIST_VALUE_PREFIX = "user:"
 LIST_FILTER_KEY = "mdblist_list"
 MEDIA_TYPE_FILTER_KEY = "mdblist_type"
-#: 列表条数上限 1000;40 条一页与海报网格每行 6 张配比合适,且一页只花 1 次配额。
-PAGE_SIZE = 40
+#: 列表条数上限 1000;60 条一页与海报网格每行 6 张配比合适,且一页只花 1 次配额。
+PAGE_SIZE = 60
 REQUEST_LANGUAGE = "zh-CN"
 OFFICIAL_IMAGE_BASE_URL = "https://image.tmdb.org/t/p/w500"
 #: 单片评分的内存缓存时长。官方对个人使用的本地缓存上限是 7 天,这里取更短的 48 小时。
