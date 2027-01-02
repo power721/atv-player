@@ -19,7 +19,7 @@ from atv_player.controllers.media_detail_controller import (
     MediaDetailRecommendation,
     MediaDetailView,
 )
-from atv_player.following_models import FollowingEpisode, FollowingSeason
+from atv_player.following_models import FollowingEpisode, FollowingRatingEntry, FollowingSeason
 from atv_player.metadata.discovery import DiscoveryItem
 from atv_player.models import AppConfig
 from atv_player.ui.async_guard import AsyncGuardMixin
@@ -35,13 +35,13 @@ from atv_player.ui.following_detail_page import (
     _image_placeholder_qss,
     _playback_platforms_html,
     _person_inner_label_qss,
-    _rating_strip_text,
     _unique_sources,
 )
 from atv_player.ui.following_episode_browser import (
     FollowingEpisodeBrowser,
     build_episode_season_groups,
 )
+from atv_player.ui.rating_badges import RatingBadgeStrip
 from atv_player.ui.poster_loader import (
     load_local_poster_image,
     load_remote_poster_image,
@@ -85,7 +85,7 @@ class MediaDetailPage(AsyncGuardMixin, QWidget):
         self.status_label = QLabel("", self)
         self.title_label = QLabel("", self)
         self.meta_label = QLabel("", self)
-        self.rating_strip = QLabel("", self)
+        self.rating_strip = RatingBadgeStrip(self)
         self.overview_label = QLabel("", self)
         self.poster_carousel_label = QLabel("海报轮播", self)
         self.related_recommendation_status_label = QLabel("", self)
@@ -159,13 +159,11 @@ class MediaDetailPage(AsyncGuardMixin, QWidget):
         self.title_label.setObjectName("followingDetailTitle")
         self.title_label.setWordWrap(True)
         self.meta_label.setWordWrap(True)
-        self.rating_strip.setWordWrap(True)
         self.overview_label.setWordWrap(True)
         self.overview_label.setMinimumHeight(64)
         selectable_flags = Qt.TextInteractionFlag.TextSelectableByMouse
         self.title_label.setTextInteractionFlags(selectable_flags)
         self.meta_label.setTextInteractionFlags(selectable_flags)
-        self.rating_strip.setTextInteractionFlags(selectable_flags)
         self.overview_label.setTextFormat(Qt.TextFormat.RichText)
         self.overview_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.overview_label.setOpenExternalLinks(False)
@@ -188,7 +186,7 @@ class MediaDetailPage(AsyncGuardMixin, QWidget):
             status_label=self.status_label,
             title_label=self.title_label,
             meta_label=self.meta_label,
-            rating_label=self.rating_strip,
+            rating_strip=self.rating_strip,
             metadata_source_bar=self.metadata_source_bar,
             playback_platform_section=self.playback_platform_section,
             overview_label=self.overview_label,
@@ -234,7 +232,9 @@ class MediaDetailPage(AsyncGuardMixin, QWidget):
     def _render_metadata_bundle(self, view: MediaDetailView) -> None:
         bundle = view.metadata_bundle
         if bundle is None:
-            self.rating_strip.setText(f"TMDB {view.rating}" if view.rating else "")
+            self.rating_strip.set_ratings(
+                [FollowingRatingEntry(provider="tmdb", label="TMDB", value=view.rating)] if view.rating else []
+            )
             self._render_source_buttons(["merged"], source_snapshots={})
             self._render_playback_platforms([])
             self.overview_label.setText(view.overview or "暂无简介")
@@ -247,7 +247,7 @@ class MediaDetailPage(AsyncGuardMixin, QWidget):
         )
         self._selected_metadata_source_key = current_key
         current = bundle.merged_snapshot if current_key == "merged" else source_snapshots[current_key]
-        self.rating_strip.setText(_rating_strip_text(bundle.merged_snapshot.ratings))
+        self.rating_strip.set_ratings(bundle.merged_snapshot.ratings)
         self._render_source_buttons(bundle.available_source_keys, source_snapshots=source_snapshots)
         platforms = bundle.merged_snapshot.playback_platforms if current_key == "merged" else current.playback_platforms
         self._render_playback_platforms(platforms)
@@ -472,6 +472,7 @@ class MediaDetailPage(AsyncGuardMixin, QWidget):
 
     def _apply_style(self) -> None:
         self.setStyleSheet(detail_scaffold_qss())
+        self.rating_strip.retheme()
 
     def _start_image_load(self, label: QLabel, source: str) -> None:
         image_url = normalize_poster_url(source)

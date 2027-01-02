@@ -19,6 +19,7 @@ from atv_player.ui.following_detail_page import FollowingRelatedRecommendationCa
 from atv_player.ui.following_episode_browser import FollowingEpisodeBrowser
 from atv_player.ui.following_episode_browser import EPISODE_ROLE
 from atv_player.ui.media_detail_page import MediaDetailPage
+from atv_player.ui.rating_badges import RatingBadgeStrip
 
 
 def _sample_view() -> MediaDetailView:
@@ -117,9 +118,11 @@ def test_media_detail_page_renders_sections_and_actions(qtbot) -> None:
     assert not hasattr(page, "unfollow_button")
 
 
-def test_media_detail_page_shows_mdblist_multi_platform_ratings_in_strip(qtbot) -> None:
+def test_media_detail_page_shows_mdblist_multi_platform_ratings_as_badges(qtbot) -> None:
     page = MediaDetailPage()
     qtbot.addWidget(page)
+    assert page.rating_strip.isHidden()  # 还没加载,没有评分就不占地方
+
     view = _sample_view()
     assert view.metadata_bundle is not None
     view.metadata_bundle.merged_snapshot.ratings = [
@@ -131,9 +134,21 @@ def test_media_detail_page_shows_mdblist_multi_platform_ratings_in_strip(qtbot) 
 
     page.load_view(view)
 
+    assert isinstance(page.rating_strip, RatingBadgeStrip)
+    assert not page.rating_strip.isHidden()
+    assert [(badge.name_label.text(), badge.value_label.text()) for badge in page.rating_strip.badges] == [
+        ("TMDB", "8.4"),
+        ("IMDb", "9.3"),
+        ("烂番茄影评人", "89%"),
+        ("Letterboxd", "4.6/5"),
+    ]
     assert page.rating_strip.text() == "TMDB 8.4  ·  IMDb 9.3  ·  烂番茄影评人 89%  ·  Letterboxd 4.6/5"
-    page._handle_metadata_source_selected("tmdb")  # 切页签只换简介来源,评分栏始终是合并后的
-    assert "IMDb 9.3" in page.rating_strip.text()
+    first = list(page.rating_strip.badges)
+    page._handle_metadata_source_selected("tmdb")  # 切页签只换简介来源,评分徽章不重建
+    assert page.rating_strip.badges == first
+
+    page.load_view(MediaDetailView(identity=MediaDetailIdentity(media_type="tv", tmdb_id="1", title="占位"), title="占位"))  # 没有评分的页面
+    assert page.rating_strip.isHidden()
 
 
 def test_media_detail_page_uses_configured_initial_grid_columns(qtbot) -> None:

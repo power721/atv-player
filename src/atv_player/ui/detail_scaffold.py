@@ -22,7 +22,7 @@ class MediaDetailScaffold:
         status_label: QLabel,
         title_label: QLabel,
         meta_label: QLabel,
-        rating_label: QLabel,
+        rating_strip: QWidget,
         metadata_source_bar: QWidget | None,
         playback_platform_section: QWidget | None,
         overview_label: QLabel,
@@ -38,7 +38,7 @@ class MediaDetailScaffold:
         self.status_label = status_label
         self.title_label = title_label
         self.meta_label = meta_label
-        self.rating_label = rating_label
+        self.rating_strip = rating_strip
         self.metadata_source_bar = metadata_source_bar
         self.playback_platform_section = playback_platform_section
         self.overview_label = overview_label
@@ -74,7 +74,7 @@ class MediaDetailScaffold:
         metadata_layout.addWidget(self.status_label)
         metadata_layout.addWidget(self.title_label)
         metadata_layout.addWidget(self.meta_label)
-        metadata_layout.addWidget(self.rating_label)
+        metadata_layout.addWidget(self.rating_strip)
         if self.metadata_source_bar is not None:
             metadata_layout.addWidget(self.metadata_source_bar)
         if self.playback_platform_section is not None:

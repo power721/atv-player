@@ -306,6 +306,11 @@ def test_following_detail_page_shows_rating_strip_source_switcher_and_playback_p
     page.load_record(1)
 
     assert page.rating_strip.text() == "TMDB 8.1  ·  豆瓣 7.9  ·  Bangumi 8.4"
+    assert [(badge.name_label.text(), badge.value_label.text()) for badge in page.rating_strip.badges] == [
+        ("TMDB", "8.1"),
+        ("豆瓣", "7.9"),
+        ("Bangumi", "8.4"),
+    ]  # 与媒体详情页同一套评分徽章
     assert "评分" not in page.meta_label.text()
     assert "bangumi" not in page.meta_label.text()
     assert [button.text() for button in page.metadata_source_buttons] == ["媒体信息", "TMDB", "豆瓣", "Bangumi", "爱奇艺"]

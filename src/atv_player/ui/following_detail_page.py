@@ -29,7 +29,6 @@ from atv_player.following_models import (
     FollowingEpisodeState,
     FollowingMetadataSourceSnapshot,
     FollowingPlaybackPlatformEntry,
-    FollowingRatingEntry,
     FollowingRecord,
     FollowingSeason,
     format_progress_episode,
@@ -55,6 +54,7 @@ from atv_player.ui.poster_loader import (
     normalize_poster_url,
     poster_load_slot,
 )
+from atv_player.ui.rating_badges import RatingBadgeStrip
 from atv_player.ui.theme import current_tokens
 from atv_player.ui.window_chrome import ThemedDialogBase
 
@@ -581,7 +581,7 @@ class FollowingDetailPage(QWidget, AsyncGuardMixin):
         self.poster_label = QLabel("封面")
         self.title_label = QLabel()
         self.meta_label = QLabel()
-        self.rating_strip = QLabel()
+        self.rating_strip = RatingBadgeStrip()
         self.overview_label = QLabel()
         self.overview_label.setTextFormat(Qt.TextFormat.RichText)
         self.overview_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -670,7 +670,6 @@ class FollowingDetailPage(QWidget, AsyncGuardMixin):
         self.title_label.setWordWrap(True)
         self.title_label.setObjectName("followingDetailTitle")
         self.meta_label.setWordWrap(True)
-        self.rating_strip.setWordWrap(True)
         self.overview_label.setWordWrap(True)
         self.overview_label.setMinimumHeight(64)
         selectable_flags = (
@@ -679,7 +678,6 @@ class FollowingDetailPage(QWidget, AsyncGuardMixin):
         )
         self.title_label.setTextInteractionFlags(selectable_flags)
         self.meta_label.setTextInteractionFlags(selectable_flags)
-        self.rating_strip.setTextInteractionFlags(selectable_flags)
         self.overview_label.setTextInteractionFlags(selectable_flags)
         self.ai_summary_label.setTextInteractionFlags(selectable_flags)
         self.metadata_source_layout.setContentsMargins(0, 0, 0, 0)
@@ -710,7 +708,7 @@ class FollowingDetailPage(QWidget, AsyncGuardMixin):
             status_label=self.status_label,
             title_label=self.title_label,
             meta_label=self.meta_label,
-            rating_label=self.rating_strip,
+            rating_strip=self.rating_strip,
             metadata_source_bar=self.metadata_source_bar,
             playback_platform_section=self.playback_platform_section,
             overview_label=self.overview_label,
@@ -803,7 +801,7 @@ class FollowingDetailPage(QWidget, AsyncGuardMixin):
     def _render_metadata_bundle(self, snapshot: FollowingDetailSnapshot) -> None:
         bundle = snapshot.metadata_bundle
         if bundle is None:
-            self.rating_strip.setText("")
+            self.rating_strip.set_ratings([])
             self._render_source_buttons(["merged"], source_snapshots={})
             self._render_playback_platforms([])
             record = self.current_view.record if self.current_view is not None else None
@@ -816,7 +814,7 @@ class FollowingDetailPage(QWidget, AsyncGuardMixin):
             else bundle.default_source_key
         )
         current = bundle.merged_snapshot if current_key == "merged" else source_snapshots[current_key]
-        self.rating_strip.setText(_rating_strip_text(bundle.merged_snapshot.ratings))
+        self.rating_strip.set_ratings(bundle.merged_snapshot.ratings)
         self._render_source_buttons(bundle.available_source_keys, source_snapshots=source_snapshots)
         platforms = bundle.merged_snapshot.playback_platforms if current_key == "merged" else current.playback_platforms
         self._render_playback_platforms(platforms)
@@ -1329,6 +1327,7 @@ class FollowingDetailPage(QWidget, AsyncGuardMixin):
 
     def _apply_style(self) -> None:
         self.setStyleSheet(detail_scaffold_qss())
+        self.rating_strip.retheme()
 
 def _clear_layout(layout: QHBoxLayout) -> None:
     while layout.count():
@@ -1757,9 +1756,6 @@ def _detail_update_text(
     )
     return f"有 {count} 集更新" if count > 0 else "有更新"
 
-
-def _rating_strip_text(ratings: list[FollowingRatingEntry]) -> str:
-    return "  ·  ".join(f"{item.label} {item.value}" for item in ratings if item.value)
 
 
 def _format_source_snapshot_text(snapshot: FollowingMetadataSourceSnapshot, *, record: FollowingRecord | None = None) -> str:
