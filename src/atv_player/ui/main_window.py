@@ -2035,7 +2035,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         self.heat_recommendations_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._configure_header_icon_button(self.home_button, "首页")
         self.home_button.setIconSize(QSize(22, 22))
-        self._configure_header_icon_button(self.browse_button, "文件浏览")
+        self._configure_header_icon_button(self.browse_button, "网盘文件")
         self._configure_header_icon_button(self.favorites_button, "我的收藏")
         self._configure_header_icon_button(self.following_button, "我的追更")
         self._configure_header_icon_button(self.history_button, "播放记录")
@@ -2117,7 +2117,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 )
             )
         self._trailing_tab_definitions = [
-            _TabDefinition("browse", "文件浏览", self.browse_page),
+            _TabDefinition("browse", "网盘文件", self.browse_page),
             _TabDefinition("favorites", "我的收藏", self.favorites_page, self._favorites_controller),
             _TabDefinition("following", "我的追更", self.following_page, self._following_controller),
             _TabDefinition("history", "播放记录", self.history_page),
@@ -3416,7 +3416,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             definitions.append(_BuiltinTabDefinition("feiniu", "飞牛影视", self.feiniu_page, self.feiniu_controller))
         definitions.extend(
             [
-                _BuiltinTabDefinition("browse", "文件浏览", self.browse_page, trailing=True),
+                _BuiltinTabDefinition("browse", "网盘文件", self.browse_page, trailing=True),
                 _BuiltinTabDefinition("favorites", "我的收藏", self.favorites_page, self._favorites_controller, trailing=True),
                 _BuiltinTabDefinition("following", "我的追更", self.following_page, self._following_controller, trailing=True),
                 _BuiltinTabDefinition("history", "播放记录", self.history_page, trailing=True),
@@ -6411,7 +6411,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             if title:
                 return title
         return {
-            "browse": "文件浏览",
+            "browse": "网盘文件",
             "plugin": "插件",
             "spider_plugin": "插件",
             "msub": "追剧",
@@ -6437,7 +6437,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 source_name = record.source_name or record.source_plugin_name or source_name
             return "plugin", source_key, source_name
         if record.source_kind == "remote":
-            return "browse", "", "文件浏览"
+            return "browse", "", "网盘文件"
         source_key = record.source_key or ""
         return record.source_kind or "browse", source_key, self._favorite_source_name(record.source_kind or "browse", source_key)
 
@@ -6501,7 +6501,7 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             {
                 "source_kind": "browse",
                 "source_key": "",
-                "source_name": "文件浏览",
+                "source_name": "网盘文件",
                 "vod_id": item.vod_id,
                 "vod_name_snapshot": item.vod_name,
                 "latest_vod_name": item.vod_name,

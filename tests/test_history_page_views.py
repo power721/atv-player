@@ -345,7 +345,8 @@ def test_history_page_record_model_mirrors_rendered_records(qtbot) -> None:
     assert third.data(_META_PRIMARY_ROLE) == "第18集 · 18/40 页"
     assert third.data(_PROGRESS_ROLE) == pytest.approx(17 / 40)
     assert third.data(_TIME_ROLE) == ""
-    assert third.data(_CARD_META_ROLE) == "AList"
+    # 来源列统一显示内置源名,不看记录里存的 AList
+    assert third.data(_CARD_META_ROLE) == "网盘文件"
 
     # 没有时长就没有进度条; 集数为 -1 不显示集数
     fourth = page.record_model.index(3, 0)

@@ -35,6 +35,14 @@ class FavoritesRepository:
                 )
                 """
             )
+            # 内置源「文件浏览」已改名「网盘文件」:把旧收藏存的来源名带过来,用户自己改过的名字不动
+            conn.execute(
+                """
+                UPDATE favorites
+                SET source_name = '网盘文件'
+                WHERE source_kind = 'browse' AND source_name = '文件浏览'
+                """
+            )
 
     def save_favorite(self, payload: dict[str, object]) -> None:
         with self._connect() as conn:

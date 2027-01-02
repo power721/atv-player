@@ -692,7 +692,7 @@ class HistoryPage(QWidget, AsyncGuardMixin):
             ("全部来源", ""),
             ("追剧", "msub"),
             ("远程", "remote"),
-            ("AList", "browse"),
+            ("网盘文件", "browse"),
             ("电报影视", "telegram"),
             ("电报频道", "telegram_channel"),
             ("插件", "spider_plugin"),
@@ -1214,7 +1214,8 @@ class HistoryPage(QWidget, AsyncGuardMixin):
         if record.source_kind == "telegram":
             return record.source_name or "电报影视"
         if record.source_kind == "browse":
-            return record.source_name or "AList"
+            # 网盘文件是单一内置来源:存量记录存的来源名是 AList,其他客户端同步来的也不固定,显示不看存的值
+            return "网盘文件"
         if record.source_kind == "telegram_channel":
             return record.source_name or "电报频道"
         if record.source_kind == "spider_plugin":

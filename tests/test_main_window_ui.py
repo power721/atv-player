@@ -1450,7 +1450,7 @@ def test_main_window_opens_browse_favorite_record(qtbot, monkeypatch) -> None:
     record = FavoriteRecord(
         source_kind="browse",
         source_key="csp_TgWeb",
-        source_name="文件浏览",
+        source_name="网盘文件",
         vod_id="detail-1",
         vod_name_snapshot="庆余年",
         latest_vod_name="庆余年",
@@ -2020,7 +2020,7 @@ def test_main_window_keeps_personal_tabs_before_dynamic_spider_tabs(qtbot) -> No
         "Emby",
         "Jellyfin",
         "飞牛影视",
-        "文件浏览",
+        "网盘文件",
         "我的收藏",
         "我的追更",
         "播放记录",
@@ -2065,7 +2065,7 @@ def test_main_window_home_category_filter_filters_plugin_tabs(qtbot) -> None:
     assert "影视一号" in texts
     assert "玩偶聚合" in texts
     assert "短剧一号" not in texts
-    assert "豆瓣电影" in texts and "文件浏览" in texts
+    assert "豆瓣电影" in texts and "网盘文件" in texts
 
     # 首页展示:插件 tab 悬停显示归属分类
     film_tab_index = texts.index("影视一号")
@@ -2786,7 +2786,7 @@ def test_main_window_applies_builtin_tab_overrides_but_keeps_header_shortcuts(qt
         "电报影视",
         "电影",
         "网络直播",
-        "文件浏览",
+        "网盘文件",
         "我的收藏",
         "我的追更",
         "全球片单",
@@ -2988,7 +2988,7 @@ def test_main_window_header_management_actions_use_icon_buttons_with_tooltips(qt
 
     assert [button.text() for button in buttons] == ["", "", "", "", "", "", "", ""]
     assert [button.toolTip() for button in buttons] == [
-        "文件浏览",
+        "网盘文件",
         "我的收藏",
         "我的追更",
         "播放记录",
@@ -3058,7 +3058,7 @@ def test_main_window_hides_pansou_tab_until_global_search_has_results(qtbot) -> 
         "Emby",
         "Jellyfin",
         "飞牛影视",
-        "文件浏览",
+        "网盘文件",
         "我的收藏",
         "我的追更",
         "播放记录",
@@ -3245,7 +3245,7 @@ def test_main_window_replaces_loading_placeholder_with_loaded_plugin_tabs(qtbot)
             "Emby",
             "Jellyfin",
             "飞牛影视",
-            "文件浏览",
+            "网盘文件",
             "我的收藏",
             "我的追更",
             "播放记录",
@@ -3305,7 +3305,7 @@ def test_main_window_shows_incrementally_loaded_plugin_tabs_before_startup_load_
             "Emby",
             "Jellyfin",
             "飞牛影视",
-            "文件浏览",
+            "网盘文件",
             "我的收藏",
             "我的追更",
             "播放记录",
@@ -3326,7 +3326,7 @@ def test_main_window_shows_incrementally_loaded_plugin_tabs_before_startup_load_
             "Emby",
             "Jellyfin",
             "飞牛影视",
-            "文件浏览",
+            "网盘文件",
             "我的收藏",
             "我的追更",
             "播放记录",
@@ -3956,7 +3956,7 @@ def test_main_window_hides_overflow_plugin_tabs_behind_more_button(qtbot, monkey
         "Emby",
         "Jellyfin",
         "飞牛影视",
-        "文件浏览",
+        "网盘文件",
         "我的收藏",
         "我的追更",
         "播放记录",
@@ -4007,7 +4007,7 @@ def test_main_window_keeps_personal_tabs_before_plugins_with_more_button(qtbot, 
     ]
     personal_indices = [
         tab_titles.index(title)
-        for title in ["文件浏览", "我的收藏", "我的追更", "播放记录"]
+        for title in ["网盘文件", "我的收藏", "我的追更", "播放记录"]
     ]
     visible_plugin_indices = [
         index
@@ -8107,7 +8107,7 @@ def test_main_window_opening_pansou_result_restores_browse_tab_and_path(qtbot, m
 
     qtbot.waitUntil(lambda: shown_paths == ["/Movies/Resolved"])
     assert pansou.resolve_calls == ["pan-1"]
-    assert "文件浏览" in [window.nav_tabs.tabText(i) for i in range(window.nav_tabs.count())]
+    assert "网盘文件" in [window.nav_tabs.tabText(i) for i in range(window.nav_tabs.count())]
 
 
 def test_main_window_ignores_stale_global_search_results(qtbot) -> None:

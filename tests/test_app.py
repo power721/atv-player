@@ -701,7 +701,7 @@ def test_main_window_starts_on_douban_tab(qtbot) -> None:
         "Emby",
         "Jellyfin",
         "飞牛影视",
-        "文件浏览",
+        "网盘文件",
         "我的收藏",
         "我的追更",
         "播放记录",
@@ -1438,7 +1438,7 @@ def test_main_window_hides_emby_jellyfin_and_feiniu_tabs_when_disabled(qtbot) ->
     assert window.nav_tabs.tabText(1) == "全球片单"
     assert window.nav_tabs.tabText(2) == "电报影视"
     assert window.nav_tabs.tabText(3) == "网络直播"
-    assert window.nav_tabs.tabText(4) == "文件浏览"
+    assert window.nav_tabs.tabText(4) == "网盘文件"
     assert window.nav_tabs.tabText(5) == "我的收藏"
     assert window.nav_tabs.tabText(6) == "我的追更"
     assert window.nav_tabs.tabText(7) == "播放记录"
@@ -6922,7 +6922,7 @@ def test_app_coordinator_show_main_wires_following_controller(monkeypatch) -> No
 
 
 def test_app_danmaku_controller_factory_supports_browse_and_msub_sources(monkeypatch) -> None:
-    # 文件浏览（browse）此前不在弹幕控制器工厂的白名单里：会话没有弹幕控制器，
+    # 网盘文件（browse）此前不在弹幕控制器工厂的白名单里：会话没有弹幕控制器，
     # 对话框集数无人计算、搜索无法执行。browse 与 telegram 等一样按标题+集数搜索，
     # 应当获得 GenericDanmakuController；服务端追剧同样依赖标题+集数搜索。
     class FakeRepo(_FakeRepoBase):

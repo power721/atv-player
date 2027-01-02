@@ -82,3 +82,32 @@ def test_favorites_repository_deletes_selected_and_filtered_rows(tmp_path: Path)
 
     assert cleared == []
     assert cleared_total == 0
+
+
+def test_favorites_repository_renames_legacy_browse_source_name(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.db"
+    repo = FavoritesRepository(db_path)
+    for source_name, vod_id in (("文件浏览", "legacy-1"), ("我的网盘", "custom-1")):
+        repo.save_favorite(
+            {
+                "source_kind": "browse",
+                "source_key": "",
+                "source_name": source_name,
+                "vod_id": vod_id,
+                "vod_name_snapshot": "庆余年",
+                "latest_vod_name": "庆余年",
+                "vod_pic": "",
+                "vod_remarks": "",
+                "title_changed": False,
+                "created_at": 100,
+                "updated_at": 100,
+            }
+        )
+
+    reopened = FavoritesRepository(db_path)
+    records, _ = reopened.load_page(page=1, size=20, keyword="")
+
+    assert {record.vod_id: record.source_name for record in records} == {
+        "legacy-1": "网盘文件",
+        "custom-1": "我的网盘",
+    }
