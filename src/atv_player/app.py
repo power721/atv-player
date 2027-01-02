@@ -52,6 +52,7 @@ from atv_player.controllers.bilibili_controller import BilibiliController
 from atv_player.controllers.emby_controller import EmbyController
 from atv_player.controllers.feiniu_controller import FeiniuController
 from atv_player.controllers.local_media_controller import LocalMediaController
+from atv_player.local_work_metadata import LocalWorkMetadata
 from atv_player.controllers.jellyfin_controller import JellyfinController
 from atv_player.controllers.live_controller import LiveController
 from atv_player.controllers.history_controller import HistoryController
@@ -2629,6 +2630,18 @@ class AppCoordinator(QObject):
                 vod_id,
                 payload,
                 source_name="本地媒体",
+            ),
+            work_metadata=LocalWorkMetadata(
+                cache=MetadataCache(app_cache_dir() / "metadata"),
+                # 与播放会话同一套 providers/缓存/绑定:播放窗口里手动纠正过的刮削,
+                # 海报墙下次刷新直接吃上。元数据增强总开关关闭时海报墙不起网。
+                providers_factory=lambda: self._build_metadata_providers(
+                    api_client=self._api_client,
+                    config=self.repo.load_config(),
+                    source_kind="local",
+                ),
+                binding_repository=self._metadata_binding_repository,
+                enabled_loader=lambda: bool(self.repo.load_config().metadata_enhancement_enabled),
             ),
         )
         pansou_controller = PansouController(browse_controller) if bool(capabilities.get("pansou")) else None

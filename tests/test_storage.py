@@ -213,17 +213,22 @@ def test_settings_repository_round_trips_tv_mode_last_channel(tmp_path: Path) ->
 def test_settings_repository_round_trips_local_library(tmp_path: Path) -> None:
     repo = SettingsRepository(tmp_path / "app.db")
     config = repo.load_config()
-    assert (config.local_library_enabled, config.local_library_roots) == (False, [])
+    assert (config.local_library_enabled, config.local_library_roots, config.local_library_view) == (False, [], "poster")
 
     config.local_library_enabled = True
     config.local_library_roots = ["/media/movies", "/media/series", "/media/movies", "  "]
+    config.local_library_view = "browse"
 
     repo.save_config(config)
     loaded = repo.load_config()
 
-    # 去空白、去重、保序
+    # 去空白、去重、保序;非法视图值回落海报墙
     assert loaded.local_library_enabled is True
     assert loaded.local_library_roots == ["/media/movies", "/media/series"]
+    assert loaded.local_library_view == "browse"
+    loaded.local_library_view = "nonsense"
+    repo.save_config(loaded)
+    assert repo.load_config().local_library_view == "poster"
 
 
 def test_settings_repository_migrates_missing_tv_mode_last_channel_columns(tmp_path: Path) -> None:

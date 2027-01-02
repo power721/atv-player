@@ -13263,6 +13263,9 @@ class RecordingLocalMediaController:
             source_vod_id=str(path),
         )
 
+    def work_detail_identity(self, item):
+        return None
+
     def build_request_from_paths(self, paths):
         self.open_calls.append(("build_request_from_paths", list(paths)))
         return OpenPlayerRequest(
@@ -13445,3 +13448,65 @@ def test_main_window_local_session_not_pushed_to_backend_history(qtbot) -> None:
     )
     definition = next(d for d in window._builtin_tab_definitions if d.key == "local")
     assert definition.search_controller is window._local_media_controller
+
+
+def test_main_window_poster_wall_work_card_opens_directory_session(qtbot, monkeypatch) -> None:
+    # 海报墙的目录作品卡(vod_tag=work):直接按目录会话播放,不下钻看文件
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    opened: list[OpenPlayerRequest] = []
+    monkeypatch.setattr(
+        window, "_start_open_request",
+        lambda builder, subject=None: opened.append(builder()) or 1,
+    )
+
+    window._handle_local_item_open_requested(
+        VodItem(vod_id="/media/show", vod_name="Show", vod_tag="work")
+    )
+
+    assert controller.open_calls == [("build_request_from_path", "/media/show")]
+    assert opened[0].source_kind == "local"
+
+
+def test_main_window_local_detail_menu_action_only_with_tmdb_identity(qtbot, monkeypatch) -> None:
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    monkeypatch.setattr(
+        controller, "work_detail_identity",
+        lambda item: ("tv", "1396") if getattr(item, "vod_tag", "") == "work" else None,
+    )
+    detail_requests: list = []
+    monkeypatch.setattr(
+        window, "open_media_detail_from_identity",
+        lambda identity: detail_requests.append(identity),
+    )
+
+    work = VodItem(vod_id="/media/show", vod_name="Show", vod_tag="work")
+    plain = VodItem(vod_id="/media/e01.mkv", vod_name="e01.mkv", vod_tag="file")
+    assert "detail" in window._video_item_context_menu_actions(window.local_library_page, work)
+    assert "detail" not in window._video_item_context_menu_actions(window.local_library_page, plain)
+    assert "detail" not in window._video_item_context_menu_actions(window.douban_page, work)
+
+    window._handle_local_work_detail_requested(work)
+    assert len(detail_requests) == 1
+    assert (detail_requests[0].media_type, detail_requests[0].tmdb_id) == ("tv", "1396")
+
+
+def test_main_window_browse_view_folder_still_drills_down(qtbot, monkeypatch) -> None:
+    # 目录浏览视图的文件夹卡(vod_tag=folder)走下钻,不受作品路由影响
+    controller = RecordingLocalMediaController()
+    window = _make_window_with_local_library(qtbot, local_media_controller=controller)
+    loaded: list[tuple] = []
+    monkeypatch.setattr(
+        window, "_start_media_load",
+        lambda page, loader, empty_message="", push_breadcrumb=None, folder_id="", folder_page_loader=None: (
+            loaded.append((page, loader(), push_breadcrumb))
+        ),
+    )
+
+    window._handle_local_item_open_requested(
+        VodItem(vod_id="/media/show", vod_name="show", vod_tag="folder")
+    )
+
+    assert controller.open_calls == []  # 不是播放请求
+    assert loaded and loaded[0][0] is window.local_library_page

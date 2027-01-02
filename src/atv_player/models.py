@@ -175,9 +175,11 @@ class AppConfig:
     tv_mode_last_channel_name: str = ""
     # 播放记录页的视图: table=表格, list=信息流列表, card=海报网格卡片(默认)
     history_view_mode: str = "card"
-    # 本地媒体库:开启后内置源多出「本地媒体」tab(目录浏览);roots 是媒体目录列表
+    # 本地媒体库:开启后内置源多出「本地媒体」tab(目录浏览);roots 是媒体目录列表。
+    # 页面视图: poster=海报墙(一层目录/文件识别为作品,刮削元数据), browse=目录浏览
     local_library_enabled: bool = False
     local_library_roots: list[str] = field(default_factory=list)
+    local_library_view: str = "poster"
 
 
 @dataclass(slots=True, frozen=True)
@@ -592,6 +594,10 @@ class VodItem:
     # B站互动视频(同 PlayItem 同名字段):详情侧的来源,建播放列表时据此标记本视频条目。
     interactive_video_url: str = ""
     interactive_node_count: int = 0
+    # 本地媒体库作品的查询锚:从原始目录/文件名解析出的片名与年份(空=非本地作品)。
+    # 刮削会改写 vod_name/vod_year,而元数据缓存按原始名存,所以身份要钉在这两个字段上。
+    local_query_title: str = ""
+    local_query_year: str = ""
 
 
 @dataclass(slots=True)

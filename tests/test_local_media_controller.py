@@ -8,8 +8,9 @@ from atv_player.controllers.local_media_controller import LocalMediaController
 
 
 class _FakeConfig:
-    def __init__(self, roots: list[str]) -> None:
+    def __init__(self, roots: list[str], view: str = "browse") -> None:
         self.local_library_roots = roots
+        self.local_library_view = view
 
 
 def _write(path: Path, content: str = "x") -> Path:
@@ -18,9 +19,10 @@ def _write(path: Path, content: str = "x") -> Path:
     return path
 
 
-def _controller(tmp_path: Path, roots: list[Path] | None = None) -> LocalMediaController:
+def _controller(tmp_path: Path, roots: list[Path] | None = None, view: str = "browse") -> LocalMediaController:
+    """默认按目录浏览视图构造(一期的目录/文件条目形态)。"""
     return LocalMediaController(config_loader=lambda: _FakeConfig(
-        [str(root) for root in (roots if roots is not None else [tmp_path])]
+        [str(root) for root in (roots if roots is not None else [tmp_path])], view
     ))
 
 
@@ -210,3 +212,146 @@ def test_search_items_scoped_to_category_directory(tmp_path: Path) -> None:
     controller = _controller(root)
     items, _page_count = controller.search_items("alpha", 1, category_id=str(root / "alpha"))
     assert [item.vod_name for item in items] == ["Alpha.mkv"]
+
+
+# ── 海报墙(作品识别 + 缓存优先元数据) ────────────────────────────────────
+
+
+class _RecordingWorkMetadata:
+    """元数据入口替身:记录调用,enrich 只给有"缓存"的作品填海报。"""
+
+    def __init__(self, cached: dict[str, str] | None = None) -> None:
+        self.cached = cached or {}
+        self.enriched: list[str] = []
+        self.hydrated: list[str] = []
+        self.detail_calls: list[str] = []
+
+    def enrich_cached(self, item):
+        self.enriched.append(item.vod_id)
+        poster = self.cached.get(item.vod_id)
+        if poster:
+            item.vod_pic = poster
+            item.vod_name = f"《{item.vod_name}》"
+
+    def detail_identity(self, item):
+        self.detail_calls.append(item.vod_id)
+        if item.vod_id in self.cached:
+            return ("tv", "12345")
+        return None
+
+    def hydrate(self, item):
+        self.hydrated.append(item.vod_id)
+        return item
+
+
+def _poster_controller(tmp_path: Path, work_metadata=None) -> LocalMediaController:
+    return LocalMediaController(
+        config_loader=lambda: _FakeConfig([str(tmp_path)], "poster"),
+        work_metadata=work_metadata,
+    )
+
+
+def test_poster_wall_treats_directories_with_media_as_works(tmp_path: Path) -> None:
+    _write(tmp_path / "Show.S01" / "Show.S01E01.mkv")
+    _write(tmp_path / "Show.S01" / "Show.S01E02.mkv")
+    _write(tmp_path / "Movie.2019.1080p" / "Movie.2019.1080p.mkv")
+    _write(tmp_path / "Standalone.2020.mkv")
+    (tmp_path / "empty").mkdir()
+    (tmp_path / "shell" / "nested").mkdir(parents=True)  # 只有子目录的壳,不进海报墙
+
+    items, page_count = _poster_controller(tmp_path).load_items(str(tmp_path), 1)
+
+    # 目录名经 release_parser 解析:点分隔转空格,裸 "S01" 不是季标记(只有 SxxExx 才是)会留下
+    assert [item.vod_name for item in items] == ["Movie", "Show S01", "Standalone"]
+    assert [item.vod_tag for item in items] == ["work", "work", "file"]
+    assert [item.vod_year for item in items] == ["2019", "", "2020"]
+    # 多集目录标集数+电视剧;单文件目录是电影,不标"1 集"
+    assert items[1].vod_remarks == "2 集" and items[1].type_name == "电视剧"
+    assert items[0].vod_remarks == "" and items[0].type_name == ""
+    assert items[2].type_name == "电影"
+    assert page_count == 1
+
+
+def test_poster_wall_prefers_directory_poster_file(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "poster.jpg")
+    _write(tmp_path / "Show" / "e01.mkv")
+    items, _ = _poster_controller(tmp_path).load_items(str(tmp_path), 1)
+    assert items[0].vod_pic == str(tmp_path / "Show" / "poster.jpg")
+
+
+def test_poster_wall_enriches_from_cache_without_metadata_backend(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Show"): "http://img/poster.jpg"})
+    items, _ = _poster_controller(tmp_path, work_metadata=metadata).load_items(str(tmp_path), 1)
+    assert items[0].vod_pic == "http://img/poster.jpg"
+    assert items[0].vod_name == "《Show》"
+    assert metadata.enriched == [str(tmp_path / "Show")]
+
+
+def test_poster_wall_works_without_metadata_backend(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    items, _ = _poster_controller(tmp_path).load_items(str(tmp_path), 1)
+    assert items[0].vod_pic == ""
+    controller = _poster_controller(tmp_path)
+    assert controller.work_needs_scrape(items[0]) is False
+    assert controller.scrape_work(items[0]) is None
+    assert controller.work_detail_identity(items[0]) is None
+
+
+def test_poster_wall_scrape_queue_skips_cached_and_attempted(tmp_path: Path) -> None:
+    _write(tmp_path / "Scraped" / "e01.mkv")
+    _write(tmp_path / "Bare" / "e01.mkv")
+    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Scraped"): "http://img/s.jpg"})
+    controller = _poster_controller(tmp_path, work_metadata=metadata)
+    items, _ = controller.load_items(str(tmp_path), 1)
+    by_name = {item.vod_name.strip("《》"): item for item in items}
+
+    # 已有缓存(海报+详情身份)的不排;光着的才排
+    assert controller.work_needs_scrape(by_name["Scraped"]) is False
+    assert controller.work_needs_scrape(by_name["Bare"]) is True
+    # 已试过的直接不排(无论卡片状态),这条门要在最前面
+    by_name["Bare"].vod_pic = ""  # 保持光着,验证"已试过"门独立于卡片状态
+
+    # 刮一次(成功失败都)就不再排,防止看一页刮一页死循环
+    assert controller.scrape_work(by_name["Bare"]) is by_name["Bare"]
+    assert metadata.hydrated == [str(tmp_path / "Bare")]
+    assert controller.work_needs_scrape(by_name["Bare"]) is False
+    assert controller.scrape_work(by_name["Bare"]) is None  # 不重复刮
+
+    # 手动刷新清掉记忆,又能再试
+    controller.reset_scrape_memory()
+    assert controller.work_needs_scrape(by_name["Bare"]) is True
+
+
+def test_poster_wall_detail_identity_only_with_tmdb_record(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Show"): "http://img/s.jpg"})
+    controller = _poster_controller(tmp_path, work_metadata=metadata)
+    items, _ = controller.load_items(str(tmp_path), 1)
+    assert controller.work_detail_identity(items[0]) == ("tv", "12345")
+
+
+def test_poster_wall_search_matches_raw_and_scraped_titles(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    _write(tmp_path / "别的剧" / "e01.mkv")
+    metadata = _RecordingWorkMetadata(cached={str(tmp_path / "Show"): "http://img/s.jpg"})
+    controller = _poster_controller(tmp_path, work_metadata=metadata)
+    assert [i.vod_name for i in controller.search_items("show", 1)[0]] == ["《Show》"]  # 原始目录名
+    assert [i.vod_name for i in controller.search_items("《show》", 1)[0]] == ["《Show》"]  # 刮削后的标题
+    assert controller.search_items("别的", 1)[0][0].vod_tag == "work"
+
+
+def test_folder_drill_down_always_uses_directory_listing(tmp_path: Path) -> None:
+    # 海报墙下钻进作品目录后看的是文件列表,不再把里面的子目录当作品
+    _write(tmp_path / "Show" / "Season 1" / "e01.mkv")
+    controller = _poster_controller(tmp_path)
+    items, _ = controller.load_folder_items(str(tmp_path / "Show"), 1)
+    assert [item.vod_tag for item in items] == ["folder"]
+    assert items[0].vod_id == str(tmp_path / "Show" / "Season 1")
+
+
+def test_browse_view_still_lists_folders(tmp_path: Path) -> None:
+    _write(tmp_path / "Show" / "e01.mkv")
+    controller = LocalMediaController(config_loader=lambda: _FakeConfig([str(tmp_path)], "browse"))
+    items, _ = controller.load_items(str(tmp_path), 1)
+    assert [item.vod_tag for item in items] == ["folder"]

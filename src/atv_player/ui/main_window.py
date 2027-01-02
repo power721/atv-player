@@ -1858,7 +1858,11 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
                 filter_panel_state=self._filter_panel_state,
             )
         # 本地媒体页常驻创建,是否出现在 tab 栏由 local_library_enabled 决定(设置保存后重建)。
-        self.local_library_page = LocalLibraryPage(local_media_controller)
+        self.local_library_page = LocalLibraryPage(
+            local_media_controller,
+            config=config,
+            save_config=self._save_config,
+        )
         self._favorites_controller = favorites_controller or _EmptyFavoritesController()
         self._following_controller = following_controller or _EmptyFollowingController()
         self._history_controller = history_controller
@@ -4689,13 +4693,14 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
         if item is None:
             return
         self._dismiss_visible_global_search_popup()
-        action_ids = self._video_item_context_menu_actions(page)
+        action_ids = self._video_item_context_menu_actions(page, item)
         if not action_ids:
             return
         menu = QMenu(self)
         open_action = menu.addAction("打开播放") if "open" in action_ids else None
         search_action = menu.addAction("全局搜索") if "search" in action_ids else None
         favorite_action = menu.addAction("加入收藏") if "favorite" in action_ids else None
+        detail_action = menu.addAction("查看详情") if "detail" in action_ids else None
         chosen = menu.exec(global_pos)
         if chosen is open_action:
             self._handle_video_item_context_open(page, item)
@@ -4703,8 +4708,10 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             self._handle_video_item_context_global_search(item)
         elif chosen is favorite_action:
             self._handle_video_item_context_favorite(page, item)
+        elif chosen is detail_action:
+            self._handle_local_work_detail_requested(item)
 
-    def _video_item_context_menu_actions(self, page: PosterGridPage) -> list[str]:
+    def _video_item_context_menu_actions(self, page: PosterGridPage, item=None) -> list[str]:
         is_douban_page = page is self.douban_page
         is_live_page = page is self.live_page
         is_external_results = bool(getattr(page, "_external_results_active", False))
@@ -4715,7 +4722,27 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
             action_ids.append("search")
         if not is_douban_page:
             action_ids.append("favorite")
+        if page is self.local_library_page and self._local_work_detail_identity(item) is not None:
+            action_ids.append("detail")
         return action_ids
+
+    def _local_work_detail_identity(self, item) -> tuple[str, str] | None:
+        """本地作品卡的 TMDB 身份(已刮削出 TMDB 记录才有),供「查看详情」。"""
+        if self._local_media_controller is None:
+            return None
+        try:
+            return self._local_media_controller.work_detail_identity(item)
+        except Exception:
+            return None
+
+    def _handle_local_work_detail_requested(self, item) -> None:
+        identity = self._local_work_detail_identity(item)
+        if identity is None:
+            return
+        media_type, tmdb_id = identity
+        self.open_media_detail_from_identity(
+            MediaDetailIdentity(media_type=media_type, tmdb_id=str(tmdb_id), title=str(getattr(item, "vod_name", "") or ""))
+        )
 
     def _handle_video_item_context_open(self, page: PosterGridPage, item) -> None:
         page._handle_card_clicked(item)
@@ -5088,6 +5115,15 @@ class MainWindow(ThemedMainWindowBase, AsyncGuardMixin):
     def _handle_local_item_open_requested(self, item) -> None:
         if self._local_media_controller is None:
             self.show_error("本地媒体库不可用")
+            return
+        if getattr(item, "vod_tag", "") == "work":
+            # 海报墙的目录作品:直接按目录会话播放(同目录自然顺序连播),想看文件去目录浏览视图。
+            path = str(getattr(item, "vod_id", "") or "").strip()
+            subject = (path, str(getattr(item, "vod_name", "") or ""))
+            self._start_open_request(
+                lambda: self._local_media_controller.build_request_from_path(path),
+                subject=subject,
+            )
             return
         if getattr(item, "vod_tag", "") == "folder":
             self._open_media_folder(self.local_library_page, self._local_media_controller, item)

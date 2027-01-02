@@ -13,7 +13,10 @@ from pathlib import Path
 
 from atv_player import local_media
 from atv_player.local_media import (
+    LOCAL_LIBRARY_VIEW_BROWSE,
+    LOCAL_LIBRARY_VIEW_POSTER,
     collect_media_files,
+    count_media_files,
     expand_dropped_paths,
     find_sidecar_subtitles,
     folder_poster_path,
@@ -44,6 +47,10 @@ def _subtitle_format_hint(path: Path) -> str:
     return _SUBTITLE_FORMAT_HINTS.get(path.suffix.lower(), "")
 
 
+#: 海报墙里"一部作品"条目的标记:目录作品点击下钻看文件,文件作品直接播。
+WORK_VOD_TAG = "work"
+
+
 class LocalMediaController:
     _PAGE_SIZE = 30
     # load_items/load_folder_items/search_items 的第二个返回值是页数(Emby 同款口径)。
@@ -54,10 +61,15 @@ class LocalMediaController:
         config_loader: Callable[[], object] | None = None,
         playback_history_loader: Callable[[str], HistoryRecord | None] | None = None,
         playback_history_saver: Callable[[str, dict[str, object]], None] | None = None,
+        work_metadata: object | None = None,
     ) -> None:
         self._config_loader = config_loader
         self._playback_history_loader = playback_history_loader
         self._playback_history_saver = playback_history_saver
+        # 海报墙的元数据入口(缓存优先填充 + 后台刮削);None=海报墙只出目录级兜底。
+        self._work_metadata = work_metadata
+        # 本会话里后台刮削已试过的作品(成功或失败都算),防止看一页刮一页死循环。
+        self._scrape_attempted: set[str] = set()
 
     # ── 媒体库配置 ────────────────────────────────────────────────────────
 
@@ -81,6 +93,13 @@ class LocalMediaController:
                 roots.append(path)
         return roots
 
+    def library_view(self) -> str:
+        """海报墙 / 目录浏览的当前偏好;没有配置读取器时按海报墙。"""
+        if self._config_loader is None:
+            return LOCAL_LIBRARY_VIEW_POSTER
+        view = str(getattr(self._config_loader(), "local_library_view", "") or "")
+        return view if view in {LOCAL_LIBRARY_VIEW_POSTER, LOCAL_LIBRARY_VIEW_BROWSE} else LOCAL_LIBRARY_VIEW_POSTER
+
     # ── 库页面控制器协议(load_categories/load_items/search_items/load_folder_items) ──
 
     def load_categories(self) -> list[DoubanCategory]:
@@ -93,9 +112,13 @@ class LocalMediaController:
         self, category_id: str, page: int, filters: dict[str, str] | None = None
     ) -> tuple[list[VodItem], int]:
         del filters
-        return self._list_directory_page(Path(str(category_id or "").strip()), page)
+        directory = Path(str(category_id or "").strip())
+        if self.library_view() == LOCAL_LIBRARY_VIEW_POSTER:
+            return self._list_works_page(directory, page)
+        return self._list_directory_page(directory, page)
 
     def load_folder_items(self, folder_id: str, page: int = 1) -> tuple[list[VodItem], int]:
+        # 下钻后一律目录浏览:作品内部的子目录/文件原样列出,嵌套目录不再当作品。
         return self._list_directory_page(Path(str(folder_id or "").strip()), page)
 
     def search_items(self, keyword: str, page: int, category_id: str = "") -> tuple[list[VodItem], int]:
@@ -106,8 +129,154 @@ class LocalMediaController:
         roots = [scope] if scope is not None and scope.is_dir() else self.library_roots()
         if not roots:
             return [], 0
-        matches = self._search_roots(roots, keyword)
+        if self.library_view() == LOCAL_LIBRARY_VIEW_POSTER:
+            matches = self._search_works(roots, keyword)
+        else:
+            matches = self._search_roots(roots, keyword)
         return self._page_slice(matches, page)
+
+    # ── 海报墙:作品识别 ──────────────────────────────────────────────────
+
+    def _list_works_page(self, directory: Path, page: int) -> tuple[list[VodItem], int]:
+        """媒体目录的一层条目=作品:有直属媒体文件的目录是剧集,单个媒体文件是电影。
+        既没媒体也没子目录的空目录不进海报墙;只有子目录的"分类目录"也不进
+        (它们只是组织用的壳,交给目录浏览视图去看)。"""
+        try:
+            folders, files = list_directory_entries(directory)
+        except OSError as exc:
+            raise ValueError(f"目录不可读: {directory}") from exc
+        works: list[VodItem] = []
+        for folder in folders:
+            episode_count = count_media_files(folder)
+            if episode_count == 0:
+                continue
+            works.append(self._directory_work_item(folder, episode_count))
+        for file in files:
+            works.append(self._file_work_item(file))
+        return self._page_slice(works, page)
+
+    def _directory_work_item(self, directory: Path, episode_count: int) -> VodItem:
+        release = parse_release_name(directory.name or "")
+        title = release.title or directory.name or str(directory)
+        year = str(release.year) if release.year else ""
+        item = VodItem(
+            vod_id=str(directory),
+            vod_name=title,
+            vod_year=year,
+            vod_tag=WORK_VOD_TAG,
+            # 集数标注只在多集时给:单文件目录就是一部电影,"1 集"是噪音。
+            vod_remarks=f"{episode_count} 集" if episode_count > 1 else "",
+            vod_pic=folder_poster_path(directory),
+            path=str(directory),
+            # 查询锚钉在原始目录名上:刮削会改写 vod_name/vod_year,而缓存按原始名存。
+            local_query_title=title,
+            local_query_year=year,
+        )
+        if episode_count > 1:
+            item.type_name = "电视剧"
+        self._enrich_work_cached(item)
+        return item
+
+    def _file_work_item(self, path: Path) -> VodItem:
+        release = parse_release_name(path.name)
+        title = release.title or path.stem or path.name
+        year = str(release.year) if release.year else ""
+        item = VodItem(
+            vod_id=str(path),
+            vod_name=title,
+            vod_year=year,
+            vod_tag="file",
+            path=str(path),
+            local_query_title=title,
+            local_query_year=year,
+        )
+        item.type_name = "电影"
+        self._enrich_work_cached(item)
+        return item
+
+    def _enrich_work_cached(self, item: VodItem) -> None:
+        if self._work_metadata is None:
+            return
+        try:
+            self._work_metadata.enrich_cached(item)
+        except Exception:
+            # 元数据是锦上添花:缓存读坏了也不能让目录列表失败。
+            return
+
+    def _search_works(self, roots: list[Path], keyword: str) -> list[VodItem]:
+        """海报墙内按作品名过滤:匹配原始目录/文件名,也匹配刮削后的标题。"""
+        matched: list[VodItem] = []
+        visited = 0
+        stack: list[Path] = list(roots)
+        while stack and visited < _SEARCH_MAX_ENTRIES and len(matched) < _SEARCH_MAX_MATCHES:
+            directory = stack.pop()
+            try:
+                works, _page_count = self._list_works_page(directory, 1)
+                folders, _files = list_directory_entries(directory)
+            except (OSError, ValueError):
+                continue
+            visited += len(works) + len(folders)
+            for work in works:
+                raw_name = Path(work.path).name
+                if keyword in raw_name.casefold() or keyword in str(work.vod_name or "").casefold():
+                    if len(matched) < _SEARCH_MAX_MATCHES:
+                        matched.append(work)
+            stack.extend(reversed(folders))
+        matched.sort(key=lambda item: natural_key(Path(item.path).name))
+        return matched
+
+    # ── 海报墙:后台刮削与详情 ───────────────────────────────────────────
+
+    def work_needs_scrape(self, item: VodItem) -> bool:
+        """卡片值得排进后台刮削队列:还没海报,或还没有可用的详情身份,且本轮没试过。"""
+        if self._work_metadata is None:
+            return False
+        vod_id = str(item.vod_id)
+        # "已试过"的门放最前:失败的作品卡片状态不变,不拦住就会反复排队。
+        if vod_id in self._scrape_attempted:
+            return False
+        if not str(getattr(item, "vod_pic", "") or ""):
+            return True
+        return self.work_detail_identity(item) is None
+
+    def scrape_work(self, item: VodItem) -> VodItem | None:
+        """后台线程:刮削一个作品,返回刮削后的作品(失败/没变化返回 None)。
+
+        调用方随后应当用缓存重新 enrich 列表上的那条,而不是直接用返回值替换
+        ——保证海报墙与播放会话读同一份缓存。
+        """
+        if self._work_metadata is None:
+            return None
+        vod_id = str(item.vod_id)
+        if vod_id in self._scrape_attempted:
+            return None
+        self._scrape_attempted.add(vod_id)
+        try:
+            hydrated = self._work_metadata.hydrate(item)
+        except Exception:
+            return None
+        if hydrated is None or str(hydrated.vod_id) != vod_id:
+            return None
+        return hydrated
+
+    def work_detail_identity(self, item: VodItem) -> tuple[str, str] | None:
+        """已刮削出 TMDB 身份的作品给 (media_type, tmdb_id),供「查看详情」。"""
+        if self._work_metadata is None:
+            return None
+        try:
+            return self._work_metadata.detail_identity(item)
+        except Exception:
+            return None
+
+    def enrich_work_cached(self, item: VodItem) -> None:
+        """只读缓存就地刷新一张作品卡(后台刮削完成后页面调用)。"""
+        self._enrich_work_cached(item)
+
+    def reset_scrape_memory(self) -> None:
+        """手动刷新后清掉"已试过"记忆,让失败的能再试一次。"""
+        self._scrape_attempted.clear()
+
+    # ── 目录列表映射 ──────────────────────────────────────────────────────
 
     def _search_roots(self, roots: list[Path], keyword: str) -> list[VodItem]:
         matched: list[VodItem] = []

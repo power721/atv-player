@@ -484,6 +484,12 @@ def _normalize_local_library_roots(value: object) -> list[str]:
     return roots
 
 
+def _normalize_local_library_view(value: object) -> str:
+    """本地媒体页视图: poster=海报墙(作品识别+刮削), browse=目录浏览。"""
+    text = str(value or "").strip().lower()
+    return text if text in {"poster", "browse"} else "poster"
+
+
 def _normalize_home_mode(value: object) -> str:
     text = str(value or "").strip().lower()
     return text if text in _VALID_HOME_MODES else "browse"
@@ -717,7 +723,8 @@ class SettingsRepository:
                     tv_mode_last_channel_name TEXT NOT NULL DEFAULT '',
                     history_view_mode TEXT NOT NULL DEFAULT 'card',
                     local_library_enabled INTEGER NOT NULL DEFAULT 0,
-                    local_library_roots TEXT NOT NULL DEFAULT '[]'
+                    local_library_roots TEXT NOT NULL DEFAULT '[]',
+                    local_library_view TEXT NOT NULL DEFAULT 'poster'
                 )
                 """
             )
@@ -1245,6 +1252,10 @@ class SettingsRepository:
                 conn.execute(
                     "ALTER TABLE app_config ADD COLUMN local_library_roots TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "local_library_view" not in columns:
+                conn.execute(
+                    "ALTER TABLE app_config ADD COLUMN local_library_view TEXT NOT NULL DEFAULT 'poster'"
+                )
             conn.execute(
                 """
                 INSERT INTO app_config (
@@ -1545,7 +1556,8 @@ class SettingsRepository:
                     tv_mode_last_channel_name,
                     history_view_mode,
                     local_library_enabled,
-                    local_library_roots
+                    local_library_roots,
+                    local_library_view
                 FROM app_config
                 WHERE id = 1
                 """
@@ -1682,6 +1694,7 @@ class SettingsRepository:
             history_view_mode,
             local_library_enabled,
             local_library_roots,
+            local_library_view,
         ) = row
         return AppConfig(
             base_url=base_url,
@@ -1869,6 +1882,7 @@ class SettingsRepository:
             history_view_mode=_normalize_history_view_mode(history_view_mode),
             local_library_enabled=bool(local_library_enabled),
             local_library_roots=_normalize_local_library_roots(local_library_roots),
+            local_library_view=_normalize_local_library_view(local_library_view),
         )
 
     def save_config(self, config: AppConfig) -> None:
@@ -2006,7 +2020,8 @@ class SettingsRepository:
                     tv_mode_last_channel_name = ?,
                     history_view_mode = ?,
                     local_library_enabled = ?,
-                    local_library_roots = ?
+                    local_library_roots = ?,
+                    local_library_view = ?
                 WHERE id = 1
                 """,
                 (
@@ -2181,6 +2196,7 @@ class SettingsRepository:
                         _normalize_local_library_roots(getattr(config, "local_library_roots", []) or []),
                         ensure_ascii=False,
                     ),
+                    _normalize_local_library_view(getattr(config, "local_library_view", "poster")),
                 ),
             )
 

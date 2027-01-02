@@ -36,6 +36,10 @@ FOLDER_POSTER_NAMES: tuple[str, ...] = (
     "poster.jpg", "poster.png", "folder.jpg", "folder.png", "cover.jpg", "cover.png",
 )
 
+#: 本地媒体页视图: poster=海报墙(一层目录/文件识别为作品,刮削元数据), browse=目录浏览。
+LOCAL_LIBRARY_VIEW_POSTER = "poster"
+LOCAL_LIBRARY_VIEW_BROWSE = "browse"
+
 _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
 _SIZE_UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
 
@@ -99,6 +103,11 @@ def collect_media_files(directory: Path) -> list[Path]:
         return list_directory_entries(directory)[1]
     except OSError:
         return []
+
+
+def count_media_files(directory: Path) -> int:
+    """目录直属层的媒体文件数(海报墙的「N 集」标注与电影/剧集判定用)。"""
+    return len(collect_media_files(directory))
 
 
 def expand_dropped_paths(paths: list[Path]) -> tuple[list[Path], list[Path]]:
